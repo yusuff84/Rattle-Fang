@@ -186,8 +186,13 @@ impl Server {
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         let listener = Arc::new(listener);
-        let shared = Some(listener.clone());
-        concurrent_sharing(shared, move || listener.accept(), || pause(), &config, router, stop, limits, max_requests)
+        // The accept closure owns the descriptor until admit finishes waiting.
+        let fd = listener.as_raw_fd();
+        // On the only CPU, an acceptor would have to take turns with the workers for each connection.
+        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
+        let shared = if is_only_cpu { Some(listener.clone()) } else { None };
+        concurrent_sharing(shared, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },
+            &config, router, stop, limits, max_requests)
     }
 
     /// Serve with an explicit bounded worker range. The acceptor adds workers
