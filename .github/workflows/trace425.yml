@@ -1,0 +1,49 @@
+name: New connection trace
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          repository: hvckfy/Rattle-Fang
+          run-id: 51849999186
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-variants
+          run-id: 52007898285
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bin
+      - name: Trace new connections in a separate network namespace
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -qq -y bpftrace > /dev/null
+          chmod +x "$RUNNER_TEMP"/bin/*
+          sha256sum "$RUNNER_TEMP"/bin/*
+          bpftrace --version; uname -r; grep -m1 'model name' /proc/cpuinfo
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" REPETITIONS=5 \
+            python3 -I .github/side/tail_checks.py .github/side/stages.bt "$RUNNER_TEMP/bin/client" \
+            "base=$RUNNER_TEMP/bin/variants" "one=$RUNNER_TEMP/bin/variants --accept=1" "park=$RUNNER_TEMP/bin/variants --accept=8" "axum=$RUNNER_TEMP/bin/axum"
