@@ -7,6 +7,7 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::os::{fd::AsRawFd, linux};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -184,9 +185,14 @@ impl Server {
     /// close waiting connections and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
+        let listener = Arc::new(listener);
         // The accept closure owns the descriptor until admit finishes waiting.
         let fd = listener.as_raw_fd();
-        concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
+        // On the only CPU, an acceptor would have to take turns with the workers for each connection.
+        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
+        let shared = if is_only_cpu { Some(listener.clone()) } else { None };
+        concurrent_sharing(shared, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },
+            &config, router, stop, limits, max_requests)
     }
 
     /// Serve with an explicit bounded worker range. The acceptor adds workers
@@ -251,6 +257,13 @@ pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
     answer
 }
 
+/// Wait like `poll_listener`, but not for a connection: the workers accept, and the
+/// acceptor only looks for what they have left.
+fn pause() -> io::Result<bool> {
+    thread::try_sleep(Duration::from_millis(POLL_MILLIS))?;
+    Ok(false)
+}
+
 fn poll_hint(answer: isize) -> io::Result<bool> {
     match answer {
         0 => Ok(false),
@@ -274,8 +287,16 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
     Ok(())
 }
 
+/// Serve with an acceptor that takes every connection.
+#[cfg(test)]
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig,
+    router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
+    concurrent_sharing(None, accept, poll, config, router, stop, limits, max_requests)
+}
+
+fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+    shared: Option<Arc<TcpListener>>, accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -296,7 +317,9 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
                 return Err(error);
             }
         }
-        let deadline = admit(accept, poll, &pool, stop, limits.drain_timeout);
+        // No worker accepts before all of them have started.
+        let shared = shared.map_or(Ok(()), |listener| pool.share(listener));
+        let deadline = shared.and_then(|_| admit(accept, poll, &pool, stop, limits.drain_timeout));
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
         result

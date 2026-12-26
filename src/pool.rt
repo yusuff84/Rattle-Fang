@@ -5,17 +5,17 @@
 
 use crate::body_budget::BodyBudget;
 use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
-use crate::server::ServerConfig;
+use crate::server::{retry_accept, ServerConfig};
 use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
 use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,10 @@ const TURN_MICROS: u64 = 100;
 const WATCHERS: usize = 2;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
+/// Names the listener. Its turn is the exhausted one, which no connection token has.
+const LISTENER: u64 = 0xffff_ffff_0000_0000;
+/// A worker accepts this many connections before it serves requests that are ready.
+const ARRIVALS: usize = 64;
 
 mod identity;
 mod due_policy;
@@ -119,6 +123,8 @@ struct AdaptiveWorkers {
 
 pub(super) struct Pool<'a> {
     readiness: Readiness,
+    /// The listener, if the workers accept connections too, until admission ends.
+    arrivals: RwLock<Option<Arc<TcpListener>>>,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -160,6 +166,7 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
+            arrivals: RwLock::new(None),
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
@@ -180,6 +187,36 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
         })
+    }
+
+    /// Let the workers accept connections, so that a new one needs a single thread to wake.
+    pub(super) fn share(&self, listener: Arc<TcpListener>) -> io::Result<()> {
+        let mut arrivals = self.arrivals.write().unwrap();
+        self.readiness.add_lasting(listener.as_raw_fd(), LISTENER)?;
+        *arrivals = Some(listener);
+        Ok(())
+    }
+
+    /// Accept the connections that have arrived into free slots. Their requests then wait for
+    /// a worker like every other one. What a worker cannot accept is left to the acceptor,
+    /// which looks about every 10 ms: a connection to refuse, or a failure.
+    fn arrive(&self) {
+        // Admission cannot end before the connections have their slots.
+        let arrivals = self.arrivals.read().unwrap();
+        let Some(listener) = arrivals.as_ref() else { return };
+        for _ in 0..ARRIVALS {
+            if !self.may_continue() { return; }
+            let taken = self.take_slot();
+            let Some(place) = taken else { return };
+            let accepted = listener.accept();
+            match (accepted, Instant::try_now()) {
+                (Ok((stream, peer)), Ok(now)) => self.occupy(place, stream, Some(peer), now),
+                (Err(error), _) if retry_accept(&error) => self.leave_slot(place),
+                _ => return self.leave_slot(place),
+            }
+        }
+        // Several arrivals can share a report, so the rest needs another one.
+        let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER);
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -313,6 +350,7 @@ impl<'a> Pool<'a> {
     pub(super) fn step(&self, input: &mut Input) -> bool {
         match self.next_report() {
             Ok(Some(BELL)) => return false,
+            Ok(Some(LISTENER)) => self.arrive(),
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -383,7 +421,12 @@ impl<'a> Pool<'a> {
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let taken = self.take_slot();
-        let Some((index, evicted)) = taken else { return };
+        let Some(place) = taken else { return };
+        self.occupy(place, stream, peer, now);
+    }
+
+    /// Put a new connection into the slot, where it waits for its first request.
+    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let turn = self.slots[index].lock().unwrap().turn;
@@ -401,6 +444,13 @@ impl<'a> Pool<'a> {
         let index = room.free.pop()?;
         let evicted = if room.lingering.len() > room.free.len() { room.lingering.pop_front() } else { None };
         Some((index, evicted))
+    }
+
+    /// Undo `take_slot` when no connection has arrived.
+    fn leave_slot(&self, (index, evicted): (usize, Option<Linger>)) {
+        let mut room = self.room.lock().unwrap();
+        room.free.push(index);
+        if let Some(linger) = evicted { room.lingering.push_front(linger); }
     }
 
     fn claim(&self, token: u64) -> Option<Lease> {
@@ -767,6 +817,8 @@ impl<'a> Pool<'a> {
         self.open.store(false, Ordering::Release);
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
             .ok_or(io::ErrorKind::InvalidInput.into()));
+        // Wait for the workers that are accepting. The last owner closes the listener.
+        *self.arrivals.write().unwrap() = None;
         drop(accept);
         if let Ok(end) = &deadline { *gate = Some(*end); }
         deadline
