@@ -9,12 +9,12 @@ import gap_common as g
 STAGES = ("accept", "claim", "serve")
 
 
-def tracer(cpu):
+def tracer(cpu, spare):
     def start(port):
         # The tracer writes through its own handle: a shared one would also share the read position.
         name = tempfile.mktemp(prefix="trace-")
         sink, out = open(name, "w"), open(name)
-        process = subprocess.Popen(["sudo", "env", "BPFTRACE_PERF_RB_PAGES=4096", "bpftrace", str(HERE / "first.bt"), str(port), cpu],
+        process = subprocess.Popen(["taskset", "-c", spare, "sudo", "env", "BPFTRACE_PERF_RB_PAGES=4096", "bpftrace", str(HERE / "first.bt"), str(port), cpu],
                                    stdout=sink, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         while True:
@@ -74,7 +74,8 @@ def analyze(text, show):
     if not done or not accepting:
         return {"error": text[-1500:]}
     acceptor = max(accepting, key=accepting.get)
-    done = [row for row in done if {"A", "R", "W"} <= set(row)]
+    # Each client opens its first connection long before the first request. Those are not reconnects.
+    done = [row for row in done if {"A", "D", "R", "W"} <= set(row) and row["D"] - row["E"] < 1000000]
     if not done:
         return {"error": "no complete first request"}
     done.sort(key=lambda row: row["W"] - row["E"])
@@ -126,7 +127,7 @@ def main():
         names = list(servers) if repetition % 2 else list(servers)[::-1]
         for rate in (14000, 24000):
             for name in names:
-                row = g.measure(client, servers[name], place, 1024, 64, rate, total=65536, watch=tracer(place[0]))
+                row = g.measure(client, servers[name], place, 1024, 64, rate, total=65536, watch=tracer(place[0], place[1].split(",")[-1]))
                 row["trace"] = analyze(row["trace"], repetition == 0)
                 print(json.dumps(dict(server=name, clients=1024, share=rate, repetition=repetition, **row)), flush=True)
 
