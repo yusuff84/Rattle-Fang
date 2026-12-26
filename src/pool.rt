@@ -12,7 +12,7 @@ use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -28,6 +28,15 @@ const TURN_MICROS: u64 = 100;
 const WATCHERS: usize = 2;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
+/// Names the listener. Its turn is the exhausted one, so no connection has this token.
+const LISTENER: u64 = 0xffff_ffff_0000_0000;
+// Experiment only: how connections are accepted.
+pub(super) const ONE: u32 = 1;
+pub(super) const TURN: u32 = 2;
+pub(super) const BATCH: u32 = 3;
+pub(super) const FIRST: u32 = 4;
+pub(super) const BULK: u32 = 5;
+const LARGEST_BATCH: usize = 64;
 
 mod identity;
 mod due_policy;
@@ -76,7 +85,7 @@ struct Slot {
 }
 
 /// A connection that one thread owns, and the slot that it holds.
-struct Lease {
+pub(super) struct Lease {
     index: usize,
     turn: u32,
     connection: Connection,
@@ -118,6 +127,12 @@ struct AdaptiveWorkers {
 }
 
 pub(super) struct Pool<'a> {
+    pub(super) mode: u32,
+    /// The listener, if the workers accept. One of them holds the lock for one accept.
+    arrivals: Mutex<Option<Arc<TcpListener>>>,
+    listener: i32,
+    /// The last look at the listener found a waiting connection.
+    waiting: AtomicBool,
     readiness: Readiness,
     watch: Mutex<Watch>,
     call: Condvar,
@@ -158,7 +173,12 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
+        let mode = if config.listen_backlog > 4096 && config.listen_backlog < 4104 { config.listen_backlog - 4096 } else { 0 };
         Ok(Self {
+            mode,
+            arrivals: Mutex::new(None),
+            listener: -1,
+            waiting: AtomicBool::new(false),
             readiness: Readiness::new()?,
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
@@ -180,6 +200,67 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
         })
+    }
+
+    /// Let the workers accept connections.
+    pub(super) fn share(&mut self, listener: Arc<TcpListener>) -> io::Result<()> {
+        self.listener = listener.as_raw_fd();
+        self.readiness.add(self.listener, LISTENER)?;
+        self.arrivals = Mutex::new(Some(listener));
+        Ok(())
+    }
+
+    pub(super) fn is_shared(&self) -> bool { self.listener >= 0 }
+
+    /// Whether a worker waits for reports, so that nobody else has to look at the listener.
+    pub(super) fn is_watched(&self) -> bool { self.watch.lock().unwrap().watchers != 0 }
+
+    pub(super) fn arm_listener(&self) { let _ = self.readiness.arm(self.listener, LISTENER); }
+
+    /// Accept a waiting connection and serve it at once.
+    fn accept(&self, input: &mut Input) {
+        let Some((lease, others)) = self.arrive() else { return };
+        for other in others { self.park(other); }
+        self.serve(lease, input);
+    }
+
+    fn arrive(&self) -> Option<(Lease, Vec<Lease>)> {
+        let arrivals = self.arrivals.lock().unwrap();
+        let listener = arrivals.as_ref()?;
+        let mut first = None;
+        let mut others = Vec::new();
+        loop {
+            if !self.may_continue() { break; }
+            match listener.accept() {
+                Ok((stream, peer)) => {
+                    let Ok(now) = Instant::try_now() else { break };
+                    let Some(lease) = self.place(stream, Some(peer), now) else { continue };
+                    if first.is_none() { first = Some(lease); } else { others.push(lease); }
+                    if self.mode == BATCH && others.len() < LARGEST_BATCH { continue; }
+                    if self.mode == TURN || self.mode == FIRST { self.look_again(); }
+                    self.arm_listener();
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    self.waiting.store(false, Ordering::Relaxed);
+                    self.arm_listener();
+                    break;
+                }
+                Err(error) if crate::server::retry_accept(&error) => (),
+                // The acceptor tries again later and then arms the listener.
+                Err(error) if crate::server::is_shortage(&error) => break,
+                Err(error) => {
+                    *self.failure.lock().unwrap() = Some(error);
+                    break;
+                }
+            }
+        }
+        first.map(|lease| (lease, others))
+    }
+
+    fn look_again(&self) {
+        let is_waiting = crate::server::poll_one(self.listener, 1, 0) > 0;
+        self.waiting.store(is_waiting, Ordering::Relaxed);
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -288,11 +369,16 @@ impl<'a> Pool<'a> {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
         while self.step(&mut input) {
+            if (self.mode == TURN || self.mode == FIRST) && self.waiting.load(Ordering::Relaxed) { self.accept(&mut input); }
             let is_over = match (start, Instant::try_now()) {
                 (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
             if !is_over { continue; }
+            if self.mode == FIRST {
+                self.look_again();
+                if self.waiting.load(Ordering::Relaxed) { self.accept(&mut input); }
+            }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
             start = Instant::try_now().ok();
@@ -313,6 +399,7 @@ impl<'a> Pool<'a> {
     pub(super) fn step(&self, input: &mut Input) -> bool {
         match self.next_report() {
             Ok(Some(BELL)) => return false,
+            Ok(Some(LISTENER)) => self.accept(input),
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -382,17 +469,22 @@ impl<'a> Pool<'a> {
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
-        let taken = self.take_slot();
-        let Some((index, evicted)) = taken else { return };
+        let Some(lease) = self.place(stream, peer, now) else { return };
+        self.park(lease);
+    }
+
+    /// Give a new connection a slot. Without a free one it closes here, unparsed.
+    pub(super) fn place(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Option<Lease> {
+        let (index, evicted) = self.take_slot()?;
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let turn = self.slots[index].lock().unwrap().turn;
-        self.park(Lease {
+        Some(Lease {
             index,
             turn,
             connection: Connection { stream, peer, since: now, served: 0, registered: false, ended: false, drained: false,
                 session: None, deferred: None },
-        });
+        })
     }
 
     /// A free slot, and the answered connection that gives way to its new owner.
@@ -424,7 +516,7 @@ impl<'a> Pool<'a> {
     }
 
     /// Give up a connection until its peer sends or closes.
-    fn park(&self, lease: Lease) {
+    pub(super) fn park(&self, lease: Lease) {
         let Lease { index, turn, mut connection } = lease;
         let fd = connection.stream.as_raw_fd();
         let Some(token) = identity::pack(index, turn, false) else {
@@ -437,7 +529,7 @@ impl<'a> Pool<'a> {
             let missed = mem::replace(&mut slot.missed, false);
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
-            if is_http && connection.drained && !missed {
+            if is_http && connection.registered && connection.drained && !missed {
                 self.expect(&connection);
                 slot.parked = Some(connection);
                 return;
@@ -767,6 +859,7 @@ impl<'a> Pool<'a> {
         self.open.store(false, Ordering::Release);
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
             .ok_or(io::ErrorKind::InvalidInput.into()));
+        *self.arrivals.lock().unwrap() = None;
         drop(accept);
         if let Ok(end) = &deadline { *gate = Some(*end); }
         deadline

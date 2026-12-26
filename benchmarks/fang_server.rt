@@ -23,6 +23,9 @@ fn main() -> io::Result<()> {
         if option == b"--backlog=128" && !backlog_set {
             config.listen_backlog = 128;
             backlog_set = true;
+        } else if (option == b"--accept=1" || option == b"--accept=2" || option == b"--accept=3" || option == b"--accept=4" || option == b"--accept=5") && !backlog_set {
+            config.listen_backlog = 4096 + (option[9] - b'0') as u32;
+            backlog_set = true;
         } else if (option == b"--workers=64" || option == b"--workers=256" || option == b"--workers=512" || option == b"--workers=768" || option == b"--workers=1024") && !workers_set {
             workers = if option == b"--workers=64" { 64 }
                 else if option == b"--workers=256" { 256 }
