@@ -13,8 +13,8 @@ def main():
     for repetition in range(8):
         order = names[repetition % len(names):] + names[:repetition % len(names)]
         # The rates of the official matrix, where the slowest server sets them.
-        for clients in (256, 1024):
-            for rate in (14000, 24000):
+        for clients in (64, 1024):
+            for rate in (14000, 24000, 40000):
                 for name in order if repetition % 2 else order[::-1]:
                     row = g.measure(client, servers[name], place, clients, 64, rate, total=131072)
                     print(json.dumps(dict(server=name, clients=clients, share=rate, repetition=repetition, **row)), flush=True)

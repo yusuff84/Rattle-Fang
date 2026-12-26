@@ -1,0 +1,256 @@
+diff --git a/src/pool.rt b/src/pool.rt
+index 34146d5..9f3fa71 100644
+--- a/src/pool.rt
++++ b/src/pool.rt
+@@ -14,7 +14,7 @@ use std::io;
+ use std::mem;
+ use std::net::{Shutdown, SocketAddr, TcpStream};
+ use std::os::fd::AsRawFd;
+-use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::{Arc, Condvar, Mutex};
+ use std::thread;
+ use std::time::{Duration, Instant};
+@@ -29,6 +29,10 @@ const WATCHERS: usize = 2;
+ /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
+ const DEFERRED_TOKEN: u64 = 0x8000_0000;
+ 
++/// Prototype: the listener whose connections the workers accept.
++pub(super) static LISTENER_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
++const LISTENER: u64 = 0xffff_ffff_0fff_ffff;
++
+ mod identity;
+ mod extra_budget;
+ #[cfg(test)]
+@@ -127,6 +131,11 @@ pub(super) struct Pool<'a> {
+     /// True once parked connections are closed for good.
+     closed: AtomicBool,
+     slots: Vec<Mutex<Slot>>,
++    /// The start of the time that `due` counts.
++    epoch: Instant,
++    /// Milliseconds from `epoch` until a parked connection can expire. It changes
++    /// under the lock of that connection's slot, so a sweep misses no connection.
++    due: AtomicU64,
+     room: Mutex<Room>,
+     /// A worker could not wait for readiness.
+     failure: Mutex<Option<io::Error>>,
+@@ -146,6 +155,9 @@ impl<'a> Pool<'a> {
+     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
+         max_requests: usize) -> io::Result<Self> {
+         if capacity > identity::MAX_SLOTS { return Err(io::ErrorKind::InvalidInput.into()); }
++        let readiness = Readiness::new()?;
++        let listener = LISTENER_FD.load(Ordering::Acquire);
++        if listener >= 0 { readiness.add(listener, LISTENER)?; }
+         let mut slots = Vec::with_capacity(capacity);
+         let mut free = Vec::with_capacity(capacity);
+         for index in 0..capacity {
+@@ -153,13 +165,15 @@ impl<'a> Pool<'a> {
+             free.push(index);
+         }
+         Ok(Self {
+-            readiness: Readiness::new()?,
++            readiness,
+             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
+             call: Condvar::new(),
+             gate: Mutex::new(None),
+             open: Arc::new(AtomicBool::new(true)),
+             closed: AtomicBool::new(false),
+             slots,
++            epoch: Instant::try_now()?,
++            due: AtomicU64::new(u64::MAX),
+             room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
+             failure: Mutex::new(None),
+             service,
+@@ -305,6 +319,7 @@ impl<'a> Pool<'a> {
+     pub(super) fn step(&self, input: &mut Input) -> bool {
+         match self.next_report() {
+             Ok(Some(BELL)) => return false,
++            Ok(Some(LISTENER)) => self.accept(input),
+             Ok(Some(token)) => {
+                 let claimed = self.claim(token);
+                 if let Some(lease) = claimed {
+@@ -372,6 +387,28 @@ impl<'a> Pool<'a> {
+         self.call.notify_one();
+     }
+ 
++    fn accept(&self, input: &mut Input) {
++        use std::os::fd::FromRawFd;
++        if !self.may_continue() { return; }
++        let fd = LISTENER_FD.load(Ordering::Acquire);
++        // SAFETY: the accept closure keeps the listener open, and ManuallyDrop never closes it here.
++        let listener = mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
++        let accepted = listener.accept();
++        // Another worker takes the next connection while this one serves.
++        let _ = self.readiness.arm(fd, LISTENER);
++        let Ok((stream, peer)) = accepted else { return };
++        let Ok(now) = Instant::try_now() else { return };
++        let Some((index, evicted)) = self.take_slot() else { return };
++        if let Some(mut linger) = evicted { let _ = linger.discard(); }
++        let turn = self.slots[index].lock().unwrap().turn;
++        self.serve(Lease {
++            index,
++            turn,
++            connection: Connection { stream, peer: Some(peer), since: now, served: 0, registered: false, ended: false, drained: false,
++                session: None, deferred: None },
++        }, input);
++    }
++
+     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
+     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
+         let taken = self.take_slot();
+@@ -429,7 +466,8 @@ impl<'a> Pool<'a> {
+             let missed = mem::replace(&mut slot.missed, false);
+             let is_http = connection.session.is_none();
+             // The registration is still good, and nothing has come that nobody has seen.
+-            if is_http && connection.drained && !missed {
++            if is_http && connection.registered && connection.drained && !missed {
++                self.expect(&connection);
+                 slot.parked = Some(connection);
+                 return;
+             }
+@@ -441,6 +479,7 @@ impl<'a> Pool<'a> {
+             } else { self.readiness.add_lasting(fd, token) };
+             if armed.is_ok() {
+                 connection.registered = true;
++                self.expect(&connection);
+                 slot.parked = Some(connection);
+                 return;
+             }
+@@ -552,6 +591,7 @@ impl<'a> Pool<'a> {
+             if let Some(pending) = &mut lease.connection.deferred { pending.registered = true; }
+         }
+         if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
++            self.expect(&lease.connection);
+             slot.parked = Some(lease.connection);
+             return;
+         }
+@@ -805,7 +845,10 @@ impl<'a> Pool<'a> {
+     pub(super) fn sweep(&self, now: Instant) -> io::Result<()> {
+         let failure = self.failure.lock().unwrap().take();
+         if let Some(error) = failure { return Err(error); }
+-        if !self.is_empty() {
++        // Before that time only a stop can end a connection here.
++        let is_due = !self.may_continue() || self.millis(now) >= self.due.load(Ordering::Acquire);
++        if is_due && !self.is_empty() {
++            self.due.store(u64::MAX, Ordering::Release);
+             for index in 0..self.slots.len() {
+                 let expired = self.expire(index, now);
+                 if let Some(lease) = expired { self.finish(lease); }
+@@ -824,7 +867,11 @@ impl<'a> Pool<'a> {
+         let mut slot = self.slots[index].lock().unwrap();
+         let turn = slot.turn;
+         let is_over = match &slot.parked {
+-            Some(connection) => self.is_over(connection, now),
++            Some(connection) => {
++                let is_over = self.is_over(connection, now);
++                if !is_over { self.expect(connection); }
++                is_over
++            }
+             None => false,
+         };
+         if !is_over { return None; }
+@@ -832,6 +879,21 @@ impl<'a> Pool<'a> {
+         Some(Lease { index, turn, connection })
+     }
+ 
++    /// Have the sweep look at a connection as soon as it can expire. The caller holds its slot.
++    fn expect(&self, connection: &Connection) {
++        let first = if connection.deferred.is_some() || connection.session.is_some() {
++            0 // These have deadlines of their own, so every sweep looks at them.
++        } else {
++            let idle = self.config.idle_timeout;
++            let wait = if connection.served != 0 { idle } else { idle.min(self.config.read_timeout) };
++            self.millis(connection.since).saturating_add(wait.as_millis() as u64)
++        };
++        // Most connections expire later than the oldest one, so this rarely writes.
++        if first < self.due.load(Ordering::Acquire) { self.due.fetch_min(first, Ordering::AcqRel); }
++    }
++
++    fn millis(&self, time: Instant) -> u64 { time.duration_since(self.epoch).as_millis() as u64 }
++
+     fn is_over(&self, connection: &Connection, now: Instant) -> bool {
+         if let Some(pending) = &connection.deferred { return !self.may_continue() || pending.active.expired(now); }
+         if let Some(session) = &connection.session { return !self.may_continue() || session.session.expired(now, self.config); }
+@@ -1172,7 +1234,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
+     let mut wire = vec![0; KEPT_RESPONSE.len()];
+     client.read_exact(&mut wire).unwrap();
+     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+-    let since = pool.slots[0].lock().unwrap().parked.as_ref().unwrap().since;
++    let since = pool.slots.iter().find_map(|slot| slot.lock().unwrap().parked.as_ref().map(|waiting| waiting.since)).unwrap();
+     (client, since)
+ }
+ 
+@@ -1208,6 +1270,58 @@ fn a_followup_that_arrives_in_time_waits_for_one_more_read_timeout() {
+     }
+ }
+ 
++#[test]
++fn a_connection_that_a_worker_holds_during_a_sweep_still_expires() {
++    use std::io::Write;
++    use std::net::TcpListener;
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let config = ServerConfig::default();
++    let stop = AtomicBool::new(false);
++    let routes: [crate::Route; 0] = [];
++    let middleware: [crate::Middleware; 0] = [];
++    let pool = Pool::new(1, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
++    let (mut client, since) = answered(&pool, &listener);
++    client.write_all(KEPT_REQUEST).unwrap();
++    let token = pool.readiness.wait().unwrap().unwrap();
++    let lease = pool.claim(token).unwrap();
++    // This sweep looks at the slot, but finds no connection to remember.
++    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
++    pool.park(lease);
++    let end = since.checked_add(config.idle_timeout + config.read_timeout).unwrap();
++    pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
++    assert!(pool.slots[0].lock().unwrap().parked.is_some());
++    pool.sweep(end).unwrap();
++    assert!(pool.is_empty());
++}
++
++#[test]
++fn a_new_connection_can_expire_before_the_ones_that_already_wait() {
++    use std::net::TcpListener;
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    let mut config = ServerConfig::default();
++    config.read_timeout = Duration::from_secs(5);
++    config.idle_timeout = Duration::from_secs(60);
++    let stop = AtomicBool::new(false);
++    let routes: [crate::Route; 0] = [];
++    let middleware: [crate::Middleware; 0] = [];
++    let pool = Pool::new(2, Service::Exact(&routes, &middleware), &config, &stop, 3).unwrap();
++    let waiting = |pool: &Pool| pool.slots.iter().filter(|slot| slot.lock().unwrap().parked.is_some()).count();
++    let (_answered, since) = answered(&pool, &listener);
++    // Now the pool expects nothing before the idle timeout.
++    pool.sweep(since).unwrap();
++    let _silent = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
++    let (stream, _) = listener.accept().unwrap();
++    let start = Instant::now();
++    pool.admit(stream, None, start);
++    let end = start.checked_add(config.read_timeout).unwrap();
++    pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
++    assert_eq!(waiting(&pool), 2);
++    pool.sweep(end).unwrap();
++    assert_eq!(waiting(&pool), 1);
++    pool.sweep(since.checked_add(config.idle_timeout).unwrap()).unwrap();
++    assert!(pool.is_empty());
++}
++
+ #[test]
+ fn a_stop_ends_only_the_followups_that_have_not_arrived() {
+     use std::io::{Read, Write};
+diff --git a/src/server.rt b/src/server.rt
+index dde619c..9231233 100644
+--- a/src/server.rt
++++ b/src/server.rt
+@@ -186,7 +186,9 @@ impl Server {
+         let Server { listener, config, max_requests } = self;
+         // The accept closure owns the descriptor until admit finishes waiting.
+         let fd = listener.as_raw_fd();
+-        concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
++        crate::pool::LISTENER_FD.store(fd, Ordering::Release);
++        concurrent(move || { let _ = &listener; Err(io::ErrorKind::WouldBlock.into()) },
++            || { thread::try_sleep(Duration::from_millis(POLL_MILLIS))?; Ok(false) }, &config, router, stop, limits, max_requests)
+     }
+ 
+     /// Serve with an explicit bounded worker range. The acceptor adds workers
