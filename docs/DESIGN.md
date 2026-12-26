@@ -221,7 +221,7 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 
 #### Calls on demand
 
-If handlers are short, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While a `run_concurrent` server is busy, it therefore lets one worker take the reports in turn. All of these conditions must hold:
+If handlers are short, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While a `run_concurrent` server is busy, it therefore lets one worker take report after report. All of these conditions must hold:
 
 - **Many reports:** waiting workers have taken at least 20 reports in the last count of about 10 ms.
 - **Short steps:** a step is the time from a report until the worker comes back for the next one. After a step of 50 microseconds or more, the workers call in advance again for 256 times as long as the step took, but for about one second at most. A shorter step that waited, for example for a local database, has the same effect. A worker checks one in 16 steps for waits with `getrusage`.

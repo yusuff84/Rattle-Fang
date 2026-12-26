@@ -37,7 +37,7 @@ mod pace;
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
 pub(super) use pace::LOOK_MILLIS;
-use pace::{Pace, Turn, WATCHERS};
+use pace::{Pace, Worker, WATCHERS};
 
 struct Connection {
     stream: TcpStream,
@@ -367,11 +367,11 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-        let mut turn = Turn::new();
+        let mut worker = Worker::new();
         let mut start = Instant::try_now().ok();
-        while self.step_in(&mut turn, &mut input) {
+        while self.step_in(&mut worker, &mut input) {
             let now = Instant::try_now().ok();
-            if self.is_paced { turn.end(now); }
+            if self.is_paced { worker.end(now); }
             let is_over = match (start, now) {
                 (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
@@ -395,11 +395,11 @@ impl<'a> Pool<'a> {
 
     /// Act on one report like a new worker.
     #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_in(&mut Turn::new(), input) }
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_in(&mut Worker::new(), input) }
 
     /// Take one report and act on it. False means that this worker is done.
-    fn step_in(&self, turn: &mut Turn, input: &mut Input) -> bool {
-        match self.next_report(turn) {
+    fn step_in(&self, worker: &mut Worker, input: &mut Input) -> bool {
+        match self.next_report(worker) {
             Ok(Some(BELL)) => return false,
             Ok(Some(LISTENER)) => self.arrive(),
             Ok(Some(token)) => {
@@ -422,34 +422,34 @@ impl<'a> Pool<'a> {
 
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
-    fn next_report(&self, turn: &mut Turn) -> io::Result<Option<u64>> {
-        if !self.join_watch(turn, false) {
+    fn next_report(&self, worker: &mut Worker) -> io::Result<Option<u64>> {
+        if !self.join_watch(worker, false) {
             let ready = self.readiness.look()?;
             if ready.is_some() {
-                if self.is_paced { turn.begin(Instant::try_now().ok()); }
+                if self.is_paced { worker.begin(Instant::try_now().ok()); }
                 return Ok(ready);
             }
-            if !self.join_watch(turn, true) { return Ok(Some(BELL)); }
+            if !self.join_watch(worker, true) { return Ok(Some(BELL)); }
         }
         let report = self.readiness.wait();
-        if self.is_paced { turn.begin(Instant::try_now().ok()); }
-        self.leave_watch(turn);
+        if self.is_paced { worker.begin(Instant::try_now().ok()); }
+        self.leave_watch(worker);
         report
     }
 
     /// Join the watch. While it is full, rest until called, or return false at once.
-    fn join_watch(&self, turn: &mut Turn, may_rest: bool) -> bool {
+    fn join_watch(&self, worker: &mut Worker, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
         let places = match &mut watch.pace {
             Some(pace) => {
-                if !may_rest { pace.end_step(turn); }
-                pace.places(turn)
+                if !may_rest { pace.end_step(worker); }
+                pace.places(worker)
             }
             None => WATCHERS,
         };
         let has_place = watch.watchers < places;
         if !has_place && !may_rest { return false; }
-        if let Some(pace) = &mut watch.pace { pace.wait(turn); }
+        if let Some(pace) = &mut watch.pace { pace.wait(worker); }
         if has_place {
             watch.watchers += 1;
             return true;
@@ -471,12 +471,12 @@ impl<'a> Pool<'a> {
     /// The last watcher calls a resting worker first, so the next report never waits for
     /// a handler. At the end the workers call each other this way. A pace can let the
     /// watcher leave without a call.
-    fn leave_watch(&self, turn: &mut Turn) {
+    fn leave_watch(&self, worker: &mut Worker) {
         let mut watch = self.watch.lock().unwrap();
         watch.watchers -= 1;
         let is_last = watch.watchers == 0;
         let is_needed = match &mut watch.pace {
-            Some(pace) => pace.begin_step(turn, is_last),
+            Some(pace) => pace.begin_step(worker, is_last),
             None => is_last,
         };
         let is_called = is_needed && watch.call();
@@ -1780,7 +1780,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(&mut Turn::new(), false)); }
+        for _ in 0..WATCHERS { assert!(pool.join_watch(&mut Worker::new(), false)); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);
