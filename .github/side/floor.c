@@ -1,20 +1,41 @@
 // The least that a server has to do for the requests of the benchmark: no parser, no router, no timeouts.
-// Its latency shows how much of the tail comes from the client and the machine. Argument: "shared" for one
-// epoll instance that all threads wait for, or "own" for one listener and one epoll instance per thread.
+// Its latency shows how much of the tail comes from the client and the machine. Arguments: "shared" for one
+// epoll instance that all threads wait for, or "own" for one listener and one epoll instance per thread; and for
+// how many microseconds a thread looks for events before it sleeps.
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HEAD "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 13\r\n"
 static const char kept[] = HEAD "Connection: keep-alive\r\n\r\nHello, World!", last[] = HEAD "Connection: close\r\n\r\nHello, World!";
 static struct sockaddr_in address = {.sin_family = AF_INET};
+static long long spin;
 struct source { int poll, listener; };
+
+static long long now(void) {
+    struct timespec time;
+    clock_gettime(CLOCK_MONOTONIC, &time);
+    return time.tv_sec * 1000000000LL + time.tv_nsec;
+}
+
+static int await(int poll, struct epoll_event *event) {
+    if (spin) {
+        long long end = now() + spin;
+        do {
+            int count = epoll_wait(poll, event, 1, 0);
+            if (count) return count;
+        } while (now() < end);
+    }
+    return epoll_wait(poll, event, 1, -1);
+}
 
 static int open_listener(void) {
     int listener = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0), on = 1;
@@ -36,7 +57,7 @@ static void *serve(void *data) {
     char bytes[1024];
     for (;;) {
         struct epoll_event event;
-        if (epoll_wait(source.poll, &event, 1, -1) != 1) continue;
+        if (await(source.poll, &event) != 1) continue;
         int fd = event.data.fd, on = 1;
         if (fd == source.listener) {
             while ((fd = accept4(source.listener, NULL, NULL, SOCK_NONBLOCK)) >= 0) {
@@ -60,6 +81,7 @@ static void *serve(void *data) {
 
 int main(int count, char **options) {
     int is_shared = count > 1 && !strcmp(options[1], "shared");
+    if (count > 2) spin = atoll(options[2]) * 1000;
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     cpu_set_t cpus;
     if (sched_getaffinity(0, sizeof cpus, &cpus)) return 1;

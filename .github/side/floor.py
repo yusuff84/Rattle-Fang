@@ -14,7 +14,8 @@ NAMES = {"one": ["due", "accept", "far"], "split": ["due", "b150"], "shared": ["
 
 
 def servers(binaries, names):
-    every = {"far": f"{binaries}/lazy --watch=6", "b150": f"{binaries}/lazy --watch=8", "floor-shared": f"{binaries}/floor shared", "floor-own": f"{binaries}/floor own"}
+    every = {"far": f"{binaries}/lazy --watch=6", "b150": f"{binaries}/lazy --watch=8", "floor-shared": f"{binaries}/floor shared", "floor-own": f"{binaries}/floor own",
+             "floor-20": f"{binaries}/floor shared 20", "floor-spin": f"{binaries}/floor shared 1000000"}
     return {name: every.get(name, f"{binaries}/{name}") for name in names}
 
 
@@ -34,7 +35,7 @@ def say(**row):
 
 
 def rates(binaries, place_name, repetitions):
-    client, commands, place, capacity = f"{binaries}/client", servers(binaries, [*NAMES[place_name], "axum", "gin", "floor-shared", "floor-own"]), g.layouts()[place_name], {}
+    client, commands, place, capacity = f"{binaries}/client", servers(binaries, [*NAMES[place_name], "axum", "floor-shared", "floor-own", "floor-20", "floor-spin"]), g.layouts()[place_name], {}
     capacity_of = servers(binaries, ["due", "axum"])
     for clients, batch in dict.fromkeys(cell[:2] for cell in FIXED[place_name]):
         found = {name: statistics.median(g.measure(client, command, place, clients, batch, 0, total=65536 if batch == 1 else 131072)["rps"] for _ in range(3))
