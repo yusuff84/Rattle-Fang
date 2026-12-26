@@ -63,3 +63,37 @@ jobs:
           timeout 20s python3 -I check-app-example.py
           timeout 60s python3 -I check-body-budget.py
           timeout 60s python3 -I check-sigterm.py
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [no-step, no-rearm, after-handler, after-stop, keep-listener, lose-slot, lose-linger, accept-before-slot, suspend-unregistered, upgrade-unregistered, unregistered]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check that a test rejects the mistake
+        env:
+          CONTROL: ${{ matrix.control }}
+        run: |
+          python3 -I .github/side/control.py "$CONTROL"
+          git diff -- src
+          set +e
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+          status=$?
+          set -e
+          grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
+          python3 -I .github/side/control.py "$CONTROL" "$status" "$RUNNER_TEMP/log"
