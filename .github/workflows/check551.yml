@@ -23,7 +23,14 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
           restore-keys: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-
-      - name: Check the proofs and run the tests
-        run: |
-          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Record memory and disk
+        run: (while :; do date -u +%T; free -m | sed -n 2,3p; df -h / | tail -1; sleep 60; done) > "$RUNNER_TEMP/load.txt" &
+      - name: Build Fang with proofs
+        timeout-minutes: 40
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang
+      - name: Run the tests
+        timeout-minutes: 40
+        run: bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test
+      - if: always()
+        run: tail -40 "$RUNNER_TEMP/load.txt"
