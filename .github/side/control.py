@@ -16,6 +16,7 @@ CONTROLS = {
     "none": None,
     "equivalent": (POLICY, "!may_continue || due <= now", "!may_continue || now >= due", None),
     "late-reset": (POOL, STORE + LOOP, LOOP + STORE, DURING),
+    "late-reset-again": (POOL, STORE + LOOP, STORE + LOOP + STORE, DURING),
     "forget-kept": (POOL, "                if !is_over { self.expect(connection); }\n", "", "FAILED"),
     "forget-parked": (POOL, "                self.expect(&connection);\n                slot.parked = Some(connection);\n                return;\n            }\n            let wants_write",
                       "                slot.parked = Some(connection);\n                return;\n            }\n            let wants_write", DURING),

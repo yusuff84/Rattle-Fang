@@ -263,35 +263,53 @@ fn a_connection_that_parks_during_a_sweep_keeps_its_time() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = long_waits();
     let stop = AtomicBool::new(false);
-    // The held slot stops the sweep before or after the slot of the connection.
-    for index in 0..2 {
+    for visited in [false, true] {
         for drained in [false, true] {
-            let pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
-            let (_client, first) = claimed(&pool, &listener);
-            let (_other, second) = claimed(&pool, &listener);
-            let (mut lease, busy) = if first.index == index { (first, second) } else { (second, first) };
+            let pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
+            let mut clients = Vec::new();
+            let mut leases = [None, None, None];
+            for _ in 0..3 {
+                let (client, lease) = claimed(&pool, &listener);
+                clients.push(client);
+                let index = lease.index;
+                leases[index] = Some(lease);
+            }
+            // A sweep takes the slots in order and stops at the held one. Before the visit it is
+            // the first slot. After the visit it is the last one, and the expired connection
+            // between them shows that the sweep has left the first slot.
+            let (target, blocked) = if visited { (0, 2) } else { (1, 0) };
+            let mut lease = leases[target].take().unwrap();
             lease.connection.drained = drained;
-            let since = lease.connection.since;
+            let now = lease.connection.since.checked_add(config.read_timeout).unwrap();
+            if visited {
+                let mut expired = leases[1].take().unwrap();
+                expired.connection.since = lease.connection.since;
+                pool.park(expired);
+            }
+            lease.connection.since = now;
             pool.due.store(0, Ordering::Release);
-            let held = pool.slots[1 - index].lock().unwrap();
+            let held = pool.slots[blocked].lock().unwrap();
             let pool_ref = &pool;
             thread::scope(|scope| {
-                let sweep = scope.spawn(move || pool_ref.sweep(since));
+                let sweep = scope.spawn(move || pool_ref.sweep(now));
                 let start = Instant::now();
-                while pool_ref.due.load(Ordering::Acquire) != u64::MAX {
-                    assert!(start.elapsed() < Duration::from_secs(5), "the sweep did not start");
+                while pool_ref.due.load(Ordering::Acquire) != u64::MAX || (visited && waits(pool_ref, 1)) {
+                    assert!(start.elapsed() < Duration::from_secs(5), "the sweep did not reach the held slot");
                     thread::sleep(Duration::from_millis(1));
                 }
                 pool_ref.park(lease);
                 drop(held);
                 sweep.join().unwrap().unwrap();
             });
-            let end = since.checked_add(config.read_timeout).unwrap();
+            assert!(waits(&pool, target));
+            let end = now.checked_add(config.read_timeout).unwrap();
             pool.sweep(end.checked_sub(Duration::from_nanos(1)).unwrap()).unwrap();
-            assert!(waits(&pool, index));
+            assert!(waits(&pool, target));
             pool.sweep(end).unwrap();
-            assert!(!waits(&pool, index));
-            pool.release(busy);
+            assert!(!waits(&pool, target));
+            for index in 0..3 {
+                if let Some(other) = leases[index].take() { pool.release(other); }
+            }
             assert!(pool.is_empty());
         }
     }
