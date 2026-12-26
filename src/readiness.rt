@@ -58,6 +58,11 @@ impl Readiness {
         self.register(fd, READABLE | ONE_SHOT, token)
     }
 
+    /// Register a socket that stays silent until it is armed, unless it fails or hangs up.
+    pub(super) fn add_silent(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, ONE_SHOT, token)
+    }
+
     /// Register a socket for a report after each new arrival. Several arrivals can
     /// share one report, and bytes that stay unread are not reported again. The token leaves `LASTING_TOKEN` and `ENDED_TOKEN` clear.
     pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
