@@ -1,4 +1,4 @@
-name: Worker accepts with lazy calls
+name: Calls on demand
 on:
   push:
     branches: [chore/425-sweep]
@@ -12,10 +12,19 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arm: pace, revision: this, edit: ''}
+          - {arm: p200, revision: this, edit: 's/^const BEHIND_MICROS: u64 = 100;/const BEHIND_MICROS: u64 = 200;/'}
+          - {arm: plain, revision: this, edit: 's/^const CHECKED_STEP: u32 = 16;/const CHECKED_STEP: u32 = 1_000_000_000;/'}
+          - {arm: accept, revision: 6b56da6, edit: ''}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
           commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
@@ -29,14 +38,18 @@ jobs:
       - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build the proof-enabled O3 server
         run: |
+          arm='${{ matrix.arm }}' edit='${{ matrix.edit }}'
+          if [ "${{ matrix.revision }}" != this ]; then git checkout --detach "${{ matrix.revision }}"; fi
+          if [ -n "$edit" ]; then sed -i "$edit" src/pool/pace.rt; test "$(git diff --numstat src/pool/pace.rt | cut -f1,2)" = "$(printf '1\t1')"; fi
+          git log -1 --format='%H %s'; git diff
           cd benchmarks
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
           mkdir -p "$RUNNER_TEMP/bin"
-          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/lazy"
-          sha256sum "$RUNNER_TEMP/bin/lazy"
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$arm"
+          sha256sum "$RUNNER_TEMP/bin/$arm"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bin-lazy
+          name: bin-${{ matrix.arm }}
           path: ${{ runner.temp }}/bin/
   measure:
     needs: build
@@ -46,7 +59,7 @@ jobs:
       fail-fast: false
       matrix:
         sample: [1, 2, 3, 4, 5, 6, 7, 8]
-        part: [split, shared]
+        part: [one, split, shared]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -76,4 +89,5 @@ jobs:
               env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
           }
           part=${{ matrix.part }}
-          inside .github/side/own.py "$RUNNER_TEMP/bin" "$part" 6
+          inside .github/side/pace.py "$RUNNER_TEMP/bin" "$part" "$([ "$part" = one ] && echo 4 || echo 6)"
+          if [ "$part" = shared ]; then inside .github/side/pace.py "$RUNNER_TEMP/bin" blocked 4; fi

@@ -19,6 +19,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - Concurrent HTTP/1 suspended continuations and WebSocket sessions now use private issuer-owned move-only permits under their existing shared extra allowance. Selected admissions and refunds check bounded combined counts; an inconsistent ledger fails closed. Legacy deferral releases its waiting charge before callback execution; upgraded sessions keep their charge until release. Fixed and adaptive policies and public configuration are unchanged. See [#325](https://github.com/hvckfy/Rattle-Fang/issues/325).
 
 - Concurrent HTTP/1 servers visit the connection slots to find expired connections only when one can have reached a deadline, instead of about every 10 ms. Timeouts, limits and stop behavior do not change. On one CPU with many connections this shortens the wait of new connections. [#551](https://github.com/hvckfy/Rattle-Fang/issues/551)
+- When the server may run on one CPU only, the workers of `run_concurrent` accept connections themselves instead of taking turns with a separate acceptor. Limits, timeouts and the drain do not change. While every worker is busy or every slot is in use, a new connection can wait about 10 ms before the server takes or closes it. See [bounded concurrent serving](docs/DESIGN.md#bounded-concurrent-server) and [#425](https://github.com/hvckfy/Rattle-Fang/issues/425).
 
 ### Fixed
 

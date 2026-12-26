@@ -90,7 +90,7 @@ ANCHORS = {
     "AGENTS.md": ("100644", "599e7e7cdfc31f877ca09726f5fe25aeb5f659f3"),
     ".bazelversion": ("100644", "3b74042132a683b3543766b643b14c4e8ad6d698"),
     ".github/workflows/affected-codec-gates.yml": ("100644", "2e9b6479c5e6b7527c73d4abc2cca0719c17ebb5"),
-    ".github/workflows/exchange.yml": ("100644", "b408396218b68edaf672b98784fb4734d1f940c5"),
+    ".github/workflows/exchange.yml": ("100644", "876a2ed3696e71caa24b782eb3bc541b740f22e6"),
     ".github/workflows/fang-grpc-server.yml": ("100644", "0c81b6817a644bd6c4f941cf628a1c07b63e195a"),
     ".github/workflows/fang-grpc.yml": ("100644", "825921038b18065f1cfb8b39bd8fd7b9c1248b8b"),
     ".github/workflows/fang-protobuf.yml": ("100644", "f79a89e3a89a982a09d0c633db77df0cb5f66826"),

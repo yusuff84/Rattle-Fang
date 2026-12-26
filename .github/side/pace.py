@@ -1,4 +1,4 @@
-"""One active worker that also accepts on several CPUs, against the separate acceptor and Axum. Arguments: binaries, part, repetitions."""
+"""Workers that call each other on demand, against earlier revisions and Axum. Arguments: binaries, part, repetitions."""
 import json, statistics, subprocess, sys
 from pathlib import Path
 
@@ -7,20 +7,16 @@ import gap_common as g
 
 # clients, requests per connection, requests per second or share of the capacity of the slower server
 FIXED = {"one": [(1024, 64, 13500), (1024, 64, 17500), (1024, 64, 24000), (1024, 64, 0.8), (256, 64, 0.8), (64, 64, 0.8), (256, 1, 0.6)],
-         "split": [(64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6), (256, 1, 0.6)],
-         "shared": [(64, 64, 0.8), (1024, 64, 0.8), (64, 1, 0.6), (256, 1, 0.6)]}
-FREE = {"one": [(256, 1), (1024, 64)], "split": [(64, 64), (256, 1)], "shared": [(64, 1), (256, 64), (256, 1)]}
-# near and far: the alarm after 200 or 1000 microseconds, and no call before it. b50 and b150: the alarm
-# after 1000, and a call for a free CPU by a worker that has not slept for 50 or 150 microseconds.
-NAMES = {"one": ["due", "accept", "near", "far", "axum"], "split": ["due", "b50", "own", "axum"],
-         "shared": ["due", "b50", "own", "axum"], "blocked": ["due", "near", "far", "b50"]}
+         "split": [(64, 64, 0.5), (64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)],
+         "shared": [(64, 64, 0.8), (256, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)]}
+FREE = {"one": [(256, 1), (1024, 64)], "split": [(64, 64), (256, 1)], "shared": [(256, 64), (256, 1)]}
+# p200: a worker calls for help after 200 microseconds without a rest, not 100. plain: no check whether a step has waited.
+NAMES = {"one": ["due", "accept", "pace", "plain", "axum"], "split": ["due", "pace", "p200", "plain", "axum"],
+         "shared": ["due", "pace", "p200", "plain", "axum"], "blocked": ["due", "pace", "plain"]}
 
 
 def servers(binaries, part):
-    lazy = f"{binaries}/lazy"
-    every = {"due": f"{binaries}/due", "accept": lazy, "near": f"{lazy} --watch=5", "far": f"{lazy} --watch=6",
-             "b50": f"{lazy} --watch=7", "b150": f"{lazy} --watch=8", "own": f"{lazy} --watch=9", "axum": f"{binaries}/axum"}
-    return {name: every[name] for name in NAMES[part]}
+    return {name: f"{binaries}/{name}" for name in NAMES[part]}
 
 
 def turned(names, repetition):

@@ -1,4 +1,4 @@
-use crate::pool::Pool;
+use crate::pool::{Pool, LOOK_MILLIS};
 use crate::worker_policy::{ScaleDecision, ScalePolicy};
 use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -189,11 +189,10 @@ impl Server {
         // The accept closure owns the descriptor until admit finishes waiting.
         let fd = listener.as_raw_fd();
         // On the only CPU, an acceptor would have to take turns with the workers for each connection.
-        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1) || config.listen_backlog == 4105;
+        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
         let shared = if is_only_cpu { Some(listener.clone()) } else { None };
-        let arrivals = if is_only_cpu { -1 } else { fd };
-        concurrent_sharing(shared, arrivals, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },
-            &config, router, stop, limits, max_requests)
+        let wait = |millis| if is_only_cpu { sleep(millis) } else { await_connection(fd, millis) };
+        concurrent_sharing(shared, move || listener.accept(), wait, &config, router, stop, limits, max_requests)
     }
 
     /// Serve with an explicit bounded worker range. The acceptor adds workers
@@ -204,7 +203,8 @@ impl Server {
     pub fn run_adaptive(self, router: &Router, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         let fd = listener.as_raw_fd();
-        concurrent_adaptive(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
+        concurrent_adaptive(move || listener.accept(), |millis| await_connection(fd, millis),
+            &config, router, stop, limits, max_requests)
     }
 
     fn serve(self, service: Service, stop: &AtomicBool) -> io::Result<()> {
@@ -245,9 +245,11 @@ fn listen_result(answer: isize) -> io::Result<()> {
     }
 }
 
-fn poll_listener(fd: i32) -> io::Result<bool> {
+fn poll_listener(fd: i32) -> io::Result<bool> { await_connection(fd, POLL_MILLIS) }
+
+fn await_connection(fd: i32, millis: u64) -> io::Result<bool> {
     if fd < 0 { return Err(io::Error::from_raw_os_error(EBADF)); }
-    poll_hint(poll_one(fd, POLLIN, POLL_MILLIS as u32))
+    poll_hint(poll_one(fd, POLLIN, millis as u32))
 }
 
 pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
@@ -258,35 +260,22 @@ pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
     answer
 }
 
-/// Wait for a connection, or without a listener only for the time to pass. Meanwhile
-/// call a resting worker when the alarm goes off.
-fn wait_with_alarm(pool: &Pool, listener: i32, alarm: i32) -> io::Result<bool> {
-    let start = Instant::try_now()?;
-    loop {
-        let spent = Instant::try_now()?.duration_since(start);
-        let Some(left) = Duration::from_millis(POLL_MILLIS).checked_sub(spent) else { return Ok(false); };
-        let left = left.as_millis() as u32;
-        if left == 0 { return Ok(false); }
-        let (answer, is_ready, is_due) = poll_two(listener, alarm, left);
-        if is_due { pool.relieve(); }
-        if answer <= 0 || is_ready { return poll_hint(answer); }
-    }
-}
-
-/// Poll two descriptors for input. A negative one is ignored.
-fn poll_two(first: i32, second: i32, timeout_ms: u32) -> (isize, bool, bool) {
-    // Pinned Linux x86-64 pollfd: descriptor, requested events, zero revents.
-    let [a, b, c, d] = first.to_le_bytes();
-    let [e, f, g, h] = second.to_le_bytes();
-    let mut entries = [a, b, c, d, POLLIN, 0, 0, 0, e, f, g, h, POLLIN, 0, 0, 0];
-    let answer = linux::poll(&mut entries, 2, timeout_ms);
-    (answer, entries[6] != 0, entries[14] != 0)
-}
-
-/// Wait like `poll_listener`, but not for a connection: the workers accept, and the
+/// Wait like `await_connection`, but not for a connection. If the workers accept, the
 /// acceptor only looks for what they have left.
-fn pause() -> io::Result<bool> {
-    thread::try_sleep(Duration::from_millis(POLL_MILLIS))?;
+fn sleep(millis: u64) -> io::Result<bool> {
+    thread::try_sleep(Duration::from_millis(millis))?;
+    Ok(false)
+}
+
+/// Wait until `wait` returns true, but at most for `POLL_MILLIS`. Meanwhile look after the
+/// workers as often as they need it.
+pub(super) fn stay<W: FnMut(u64) -> io::Result<bool>>(pool: &Pool, mut wait: W) -> io::Result<bool> {
+    let mut left = POLL_MILLIS;
+    while left != 0 {
+        let millis = pool.look_after(Instant::try_now()?).min(left);
+        if wait(millis)? { return Ok(true); }
+        left -= millis;
+    }
     Ok(false)
 }
 
@@ -316,13 +305,13 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 /// Serve with an acceptor that takes every connection.
 #[cfg(test)]
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    accept: F, poll: P, config: &ServerConfig,
+    accept: F, mut poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
-    concurrent_sharing(None, -1, accept, poll, config, router, stop, limits, max_requests)
+    concurrent_sharing(None, accept, |_| poll(), config, router, stop, limits, max_requests)
 }
 
-fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    shared: Option<Arc<TcpListener>>, arrivals: i32, accept: F, mut poll: P, config: &ServerConfig,
+fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut(u64) -> io::Result<bool>>(
+    shared: Option<Arc<TcpListener>>, accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -334,12 +323,12 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
         Ok(cpus) => {
-            pool.set_cpus(cpus.get());
+            // A single worker has nobody to call.
+            if limits.workers > 1 { pool.call_on_demand(cpus.get()); }
             limits.workers.saturating_sub(cpus.get())
         }
         Err(_) => 0,
     };
-    let alarm = pool.alarm_fd();
     thread::scope(|scope| {
         for _ in 0..limits.workers {
             if let Err(error) = thread::Builder::new().spawn_scoped(scope, || pool.work(spare)) {
@@ -349,18 +338,14 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
         }
         // No worker accepts before all of them have started.
         let shared = shared.map_or(Ok(()), |listener| pool.share(listener));
-        let wait = || match alarm {
-            Some(alarm) => wait_with_alarm(&pool, arrivals, alarm),
-            None => poll(),
-        };
-        let deadline = shared.and_then(|_| admit(accept, wait, &pool, stop, limits.drain_timeout));
+        let deadline = shared.and_then(|_| admit_with_tick(accept, poll, &pool, stop, limits.drain_timeout, |_| Ok(())));
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
         result
     })
 }
 
-fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut(u64) -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool,
     limits: AdaptiveConfig, max_requests: usize) -> io::Result<()> {
     if limits.minimum_workers < 2 || limits.maximum_workers > MAX_WORKERS
@@ -437,17 +422,19 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
     })
 }
 
-fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    accept: F, poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration) -> io::Result<Instant> {
-    admit_with_tick(accept, poll, pool, stop, drain_timeout, |_| Ok(()))
+#[cfg(test)]
+pub(super) fn admit<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+    accept: F, mut poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration) -> io::Result<Instant> {
+    admit_with_tick(accept, |_| poll(), pool, stop, drain_timeout, |_| Ok(()))
 }
 
-fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>,
+fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut(u64) -> io::Result<bool>,
     T: FnMut(Instant) -> io::Result<()>>(
     mut accept: F, mut poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration,
     mut tick: T) -> io::Result<Instant> {
     let mut hinted = false;
     let mut swept = None;
+    let mut looked = None;
     let outcome = loop {
         if stop.load(Ordering::Acquire) { break Ok(()); }
         let accepted = accept();
@@ -455,6 +442,11 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
             Ok(now) => now,
             Err(error) => break Err(error),
         };
+        // Constant arrivals must not keep the acceptor from the workers.
+        if is_due(looked, now, LOOK_MILLIS) {
+            looked = Some(now);
+            pool.look_after(now);
+        }
         match accepted {
             Ok((stream, peer)) => {
                 hinted = false;
@@ -463,24 +455,27 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if stop.load(Ordering::Acquire) { break Ok(()); }
-                if let Err(error) = wait_after_block(&mut hinted, || poll(), thread::try_sleep) { break Err(error); }
+                let waited = wait_after_block(&mut hinted, || stay(pool, |millis| poll(millis)),
+                    |_| stay(pool, sleep).map(|_| ()));
+                if let Err(error) = waited { break Err(error); }
             }
             Err(error) if retry_accept(&error) => (),
-            Err(error) if is_shortage(&error) => if let Err(error) = await_resources() { break Err(error); },
+            // Like `await_resources`, but the workers may need the acceptor meanwhile.
+            Err(error) if is_shortage(&error) => if let Err(error) = stay(pool, sleep) { break Err(error); },
             Err(error) => break Err(error),
         }
         // Constant arrivals must not postpone the deadlines of waiting connections.
-        let is_due = match swept {
-            Some(last) => now.duration_since(last) >= Duration::from_millis(POLL_MILLIS),
-            None => true,
-        };
-        if is_due {
+        if is_due(swept, now, POLL_MILLIS) {
             swept = Some(now);
             if let Err(error) = pool.sweep(now) { break Err(error); }
             if let Err(error) = tick(now) { break Err(error); }
         }
     };
     pool.end_admission(accept, outcome, drain_timeout)
+}
+
+fn is_due(last: Option<Instant>, now: Instant, millis: u64) -> bool {
+    last.map_or(true, |last| now.duration_since(last) >= Duration::from_millis(millis))
 }
 
 pub(super) fn retry_accept(error: &io::Error) -> bool {

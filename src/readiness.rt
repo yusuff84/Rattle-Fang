@@ -205,28 +205,6 @@ fn mark((events, token): (u32, u64)) -> u64 {
     if events & (PEER_CLOSED | HUNG_UP | FAILED) != 0 { token | ENDED_TOKEN } else { token }
 }
 
-/// A timer that `poll` reports once it has expired.
-pub(super) fn alarm() -> io::Result<OwnedFd> { owned(linux::timerfd_create(1, CLOSE_ON_EXEC | NONBLOCKING)) }
-
-pub(super) fn start_alarm(alarm: &OwnedFd, micros: u64) -> io::Result<()> {
-    // Linux x86-64 itimerspec: interval zero, then relative value (seconds, nanoseconds).
-    let [a, b, c, d, e, f, g, h] = (micros * 1000).to_le_bytes();
-    let value = [
-        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d, e, f, g, h,
-    ];
-    let mut old = [
-        0u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    ];
-    checked(linux::timerfd_settime(alarm.as_raw_fd() as u32, 0, Some(&value), &mut old)).map(|_| ())
-}
-
-pub(super) fn silence(alarm: &OwnedFd) {
-    let mut count = [0u8; 8];
-    let _ = linux::read(alarm.as_raw_fd() as u32, &mut count);
-}
-
 pub(super) fn owned(answer: isize) -> io::Result<OwnedFd> {
     let fd = checked(answer)?;
     // SAFETY: the call just returned this new descriptor and nothing else owns it.
