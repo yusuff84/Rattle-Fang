@@ -30,6 +30,8 @@ const WATCHERS: usize = 2;
 const SLOW_MICROS: u64 = 200;
 /// After a slow step so many steps call a resting worker in advance.
 const EAGER_STEPS: u32 = 1024;
+/// A worker that gets its next report this soon has not slept before it.
+const AWAKE_MICROS: u64 = 4;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. Its turn is the exhausted one, which no connection token has.
@@ -156,10 +158,20 @@ impl Watch {
     }
 }
 
-/// A worker's current step, and whether the last one was slow.
+/// What a worker knows about its own steps.
 pub(super) struct Turn {
+    /// The current step, or zero.
     number: u64,
+    began: Option<Instant>,
+    ended: Option<Instant>,
+    /// The last step was slow.
     is_slow: bool,
+    /// This worker has not slept since then.
+    awake: Option<Instant>,
+}
+
+impl Turn {
+    fn new() -> Self { Self { number: 0, began: None, ended: None, is_slow: false, awake: None } }
 }
 
 struct AdaptiveWorkers {
@@ -176,8 +188,12 @@ pub(super) struct Pool<'a> {
     alarm: std::os::fd::OwnedFd,
     /// CPUs for the workers. Without a known count every one has its own.
     cpus: usize,
-    /// Diagnostic: 0 calls in advance as before, 1 calls only for a free CPU, 2 also has a single watcher on one CPU.
-    lazy: u32,
+    /// Diagnostic: one worker is active while it keeps up. Otherwise workers call each other in advance.
+    lazy: bool,
+    /// Microseconds until the alarm.
+    slack: u64,
+    /// A worker that has not slept for so many microseconds calls another one for a free CPU. Zero never does.
+    patience: u64,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -217,12 +233,21 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
+        let (lazy, slack, patience) = match config.listen_backlog {
+            4101 => (true, 200, 0),
+            4102 => (true, 1000, 0),
+            4103 => (true, 1000, 50),
+            4104 => (true, 1000, 150),
+            _ => (false, 1000, 0),
+        };
         Ok(Self {
             readiness: Readiness::new()?,
             arrivals: RwLock::new(None),
             alarm: readiness::alarm()?,
             cpus: usize::MAX,
-            lazy: match config.listen_backlog { 4101 => 1, 4102 => 2, _ => 0 },
+            lazy,
+            slack,
+            patience,
             watch: Mutex::new(Watch::new(0, 0, 0)),
             call: Condvar::new(),
             gate: Mutex::new(None),
@@ -256,7 +281,7 @@ impl<'a> Pool<'a> {
     pub(super) fn set_cpus(&mut self, cpus: usize) { self.cpus = cpus; }
 
     /// The descriptor of the alarm, if workers rely on it.
-    pub(super) fn alarm_fd(&self) -> Option<i32> { if self.lazy == 0 { None } else { Some(self.alarm.as_raw_fd()) } }
+    pub(super) fn alarm_fd(&self) -> Option<i32> { if self.lazy { Some(self.alarm.as_raw_fd()) } else { None } }
 
     /// The alarm has gone off. Call a resting worker if a step has been going on since it started
     /// and nobody waits.
@@ -277,7 +302,7 @@ impl<'a> Pool<'a> {
         } else {
             watch.time();
             drop(watch);
-            let _ = readiness::start_alarm(&self.alarm, SLOW_MICROS);
+            let _ = readiness::start_alarm(&self.alarm, self.slack);
         }
     }
 
@@ -408,7 +433,7 @@ impl<'a> Pool<'a> {
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
-        let mut turn = Turn { number: 0, is_slow: false };
+        let mut turn = Turn::new();
         while self.step_as(&mut input, &mut turn) {
             let is_over = match (start, Instant::try_now()) {
                 (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
@@ -433,16 +458,31 @@ impl<'a> Pool<'a> {
 
     /// Take one report and act on it. False means that this worker is done.
     #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(input, &mut Turn { number: 0, is_slow: false }) }
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(input, &mut Turn::new()) }
 
     fn step_as(&self, input: &mut Input, turn: &mut Turn) -> bool {
         let report = self.next_report(turn);
-        let began = if self.lazy != 0 { Instant::try_now().ok() } else { None };
         let goes_on = self.act(report, input);
-        if let Some(began) = began {
-            turn.is_slow = began.elapsed() >= Duration::from_micros(SLOW_MICROS);
+        if self.lazy {
+            turn.ended = Instant::try_now().ok();
+            turn.is_slow = match (turn.began, turn.ended) {
+                (Some(began), Some(ended)) => ended.duration_since(began) >= Duration::from_micros(SLOW_MICROS),
+                _ => true,
+            };
         }
         goes_on
+    }
+
+    /// Note when a step begins, and whether the worker has slept before it.
+    fn begin(&self, turn: &mut Turn) {
+        if !self.lazy { return; }
+        let now = Instant::try_now().ok();
+        let has_slept = match (turn.ended, now) {
+            (Some(ended), Some(now)) => now.duration_since(ended) >= Duration::from_micros(AWAKE_MICROS),
+            _ => true,
+        };
+        if has_slept { turn.awake = now; }
+        turn.began = now;
     }
 
     fn act(&self, report: io::Result<Option<u64>>, input: &mut Input) -> bool {
@@ -472,16 +512,20 @@ impl<'a> Pool<'a> {
     fn next_report(&self, turn: &mut Turn) -> io::Result<Option<u64>> {
         if !self.join_as(turn, false) {
             let ready = self.readiness.look()?;
-            if ready.is_some() { return Ok(ready); }
+            if ready.is_some() {
+                self.begin(turn);
+                return Ok(ready);
+            }
             if !self.join_as(turn, true) { return Ok(Some(BELL)); }
         }
         let report = self.readiness.wait();
+        self.begin(turn);
         self.leave_as(turn);
         report
     }
 
     #[cfg(test)]
-    fn join_watch(&self, may_rest: bool) -> bool { self.join_as(&mut Turn { number: 0, is_slow: false }, may_rest) }
+    fn join_watch(&self, may_rest: bool) -> bool { self.join_as(&mut Turn::new(), may_rest) }
 
     /// Join the watch. While it is full, rest until called, or return false at once.
     fn join_as(&self, turn: &mut Turn, may_rest: bool) -> bool {
@@ -489,7 +533,7 @@ impl<'a> Pool<'a> {
         watch.end(turn.number);
         turn.number = 0;
         if mem::replace(&mut turn.is_slow, false) { watch.eager = EAGER_STEPS; }
-        let places = if self.lazy == 2 && self.cpus == 1 && watch.eager == 0 { 1 } else { WATCHERS };
+        let places = if self.lazy && watch.eager == 0 { 1 } else { WATCHERS };
         if watch.watchers < places {
             watch.watchers += 1;
             return true;
@@ -521,14 +565,21 @@ impl<'a> Pool<'a> {
             watch.watchers -= 1;
             return;
         }
-        // Another worker would only take turns with the busy ones. The alarm tells if one of them is slow.
-        if self.lazy != 0 && watch.busy >= self.cpus && watch.eager == 0 && !self.closed.load(Ordering::Acquire) {
-            watch.watchers -= 1;
-            if watch.is_timed { return; }
-            watch.time();
-            drop(watch);
-            let _ = readiness::start_alarm(&self.alarm, SLOW_MICROS);
-            return;
+        // This worker takes the next report soon. The alarm tells if it does not.
+        if self.lazy && watch.eager == 0 && !self.closed.load(Ordering::Acquire) {
+            let is_behind = self.patience != 0 && watch.busy < self.cpus && match (turn.awake, turn.began) {
+                (Some(awake), Some(began)) => began.duration_since(awake) >= Duration::from_micros(self.patience),
+                _ => false,
+            };
+            if !is_behind {
+                watch.watchers -= 1;
+                if watch.is_timed { return; }
+                watch.time();
+                drop(watch);
+                let _ = readiness::start_alarm(&self.alarm, self.slack);
+                return;
+            }
+            turn.awake = turn.began;
         }
         watch.resting -= 1;
         watch.called += 1;

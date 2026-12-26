@@ -1,4 +1,4 @@
-"""Workers that are called only for a free CPU or after a slow step, against earlier variants and Axum. Arguments: binaries, part, repetitions."""
+"""One active worker that calls others when it falls behind or is slow, against earlier variants and Axum. Arguments: binaries, part, repetitions."""
 import json, statistics, subprocess, sys
 from pathlib import Path
 
@@ -6,19 +6,25 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 # clients, requests per connection, requests per second or share of the capacity of the slower server
-FIXED = {"one": [(1024, 64, 13500), (1024, 64, 17500), (1024, 64, 24000), (1024, 64, 0.65), (1024, 64, 0.8), (256, 64, 0.8), (64, 64, 0.8), (256, 1, 0.6)],
-         "split": [(64, 64, 0.5), (64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.8), (64, 1, 0.6)]}
-FREE = {"one": [(256, 1), (1024, 64)], "split": [(64, 64), (256, 1)]}
+FIXED = {"one": [(1024, 64, 13500), (1024, 64, 17500), (1024, 64, 24000), (1024, 64, 0.8), (256, 64, 0.8), (64, 64, 0.8), (256, 1, 0.6)],
+         "split": [(64, 64, 0.5), (64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)],
+         "shared": [(64, 64, 0.8), (256, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)]}
+FREE = {"one": [(256, 1), (1024, 64)], "split": [(64, 64), (256, 1)], "shared": [(256, 64), (256, 1)]}
+# near and far: the alarm after 200 or 1000 microseconds, and no call before it. b50 and b150: the alarm
+# after 1000, and a call for a free CPU by a worker that has not slept for 50 or 150 microseconds.
+NAMES = {"one": ["due", "accept", "near", "far", "axum"], "split": ["due", "far", "b50", "b150", "axum"],
+         "shared": ["due", "far", "b50", "b150", "axum"], "blocked": ["due", "near", "far", "b50"]}
 
 
-def servers(binaries):
+def servers(binaries, part):
     lazy = f"{binaries}/lazy"
-    return {"due": f"{binaries}/due", "accept": lazy, "lazy": f"{lazy} --watch=5", "solo": f"{lazy} --watch=6",
-            "pair": f"{binaries}/watch --watch=4", "axum": f"{binaries}/axum"}
+    every = {"due": f"{binaries}/due", "accept": lazy, "near": f"{lazy} --watch=5", "far": f"{lazy} --watch=6",
+             "b50": f"{lazy} --watch=7", "b150": f"{lazy} --watch=8", "axum": f"{binaries}/axum"}
+    return {name: every[name] for name in NAMES[part]}
 
 
 def turned(names, repetition):
-    turn = repetition * 5 % len(names)
+    turn = repetition % len(names)
     order = names[turn:] + names[:turn]
     return order if repetition % 2 else order[::-1]
 
@@ -28,7 +34,7 @@ def say(**row):
 
 
 def rates(binaries, place_name, repetitions):
-    client, commands, place, capacity = f"{binaries}/client", servers(binaries), g.layouts()[place_name], {}
+    client, commands, place, capacity = f"{binaries}/client", servers(binaries, place_name), g.layouts()[place_name], {}
     for clients, batch in dict.fromkeys(cell[:2] for cell in FIXED[place_name]):
         found = {name: statistics.median(g.measure(client, commands[name], place, clients, batch, 0, total=65536 if batch == 1 else 131072)["rps"] for _ in range(3))
                  for name in ("due", "axum")}
@@ -49,8 +55,7 @@ def rates(binaries, place_name, repetitions):
 
 def blocked(binaries, repetitions):
     """Requests whose handlers do not wait, while a few clients keep other handlers blocked."""
-    client, commands = f"{binaries}/client", servers(binaries)
-    del commands["axum"]  # Its benchmark server has no handler that blocks.
+    client, commands = f"{binaries}/client", servers(binaries, "blocked")  # The Axum server has no handler that blocks.
     places = g.layouts()
     for repetition in range(repetitions):
         for place_name in ("one", "split"):
