@@ -124,3 +124,8 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+
+-- Linux getrusage fills a fixed-size x86-64 rusage. The output is a zeroed 144-byte array.
+pub pool-pace-waits-getrusage-requires-clause-buffer_2 {𝓁} :
+    needs.pool-pace-waits-getrusage-requires-clause-buffer_2-goal {𝓁}
+pool-pace-waits-getrusage-requires-clause-buffer_2 _ = refl
