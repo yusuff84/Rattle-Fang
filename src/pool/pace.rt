@@ -56,13 +56,17 @@ pub(super) struct Pace {
     left: Option<Instant>,
     /// When the current step of each worker began.
     steps: Vec<Option<Instant>>,
+    /// Workers in a step.
+    active: usize,
+    /// Those that had been away for long when the acceptor looked. They probably need no CPU.
+    away: usize,
 }
 
 impl Pace {
     pub(super) fn new(cpus: usize) -> Self {
         Self {
             cpus, on_demand_until: None, in_advance_until: None, taken: 0, counted: None, is_busy: false,
-            left: None, steps: Vec::new(),
+            left: None, steps: Vec::new(), active: 0, away: 0,
         }
     }
 
@@ -104,6 +108,8 @@ impl Pace {
             let away = passed(now, left);
             if away >= Duration::from_micros(AWAY_MICROS) { self.learn(now, away, true); }
         }
+        let limit = Duration::from_micros(AWAY_MICROS);
+        self.away = self.steps.iter().filter(|step| matches!(step, Some(began) if passed(now, *began) >= limit)).count();
         if self.counted.map_or(true, |since| passed(now, since) >= Duration::from_millis(COUNT_MILLIS)) {
             self.is_busy = self.taken >= BUSY_REPORTS;
             self.taken = 0;
@@ -135,23 +141,20 @@ impl Pace {
     /// Whether a worker needs help that a free CPU can give.
     fn is_behind(&self, worker: &Worker) -> bool {
         let (Some(now), Some(since)) = (worker.began, worker.busy_since) else { return true };
-        passed(now, since) >= Duration::from_micros(BEHIND_MICROS) && self.running(now) < self.cpus
-    }
-
-    /// Counts the workers that use a CPU.
-    fn running(&self, now: Instant) -> usize {
-        let limit = Duration::from_micros(AWAY_MICROS);
-        self.steps.iter().filter(|step| matches!(step, Some(began) if passed(now, *began) < limit)).count()
+        passed(now, since) >= Duration::from_micros(BEHIND_MICROS) && self.active.saturating_sub(self.away) < self.cpus
     }
 
     fn note(&mut self, worker: &mut Worker, began: Option<Instant>) {
-        match worker.place {
-            Some(place) => self.steps[place] = began,
+        let place = match worker.place {
+            Some(place) => place,
             None => {
-                worker.place = Some(self.steps.len());
-                self.steps.push(began);
+                self.steps.push(None);
+                self.steps.len() - 1
             }
-        }
+        };
+        worker.place = Some(place);
+        self.active = self.active + usize::from(began.is_some()) - usize::from(self.steps[place].is_some());
+        self.steps[place] = began;
     }
 }
 
@@ -340,13 +343,22 @@ fn a_worker_calls_for_help_only_when_it_is_behind_and_a_cpu_is_free() {
         }
     }
     // A step that goes on for long does not need its CPU.
-    let (mut pace, mut worker) = allowed(2, now);
-    let mut other = Worker::new();
-    other.begin(Some(now));
-    pace.begin_step(&mut other, false);
-    for (start, is_called) in [(399, false), (424, false), (449, false), (474, false), (499, false), (524, true)] {
-        assert_eq!(takes(&mut pace, &mut worker, later(now, start)), is_called);
-        comes_back(&mut pace, &mut worker, later(now, start + 20));
+    for (time, is_helped) in [(499, false), (500, true)] {
+        let (mut pace, mut worker) = allowed(2, now);
+        let mut other = Worker::new();
+        other.begin(Some(now));
+        pace.begin_step(&mut other, false);
+        assert!(pace.look(later(now, time), true));
+        for start in [500, 525, 550, 575, 600] {
+            assert_eq!(takes(&mut pace, &mut worker, later(now, start)), is_helped && start == 600);
+            comes_back(&mut pace, &mut worker, later(now, start + 20));
+        }
+        // It comes back and waits.
+        other.waits = None;
+        other.end(Some(later(now, 620)));
+        pace.wait(&mut other);
+        pace.wait(&mut worker);
+        assert_eq!(pace.active, 0);
     }
 }
 

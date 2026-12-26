@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        control: [none, no-lease, no-threshold, one-place, no-long-step, no-cap, shorter-wins, no-away, watched-away, keep-left, no-help, no-free-cpu, away-runs, ask-again, no-rest, no-waits, no-call, no-end, no-close, stop-only, busy-acceptor, long-stay]
+        control: [none, no-lease, no-threshold, one-place, no-long-step, no-cap, shorter-wins, no-away, watched-away, keep-left, no-help, no-free-cpu, away-runs, stays-active, ask-again, no-rest, no-waits, no-call, no-end, no-close, stop-only, busy-acceptor, long-stay]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
