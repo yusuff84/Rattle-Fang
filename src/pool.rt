@@ -15,7 +15,7 @@ use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,10 @@ pub(super) const TURN: u32 = 2;
 pub(super) const BATCH: u32 = 3;
 pub(super) const FIRST: u32 = 4;
 pub(super) const BULK: u32 = 5;
+// The listener reports every arrival, and several workers can accept at a time.
+pub(super) const EDGE: u32 = 6;
+pub(super) const EDGE_BATCH: u32 = 7;
+pub(super) const EDGE_PARK: u32 = 8;
 const LARGEST_BATCH: usize = 64;
 
 mod identity;
@@ -131,6 +135,7 @@ pub(super) struct Pool<'a> {
     /// The listener, if the workers accept. One of them holds the lock for one accept.
     arrivals: Mutex<Option<Arc<TcpListener>>>,
     listener: i32,
+    shared: RwLock<Option<Arc<TcpListener>>>,
     /// The last look at the listener found a waiting connection.
     waiting: AtomicBool,
     readiness: Readiness,
@@ -173,11 +178,12 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
-        let mode = if config.listen_backlog > 4096 && config.listen_backlog < 4104 { config.listen_backlog - 4096 } else { 0 };
+        let mode = if config.listen_backlog > 4096 && config.listen_backlog < 4105 { config.listen_backlog - 4096 } else { 0 };
         Ok(Self {
             mode,
             arrivals: Mutex::new(None),
             listener: -1,
+            shared: RwLock::new(None),
             waiting: AtomicBool::new(false),
             readiness: Readiness::new()?,
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
@@ -205,6 +211,11 @@ impl<'a> Pool<'a> {
     /// Let the workers accept connections.
     pub(super) fn share(&mut self, listener: Arc<TcpListener>) -> io::Result<()> {
         self.listener = listener.as_raw_fd();
+        if self.mode >= EDGE {
+            self.readiness.add_lasting(self.listener, LISTENER)?;
+            self.shared = RwLock::new(Some(listener));
+            return Ok(());
+        }
         self.readiness.add(self.listener, LISTENER)?;
         self.arrivals = Mutex::new(Some(listener));
         Ok(())
@@ -215,10 +226,47 @@ impl<'a> Pool<'a> {
     /// Whether a worker waits for reports, so that nobody else has to look at the listener.
     pub(super) fn is_watched(&self) -> bool { self.watch.lock().unwrap().watchers != 0 }
 
-    pub(super) fn arm_listener(&self) { let _ = self.readiness.arm(self.listener, LISTENER); }
+    pub(super) fn arm_listener(&self) {
+        // A lasting registration reports every later arrival by itself.
+        if self.mode < EDGE { let _ = self.readiness.arm(self.listener, LISTENER); }
+    }
+
+    fn accept_shared(&self, input: &mut Input) {
+        let mut first = None;
+        {
+            let shared = self.shared.read().unwrap();
+            let Some(listener) = shared.as_ref() else { return };
+            let mut count = 0;
+            while self.may_continue() {
+                match listener.accept() {
+                    Ok((stream, peer)) => {
+                        let Ok(now) = Instant::try_now() else { break };
+                        let Some(lease) = self.place(stream, Some(peer), now) else { continue };
+                        count += 1;
+                        if self.mode == EDGE_PARK || first.is_some() { self.park(lease); } else { first = Some(lease); }
+                        if self.mode == EDGE || count == LARGEST_BATCH {
+                            // Several arrivals can share a report, so ask for another one.
+                            let _ = self.readiness.arm_lasting(self.listener, LISTENER);
+                            break;
+                        }
+                        if crate::server::poll_one(self.listener, 1, 0) <= 0 { break; }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(error) if crate::server::retry_accept(&error) => (),
+                    Err(error) if crate::server::is_shortage(&error) => break,
+                    Err(error) => {
+                        *self.failure.lock().unwrap() = Some(error);
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(lease) = first { self.serve(lease, input); }
+    }
 
     /// Accept a waiting connection and serve it at once.
     fn accept(&self, input: &mut Input) {
+        if self.mode >= EDGE { return self.accept_shared(input); }
         let Some((lease, others)) = self.arrive() else { return };
         for other in others { self.park(other); }
         self.serve(lease, input);
@@ -860,6 +908,7 @@ impl<'a> Pool<'a> {
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
             .ok_or(io::ErrorKind::InvalidInput.into()));
         *self.arrivals.lock().unwrap() = None;
+        *self.shared.write().unwrap() = None;
         drop(accept);
         if let Ok(end) = &deadline { *gate = Some(*end); }
         deadline

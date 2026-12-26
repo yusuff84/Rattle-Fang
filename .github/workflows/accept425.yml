@@ -73,4 +73,4 @@ jobs:
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
-            python3 -I .github/side/accept.py "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/bin/variants" "$RUNNER_TEMP/bin/axum" 4
+            python3 -I .github/side/accept.py "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/bin/variants" "$RUNNER_TEMP/bin/axum" 5
