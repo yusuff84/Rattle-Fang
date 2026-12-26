@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 /// With one watcher, every report on a quiet server would also need a handover.
 pub(super) const WATCHERS: usize = 2;
 /// The acceptor comes back this often while the workers call on demand.
-pub(super) const LOOK_MILLIS: u64 = 1;
+pub(crate) const LOOK_MILLIS: u64 = 1;
 /// It allows them to do so for this long. If it is late, they call in advance.
 const LEASE_MILLIS: u64 = 4;
 /// It counts the reports of this time, and allows calls on demand if there are enough.

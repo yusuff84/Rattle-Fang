@@ -15,6 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         revision: [this]
+        cpus: ['0-3', '0', '0,1']
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -47,7 +48,7 @@ jobs:
             grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
             if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
           }
-          for repetition in 1 2 3; do run; run --run_under='/usr/bin/taskset -c 0'; run --run_under='/usr/bin/taskset -c 0,1'; done
+          for repetition in 1 2 3; do run --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}'; done
           exit "$failed"
   consumer:
     runs-on: ubuntu-24.04
@@ -56,6 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         revision: [this]
+        cpus: ['0-3', '0', '0,1']
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -83,10 +85,10 @@ jobs:
           options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors --nocache_test_results)
           tests=(//:standalone_server_test //:interruption_example_test //:routing_loopback_test //:compose_serving_test //:context_loopback_test //:app_loopback_test
             //:large_body_example_test //:body_reader_example_test //:in_process_test //:upload_example_test //:sse_example_test //:rest_example_test //:request_log_example_test)
-          bazel test "${options[@]}" "${tests[@]}"
-          for repetition in 1 2 3; do bazel test "${options[@]}" --run_under='/usr/bin/taskset -c 0' "${tests[@]}" 2>&1 | grep -E 'PASSED|FAILED|passed|failed'; done
+          for repetition in 1 2; do bazel test "${options[@]}" --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}' "${tests[@]}"; done
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
-          for prefix in '' 'taskset -c 0' 'taskset -c 0,1' '' 'taskset -c 0'; do
+          prefix='taskset -c ${{ matrix.cpus }}'
+          for repetition in 1 2; do
             echo "== ${prefix:-every CPU}"
             timeout 20s $prefix python3 -I check-app-example.py
             timeout 60s $prefix python3 -I check-body-budget.py
