@@ -191,7 +191,8 @@ impl Server {
         // On the only CPU, an acceptor would have to take turns with the workers for each connection.
         let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
         let shared = if is_only_cpu { Some(listener.clone()) } else { None };
-        concurrent_sharing(shared, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },
+        let arrivals = if is_only_cpu { -1 } else { fd };
+        concurrent_sharing(shared, arrivals, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },
             &config, router, stop, limits, max_requests)
     }
 
@@ -257,6 +258,31 @@ pub(super) fn poll_one(fd: i32, events: u8, timeout_ms: u32) -> isize {
     answer
 }
 
+/// Wait for a connection, or without a listener only for the time to pass. Meanwhile
+/// call a resting worker when the alarm goes off.
+fn wait_with_alarm(pool: &Pool, listener: i32, alarm: i32) -> io::Result<bool> {
+    let start = Instant::try_now()?;
+    loop {
+        let spent = Instant::try_now()?.duration_since(start);
+        let Some(left) = Duration::from_millis(POLL_MILLIS).checked_sub(spent) else { return Ok(false); };
+        let left = left.as_millis() as u32;
+        if left == 0 { return Ok(false); }
+        let (answer, is_ready, is_due) = poll_two(listener, alarm, left);
+        if is_due { pool.relieve(); }
+        if answer <= 0 || is_ready { return poll_hint(answer); }
+    }
+}
+
+/// Poll two descriptors for input. A negative one is ignored.
+fn poll_two(first: i32, second: i32, timeout_ms: u32) -> (isize, bool, bool) {
+    // Pinned Linux x86-64 pollfd: descriptor, requested events, zero revents.
+    let [a, b, c, d] = first.to_le_bytes();
+    let [e, f, g, h] = second.to_le_bytes();
+    let mut entries = [a, b, c, d, POLLIN, 0, 0, 0, e, f, g, h, POLLIN, 0, 0, 0];
+    let answer = linux::poll(&mut entries, 2, timeout_ms);
+    (answer, entries[6] != 0, entries[14] != 0)
+}
+
 /// Wait like `poll_listener`, but not for a connection: the workers accept, and the
 /// acceptor only looks for what they have left.
 fn pause() -> io::Result<bool> {
@@ -292,11 +318,11 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
     accept: F, poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
-    concurrent_sharing(None, accept, poll, config, router, stop, limits, max_requests)
+    concurrent_sharing(None, -1, accept, poll, config, router, stop, limits, max_requests)
 }
 
 fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    shared: Option<Arc<TcpListener>>, accept: F, poll: P, config: &ServerConfig,
+    shared: Option<Arc<TcpListener>>, arrivals: i32, accept: F, mut poll: P, config: &ServerConfig,
     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -307,9 +333,13 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
     pool.enable_deferred(limits.queue_capacity);
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
-        Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
+        Ok(cpus) => {
+            pool.set_cpus(cpus.get());
+            limits.workers.saturating_sub(cpus.get())
+        }
         Err(_) => 0,
     };
+    let alarm = pool.alarm_fd();
     thread::scope(|scope| {
         for _ in 0..limits.workers {
             if let Err(error) = thread::Builder::new().spawn_scoped(scope, || pool.work(spare)) {
@@ -319,7 +349,11 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
         }
         // No worker accepts before all of them have started.
         let shared = shared.map_or(Ok(()), |listener| pool.share(listener));
-        let deadline = shared.and_then(|_| admit(accept, poll, &pool, stop, limits.drain_timeout));
+        let wait = || match alarm {
+            Some(alarm) => wait_with_alarm(&pool, arrivals, alarm),
+            None => poll(),
+        };
+        let deadline = shared.and_then(|_| admit(accept, wait, &pool, stop, limits.drain_timeout));
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
         result

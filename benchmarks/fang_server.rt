@@ -23,7 +23,7 @@ fn main() -> io::Result<()> {
         if option == b"--backlog=128" && !backlog_set {
             config.listen_backlog = 128;
             backlog_set = true;
-        } else if option.len() == 9 && option.starts_with(b"--watch=") && option[8] >= b'0' && option[8] <= b'4' && !backlog_set {
+        } else if (option == b"--watch=5" || option == b"--watch=6") && !backlog_set {
             config.listen_backlog = 4096 + (option[8] - b'0') as u32;
             backlog_set = true;
         } else if (option == b"--workers=64" || option == b"--workers=256" || option == b"--workers=512" || option == b"--workers=768" || option == b"--workers=1024") && !workers_set {

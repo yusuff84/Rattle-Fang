@@ -26,6 +26,10 @@ const TURN_MICROS: u64 = 100;
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
 const WATCHERS: usize = 2;
+/// A step that takes longer than this is slow, for example because its handler waits.
+const SLOW_MICROS: u64 = 200;
+/// After a slow step so many steps call a resting worker in advance.
+const EAGER_STEPS: u32 = 1024;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. Its turn is the exhausted one, which no connection token has.
@@ -113,6 +117,49 @@ struct Watch {
     retiring: usize,
     /// Reserved or active adaptive workers. Fixed pools do not use this count.
     live: usize,
+    /// Workers that act on a report.
+    busy: usize,
+    /// Steps begun so far. A step is known by its number.
+    steps: u64,
+    /// The alarm runs. The steps up to `mark` had begun before, and `pending` of them go on.
+    is_timed: bool,
+    mark: u64,
+    pending: usize,
+    /// Steps that still call a resting worker in advance.
+    eager: u32,
+}
+
+impl Watch {
+    fn new(watchers: usize, resting: usize, live: usize) -> Self {
+        Self { watchers, resting, called: 0, retiring: 0, live, busy: 0, steps: 0, is_timed: false, mark: 0, pending: 0, eager: 0 }
+    }
+
+    fn begin(&mut self) -> u64 {
+        self.busy += 1;
+        self.steps += 1;
+        self.eager = self.eager.saturating_sub(1);
+        self.steps
+    }
+
+    /// Number zero stands for no step.
+    fn end(&mut self, number: u64) {
+        if number == 0 { return; }
+        self.busy = self.busy.saturating_sub(1);
+        if number <= self.mark { self.pending = self.pending.saturating_sub(1); }
+    }
+
+    /// Remember the steps that go on while the alarm starts.
+    fn time(&mut self) {
+        self.is_timed = true;
+        self.mark = self.steps;
+        self.pending = self.busy;
+    }
+}
+
+/// A worker's current step, and whether the last one was slow.
+pub(super) struct Turn {
+    number: u64,
+    is_slow: bool,
 }
 
 struct AdaptiveWorkers {
@@ -125,9 +172,12 @@ pub(super) struct Pool<'a> {
     readiness: Readiness,
     /// The listener, if the workers accept connections too, until admission ends.
     arrivals: RwLock<Option<Arc<TcpListener>>>,
-    /// Diagnostic switches: how many workers watch, and whether the last one calls another.
-    watchers: usize,
-    calls: bool,
+    /// Wakes the acceptor when a step may be slow while no worker waits.
+    alarm: std::os::fd::OwnedFd,
+    /// CPUs for the workers. Without a known count every one has its own.
+    cpus: usize,
+    /// Diagnostic: 0 calls in advance as before, 1 calls only for a free CPU, 2 also has a single watcher on one CPU.
+    lazy: u32,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -167,19 +217,13 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
-        let (watchers, calls) = match config.listen_backlog {
-            4097 => (8, true),
-            4098 => (1, false),
-            4099 => (1, true),
-            4100 => (2, false),
-            _ => (WATCHERS, true),
-        };
         Ok(Self {
-            watchers,
-            calls,
             readiness: Readiness::new()?,
             arrivals: RwLock::new(None),
-            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
+            alarm: readiness::alarm()?,
+            cpus: usize::MAX,
+            lazy: match config.listen_backlog { 4101 => 1, 4102 => 2, _ => 0 },
+            watch: Mutex::new(Watch::new(0, 0, 0)),
             call: Condvar::new(),
             gate: Mutex::new(None),
             open: Arc::new(AtomicBool::new(true)),
@@ -207,6 +251,34 @@ impl<'a> Pool<'a> {
         self.readiness.add_lasting(listener.as_raw_fd(), LISTENER)?;
         *arrivals = Some(listener);
         Ok(())
+    }
+
+    pub(super) fn set_cpus(&mut self, cpus: usize) { self.cpus = cpus; }
+
+    /// The descriptor of the alarm, if workers rely on it.
+    pub(super) fn alarm_fd(&self) -> Option<i32> { if self.lazy == 0 { None } else { Some(self.alarm.as_raw_fd()) } }
+
+    /// The alarm has gone off. Call a resting worker if a step has been going on since it started
+    /// and nobody waits.
+    pub(super) fn relieve(&self) {
+        readiness::silence(&self.alarm);
+        let mut watch = self.watch.lock().unwrap();
+        if !watch.is_timed { return; }
+        watch.is_timed = false;
+        let is_stuck = watch.pending != 0;
+        if is_stuck { watch.eager = EAGER_STEPS; }
+        if watch.watchers != 0 || watch.resting <= watch.retiring { return; }
+        if is_stuck {
+            watch.resting -= 1;
+            watch.called += 1;
+            watch.watchers += 1;
+            drop(watch);
+            self.call.notify_one();
+        } else {
+            watch.time();
+            drop(watch);
+            let _ = readiness::start_alarm(&self.alarm, SLOW_MICROS);
+        }
     }
 
     /// Accept the connections that have arrived into free slots. Their requests then wait for
@@ -336,7 +408,8 @@ impl<'a> Pool<'a> {
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
-        while self.step(&mut input) {
+        let mut turn = Turn { number: 0, is_slow: false };
+        while self.step_as(&mut input, &mut turn) {
             let is_over = match (start, Instant::try_now()) {
                 (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
@@ -359,8 +432,21 @@ impl<'a> Pool<'a> {
     }
 
     /// Take one report and act on it. False means that this worker is done.
-    pub(super) fn step(&self, input: &mut Input) -> bool {
-        match self.next_report() {
+    #[cfg(test)]
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(input, &mut Turn { number: 0, is_slow: false }) }
+
+    fn step_as(&self, input: &mut Input, turn: &mut Turn) -> bool {
+        let report = self.next_report(turn);
+        let began = if self.lazy != 0 { Instant::try_now().ok() } else { None };
+        let goes_on = self.act(report, input);
+        if let Some(began) = began {
+            turn.is_slow = began.elapsed() >= Duration::from_micros(SLOW_MICROS);
+        }
+        goes_on
+    }
+
+    fn act(&self, report: io::Result<Option<u64>>, input: &mut Input) -> bool {
+        match report {
             Ok(Some(BELL)) => return false,
             Ok(Some(LISTENER)) => self.arrive(),
             Ok(Some(token)) => {
@@ -383,25 +469,35 @@ impl<'a> Pool<'a> {
 
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
-    fn next_report(&self) -> io::Result<Option<u64>> {
-        if !self.join_watch(false) {
+    fn next_report(&self, turn: &mut Turn) -> io::Result<Option<u64>> {
+        if !self.join_as(turn, false) {
             let ready = self.readiness.look()?;
             if ready.is_some() { return Ok(ready); }
-            if !self.join_watch(true) { return Ok(Some(BELL)); }
+            if !self.join_as(turn, true) { return Ok(Some(BELL)); }
         }
         let report = self.readiness.wait();
-        self.leave_watch();
+        self.leave_as(turn);
         report
     }
 
+    #[cfg(test)]
+    fn join_watch(&self, may_rest: bool) -> bool { self.join_as(&mut Turn { number: 0, is_slow: false }, may_rest) }
+
     /// Join the watch. While it is full, rest until called, or return false at once.
-    fn join_watch(&self, may_rest: bool) -> bool {
+    fn join_as(&self, turn: &mut Turn, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers < self.watchers {
+        watch.end(turn.number);
+        turn.number = 0;
+        if mem::replace(&mut turn.is_slow, false) { watch.eager = EAGER_STEPS; }
+        let places = if self.lazy == 2 && self.cpus == 1 && watch.eager == 0 { 1 } else { WATCHERS };
+        if watch.watchers < places {
             watch.watchers += 1;
             return true;
         }
-        if !may_rest { return false; }
+        if !may_rest {
+            turn.number = watch.begin();
+            return false;
+        }
         watch.resting += 1;
         while watch.called == 0 && watch.retiring == 0 { watch = self.call.wait(watch).unwrap(); }
         if watch.called != 0 {
@@ -418,11 +514,20 @@ impl<'a> Pool<'a> {
 
     /// The last watcher calls a resting worker first, so the next report never
     /// waits for a handler. At the end the workers call each other this way.
-    fn leave_watch(&self) {
+    fn leave_as(&self, turn: &mut Turn) {
         let mut watch = self.watch.lock().unwrap();
-        let is_quiet = !self.calls && !self.closed.load(Ordering::Acquire);
-        if is_quiet || watch.watchers > 1 || watch.resting <= watch.retiring {
+        turn.number = watch.begin();
+        if watch.watchers > 1 || watch.resting <= watch.retiring {
             watch.watchers -= 1;
+            return;
+        }
+        // Another worker would only take turns with the busy ones. The alarm tells if one of them is slow.
+        if self.lazy != 0 && watch.busy >= self.cpus && watch.eager == 0 && !self.closed.load(Ordering::Acquire) {
+            watch.watchers -= 1;
+            if watch.is_timed { return; }
+            watch.time();
+            drop(watch);
+            let _ = readiness::start_alarm(&self.alarm, SLOW_MICROS);
             return;
         }
         watch.resting -= 1;
@@ -1744,7 +1849,7 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // Eight workers on four CPUs.
     for (watchers, resting, crowded) in [(0, 0, true), (2, 1, true), (2, 2, false), (1, 7, false)] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0 };
+        *pool.watch.lock().unwrap() = Watch::new(watchers, resting, 0);
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
@@ -1757,13 +1862,13 @@ fn adaptive_growth_rechecks_watcher_capacity() {
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
     pool.enable_adaptive(2, 4, Some(2));
-    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2 };
+    *pool.watch.lock().unwrap() = Watch::new(2, 0, 2);
     assert_eq!(pool.reserve_growth(1, 1), 0);
     assert_eq!(pool.reserve_growth(1, 2), 1);
     pool.cancel_worker_reservations(1);
     assert_eq!(pool.reserve_growth(9, 2), 2);
     pool.cancel_worker_reservations(2);
-    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2 };
+    *pool.watch.lock().unwrap() = Watch::new(1, 1, 2);
     assert_eq!(pool.reserve_growth(2, 1), 0);
 }
 
