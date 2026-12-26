@@ -1,0 +1,105 @@
+name: Worker accept check
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Run the unit tests
+        run: |
+          set +e
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+          status=$?
+          set -e
+          grep -E 'FAILED|panicked|test result|goals that|^error|^ok .*(accept|connection|acceptor|worker)' "$RUNNER_TEMP/log" | head -80 || true
+          if [ "$status" != 0 ]; then tail -c 9000 "$RUNNER_TEMP/log"; fi
+          exit "$status"
+      - name: Prepare the profiler copy
+        if: always()
+        run: |
+          python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
+          python3 -I tools/fang-prof/prepare_core.py --source . --destination "$RUNNER_TEMP/core"
+          grep -n 'ACCEPT_CALL\|ADMISSION' "$RUNNER_TEMP/core/src/pool.rt" "$RUNNER_TEMP/core/src/server.rt"
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Run the consumer servers
+        run: |
+          cd tests/consumer
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          bazel test "${options[@]}" --test_output=errors //:standalone_server_test //:interruption_example_test //:routing_loopback_test //:compose_serving_test \
+            //:context_loopback_test //:app_loopback_test //:large_body_example_test //:body_reader_example_test //:in_process_test //:upload_example_test //:sse_example_test
+          bazel build "${options[@]}" //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
+          timeout 20s python3 -I check-app-example.py
+          timeout 60s python3 -I check-body-budget.py
+          timeout 60s python3 -I check-sigterm.py
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [no-step, no-rearm, no-limit, one-each, after-stop, keep-listener, lose-slot, lose-linger, accept-before-slot, late-clock]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check that a test rejects the mistake
+        env:
+          CONTROL: ${{ matrix.control }}
+        run: |
+          python3 -I .github/side/control.py "$CONTROL"
+          git diff -- src
+          set +e
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+          status=$?
+          set -e
+          grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
+          python3 -I .github/side/control.py "$CONTROL" "$status" "$RUNNER_TEMP/log"

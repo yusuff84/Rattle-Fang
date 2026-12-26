@@ -73,7 +73,7 @@ INJECTIONS = {
         ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
         ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
         ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
-        ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
+        ("fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
          "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
@@ -182,6 +182,15 @@ HANDLERS = {
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values).map_err(ErrorClass::Typed)\n        },\n        Handler::Reading(f, _) => {\n            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values, body).map_err(ErrorClass::Typed)\n        },",
 }
 
+
+# The workers accept as well. Their calls share the stage of the acceptor's call.
+WORKER_ACCEPT = {
+    "            let accepted = listener.accept();":
+        "            let accepted = {\n"
+        "                let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
+        "                listener.accept()\n"
+        "            };",
+}
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
@@ -1072,7 +1081,7 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in WS_POOL.items():
                 text = replace_once(text, old, new)
             stages.extend(WS_POOL_STAGES)
-            for old, new in TAIL_HANDOFFS.items():
+            for old, new in (WORKER_ACCEPT | TAIL_HANDOFFS).items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.
