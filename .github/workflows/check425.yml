@@ -94,3 +94,16 @@ jobs:
             timeout 60s $prefix python3 -I check-body-budget.py
             timeout 60s $prefix python3 -I check-sigterm.py
           done
+  profiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare the profiler copy and check the impact rules
+        run: |
+          python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
+          python3 -I tools/fang-prof/prepare_core.py --source . --destination "$RUNNER_TEMP/core"
+          grep -n 'WORKER_WAIT\|WATCH_JOIN\|WATCH_LEAVE\|ACCEPT_CALL\|ADMISSION' "$RUNNER_TEMP/core/src/pool.rt" "$RUNNER_TEMP/core/src/server.rt"
+          python3 -I scripts/test-ci-impact.py 2>&1 | tail -5
