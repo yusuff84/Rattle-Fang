@@ -585,9 +585,13 @@ impl<'a> Pool<'a> {
                 Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
                 Next::Upgrade(head, handler) => {
                     lease.connection.served = served + 1;
+                    if !self.enroll(&mut lease) { return self.release(lease); }
                     return self.upgrade(lease, input, head, handler);
                 }
-                Next::Deferred(reply) => return self.suspend(lease, input, reply),
+                Next::Deferred(reply) => {
+                    if !self.enroll(&mut lease) { return self.release(lease); }
+                    return self.suspend(lease, input, reply);
+                }
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
@@ -595,6 +599,15 @@ impl<'a> Pool<'a> {
                 return self.park(lease);
             }
         }
+    }
+
+    /// Register a connection that has not waited in its slot yet. Suspended and
+    /// upgraded connections rearm a registration, so they need one.
+    fn enroll(&self, lease: &mut Lease) -> bool {
+        if lease.connection.registered { return true; }
+        let Some(token) = identity::pack(lease.index, lease.turn, false) else { return false; };
+        lease.connection.registered = self.readiness.add_silent(lease.connection.stream.as_raw_fd(), token).is_ok();
+        lease.connection.registered
     }
 
     fn reject_deferred(&self, mut lease: Lease, version: crate::protocol::Version, is_head: bool) {
