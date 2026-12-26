@@ -1,53 +1,15 @@
 name: Fang optional HS256 JWT profile
 
 on:
-  pull_request:
-    paths:
-      - 'packages/fang-jose/**'
-      - 'packages/fang-crypto/**'
-      - 'src/**'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - 'packages/fang-tls-openssl/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/ci/check_graph.py'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - '.github/workflows/fang-jose.yml'
-      - '.bazelversion'
   push:
-    branches: [master]
-    paths:
-      - 'packages/fang-jose/**'
-      - 'packages/fang-crypto/**'
-      - 'src/**'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - 'packages/fang-tls-openssl/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/ci/check_graph.py'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - '.github/workflows/fang-jose.yml'
-      - '.bazelversion'
-  workflow_dispatch:
+    branches: [chore/425-sweep]
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   jose:
@@ -73,13 +35,11 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
-        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Install pinned independent peer and system-mode reference
         run: bash packages/fang-tls-openssl/ci/install-openssl.sh

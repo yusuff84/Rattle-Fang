@@ -1,57 +1,15 @@
 name: Fang profiling toolkit
 
 on:
-  pull_request:
-    paths:
-      - 'tools/fang-prof/**'
-      - '.github/workflows/profiler.yml'
-      - 'src/**'
-      - 'packages/fang-grpc/**'
-      - 'packages/fang-protobuf/**'
-      - 'packages/fang-https-openssl/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - 'packages/fang-tls-openssl/ci/install-openssl.sh'
-      - 'tests/http2_wire.py'
-      - 'tests/consumer/http2_fixture.rt'
-      - 'tests/consumer/BUILD.bazel'
-      - 'tests/consumer/MODULE.bazel*'
-      - 'proofs/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - '.bazel*'
   push:
-    branches: [master]
-    paths:
-      - 'tools/fang-prof/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - '.github/workflows/profiler.yml'
-  workflow_dispatch:
-    inputs:
-      baseline_sha:
-        description: 'Exact reviewed baseline commit SHA (compatible fixture and build inputs)'
-        default: '1534c59145b6251f4abbcb624c5f3944f329cf42'
-        type: string
-      candidate_sha:
-        description: 'Exact reviewed candidate commit SHA (compatible fixture and build inputs)'
-        default: '027a74e9559a50409b234f2b99e65097f95f676d'
-        type: string
+    branches: [chore/425-sweep]
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: false
 
 jobs:
   profiler:
@@ -73,13 +31,11 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Let Bazel reuse restored proofs
-        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check profiler parsers and bounds
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
@@ -244,13 +200,11 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Let Bazel reuse restored proofs
-        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check revision comparison compatibility and paired-ratio rules
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_revision_compare.py'

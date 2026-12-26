@@ -1,21 +1,16 @@
-name: Sweep variants
-
+name: Sweep deadline comparison
 on:
   push:
     branches: [chore/425-sweep]
-
 permissions:
   contents: read
   actions: read
-
 defaults:
   run:
     shell: bash
-
 env:
   GOTOOLCHAIN: local
   CGO_ENABLED: '0'
-
 jobs:
   build:
     runs-on: ubuntu-24.04
@@ -23,9 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { arm: due }
-          - { arm: accept }
+        arm: [base, head, base-count, head-count]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -40,15 +33,18 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build the proof-enabled O3 server
         env:
           ARM: ${{ matrix.arm }}
         run: |
-          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-          git fetch --depth 1 https://github.com/hvckfy/Rattle-Fang.git b8701ae144ba898d6e3163bd1204e1334dc44864
-          git checkout FETCH_HEAD -- src benchmarks
-          git apply --index ".github/side/$ARM.patch"
-          git diff --cached --stat FETCH_HEAD -- src
+          revision=12c150fff1afdd2e7abcdee2adb9b48a762a1457
+          if [[ "$ARM" == head* ]]; then revision=92e533c72e2a4b4c71a147f32edd7e1d999ae69d; fi
+          git fetch -q --depth 1 https://github.com/hvckfy/Rattle-Fang.git "$revision"
+          git rm -rq src proofs specs benchmarks
+          git checkout FETCH_HEAD -- src proofs specs benchmarks
+          git diff --cached --stat FETCH_HEAD -- src proofs specs benchmarks BUILD.bazel MODULE.bazel
+          if [[ "$ARM" == *-count ]]; then python3 -I .github/side/count.py; git diff -- src; fi
           cd benchmarks
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
           mkdir -p "$RUNNER_TEMP/bin"
@@ -58,20 +54,13 @@ jobs:
         with:
           name: bin-${{ matrix.arm }}
           path: ${{ runner.temp }}/bin/
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: ${{ matrix.arm == 'due' && !cancelled() }}
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-
   measure:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
-        kind: [sweep, first]
         sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -90,22 +79,16 @@ jobs:
           pattern: bin-*
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      - name: Prepare
-        run: |
-          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
-          bpftrace --version
-          chmod +x "$RUNNER_TEMP"/bin/*
-          cp "$RUNNER_TEMP/bin/fang" "$RUNNER_TEMP/bin/same"
-          sha256sum "$RUNNER_TEMP"/bin/*
       - name: Measure in a separate network namespace
         run: |
-          grep -m1 'model name' /proc/cpuinfo; uname -r
-          names=(fang same due accept axum)
-          if [[ "${{ matrix.kind }}" == first ]]; then names=(fang due accept axum); fi
-          servers=(); for name in "${names[@]}"; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
+          chmod +x "$RUNNER_TEMP"/bin/*
+          cp "$RUNNER_TEMP/bin/base" "$RUNNER_TEMP/bin/same"
+          sha256sum "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo 'no cpu.max'
+          servers=(); for name in base same head axum base-count head-count; do servers+=("$name=$RUNNER_TEMP/bin/$name"); done
           sudo ip netns add side
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
-            python3 -I ".github/side/${{ matrix.kind }}.py" "$RUNNER_TEMP/bin/client" "${servers[@]}"
+            python3 -I .github/side/final.py "$RUNNER_TEMP/bin/client" "${servers[@]}"
