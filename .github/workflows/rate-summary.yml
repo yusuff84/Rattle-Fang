@@ -23,6 +23,7 @@ jobs:
         with:
           name: fang-benchmarks-1
           path: ${{ runner.temp }}/rate
+          repository: hvckfy/Rattle-Fang
           run-id: ${{ matrix.run }}
           github-token: ${{ github.token }}
       - run: python3 -I .github/side/rate_digest.py "$RUNNER_TEMP/rate"
