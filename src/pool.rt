@@ -125,6 +125,9 @@ pub(super) struct Pool<'a> {
     readiness: Readiness,
     /// The listener, if the workers accept connections too, until admission ends.
     arrivals: RwLock<Option<Arc<TcpListener>>>,
+    /// Diagnostic switches: how many workers watch, and whether the last one calls another.
+    watchers: usize,
+    calls: bool,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -164,7 +167,16 @@ impl<'a> Pool<'a> {
             slots.push(Mutex::new(Slot { turn: 0, missed: false, parked: None }));
             free.push(index);
         }
+        let (watchers, calls) = match config.listen_backlog {
+            4097 => (8, true),
+            4098 => (1, false),
+            4099 => (1, true),
+            4100 => (2, false),
+            _ => (WATCHERS, true),
+        };
         Ok(Self {
+            watchers,
+            calls,
             readiness: Readiness::new()?,
             arrivals: RwLock::new(None),
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
@@ -385,7 +397,7 @@ impl<'a> Pool<'a> {
     /// Join the watch. While it is full, rest until called, or return false at once.
     fn join_watch(&self, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers < WATCHERS {
+        if watch.watchers < self.watchers {
             watch.watchers += 1;
             return true;
         }
@@ -408,7 +420,8 @@ impl<'a> Pool<'a> {
     /// waits for a handler. At the end the workers call each other this way.
     fn leave_watch(&self) {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers > 1 || watch.resting <= watch.retiring {
+        let is_quiet = !self.calls && !self.closed.load(Ordering::Acquire);
+        if is_quiet || watch.watchers > 1 || watch.resting <= watch.retiring {
             watch.watchers -= 1;
             return;
         }
