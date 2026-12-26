@@ -1,0 +1,35 @@
+name: Read the official results
+on:
+  push:
+    branches: [chore/551-official]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  read:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        run: [51897966680, 51897969618]
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: fang-benchmarks-*
+          repository: hvckfy/Rattle-Fang
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/results
+      - run: |
+          cd "$RUNNER_TEMP/results"; ls -la | head -20; cat summary.md
+          python3 -I - <<'P'
+          import json
+          r = json.load(open("latency-results.json"))
+          print("KEYS", {k: v if len(json.dumps(v)) < 600 else type(v).__name__ for k, v in r.items()})
+          for x in r["samples"]:
+              m = x.get("measurement") or {}
+              w = m.get("server_cpu_window") or {}
+              print("ROW", json.dumps([x["framework"][:12], x["workload"], x["mode"], x["clients"], x["repetition"], x["status"], m.get("requests_per_second"),
+                    (m.get("latency_ms") or {}).get("p99"), (w.get("delta_ticks") or 0) / (m.get("successes") or 1), (x.get("server_peak_rss_bytes") or {}).get("value"), (x.get("diagnostic") or {}).get("placement")]))
+          P
