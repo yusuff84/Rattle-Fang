@@ -1,5 +1,5 @@
 diff --git a/src/pool.rt b/src/pool.rt
-index 34146d5..9f3fa71 100644
+index 34146d5..3fb5012 100644
 --- a/src/pool.rt
 +++ b/src/pool.rt
 @@ -14,7 +14,7 @@ use std::io;
@@ -11,17 +11,24 @@ index 34146d5..9f3fa71 100644
  use std::sync::{Arc, Condvar, Mutex};
  use std::thread;
  use std::time::{Duration, Instant};
-@@ -29,6 +29,10 @@ const WATCHERS: usize = 2;
+@@ -29,6 +29,8 @@ const WATCHERS: usize = 2;
  /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
  const DEFERRED_TOKEN: u64 = 0x8000_0000;
  
-+/// Prototype: the listener whose connections the workers accept.
-+pub(super) static LISTENER_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 +const LISTENER: u64 = 0xffff_ffff_0fff_ffff;
 +
  mod identity;
  mod extra_budget;
  #[cfg(test)]
+@@ -117,6 +119,8 @@ struct AdaptiveWorkers {
+ }
+ 
+ pub(super) struct Pool<'a> {
++    /// Prototype: the listener whose connections the workers accept.
++    listener: i32,
+     readiness: Readiness,
+     watch: Mutex<Watch>,
+     call: Condvar,
 @@ -127,6 +131,11 @@ pub(super) struct Pool<'a> {
      /// True once parked connections are closed for good.
      closed: AtomicBool,
@@ -34,22 +41,11 @@ index 34146d5..9f3fa71 100644
      room: Mutex<Room>,
      /// A worker could not wait for readiness.
      failure: Mutex<Option<io::Error>>,
-@@ -146,6 +155,9 @@ impl<'a> Pool<'a> {
-     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
-         max_requests: usize) -> io::Result<Self> {
-         if capacity > identity::MAX_SLOTS { return Err(io::ErrorKind::InvalidInput.into()); }
-+        let readiness = Readiness::new()?;
-+        let listener = LISTENER_FD.load(Ordering::Acquire);
-+        if listener >= 0 { readiness.add(listener, LISTENER)?; }
-         let mut slots = Vec::with_capacity(capacity);
-         let mut free = Vec::with_capacity(capacity);
-         for index in 0..capacity {
-@@ -153,13 +165,15 @@ impl<'a> Pool<'a> {
-             free.push(index);
+@@ -154,12 +163,15 @@ impl<'a> Pool<'a> {
          }
          Ok(Self {
--            readiness: Readiness::new()?,
-+            readiness,
+             readiness: Readiness::new()?,
++            listener: -1,
              watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
              call: Condvar::new(),
              gate: Mutex::new(None),
@@ -61,7 +57,19 @@ index 34146d5..9f3fa71 100644
              room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
              failure: Mutex::new(None),
              service,
-@@ -305,6 +319,7 @@ impl<'a> Pool<'a> {
+@@ -174,6 +186,11 @@ impl<'a> Pool<'a> {
+         })
+     }
+ 
++    pub(super) fn accept_from(&mut self, fd: i32) -> io::Result<()> {
++        self.listener = fd;
++        self.readiness.add(fd, LISTENER)
++    }
++
+     /// Select bounded adaptive behavior before starting any worker.
+     pub(super) fn enable_adaptive(&mut self, minimum: usize, maximum: usize, cpus: Option<usize>) {
+         self.adaptive = Some(AdaptiveWorkers { minimum, maximum, cpus });
+@@ -305,6 +322,7 @@ impl<'a> Pool<'a> {
      pub(super) fn step(&self, input: &mut Input) -> bool {
          match self.next_report() {
              Ok(Some(BELL)) => return false,
@@ -69,14 +77,14 @@ index 34146d5..9f3fa71 100644
              Ok(Some(token)) => {
                  let claimed = self.claim(token);
                  if let Some(lease) = claimed {
-@@ -372,6 +387,28 @@ impl<'a> Pool<'a> {
+@@ -372,6 +390,28 @@ impl<'a> Pool<'a> {
          self.call.notify_one();
      }
  
 +    fn accept(&self, input: &mut Input) {
 +        use std::os::fd::FromRawFd;
 +        if !self.may_continue() { return; }
-+        let fd = LISTENER_FD.load(Ordering::Acquire);
++        let fd = self.listener;
 +        // SAFETY: the accept closure keeps the listener open, and ManuallyDrop never closes it here.
 +        let listener = mem::ManuallyDrop::new(unsafe { std::net::TcpListener::from_raw_fd(fd) });
 +        let accepted = listener.accept();
@@ -98,7 +106,7 @@ index 34146d5..9f3fa71 100644
      /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
      pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
          let taken = self.take_slot();
-@@ -429,7 +466,8 @@ impl<'a> Pool<'a> {
+@@ -429,7 +469,8 @@ impl<'a> Pool<'a> {
              let missed = mem::replace(&mut slot.missed, false);
              let is_http = connection.session.is_none();
              // The registration is still good, and nothing has come that nobody has seen.
@@ -108,7 +116,7 @@ index 34146d5..9f3fa71 100644
                  slot.parked = Some(connection);
                  return;
              }
-@@ -441,6 +479,7 @@ impl<'a> Pool<'a> {
+@@ -441,6 +482,7 @@ impl<'a> Pool<'a> {
              } else { self.readiness.add_lasting(fd, token) };
              if armed.is_ok() {
                  connection.registered = true;
@@ -116,7 +124,7 @@ index 34146d5..9f3fa71 100644
                  slot.parked = Some(connection);
                  return;
              }
-@@ -552,6 +591,7 @@ impl<'a> Pool<'a> {
+@@ -552,6 +594,7 @@ impl<'a> Pool<'a> {
              if let Some(pending) = &mut lease.connection.deferred { pending.registered = true; }
          }
          if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {
@@ -124,7 +132,7 @@ index 34146d5..9f3fa71 100644
              slot.parked = Some(lease.connection);
              return;
          }
-@@ -805,7 +845,10 @@ impl<'a> Pool<'a> {
+@@ -805,7 +848,10 @@ impl<'a> Pool<'a> {
      pub(super) fn sweep(&self, now: Instant) -> io::Result<()> {
          let failure = self.failure.lock().unwrap().take();
          if let Some(error) = failure { return Err(error); }
@@ -136,7 +144,7 @@ index 34146d5..9f3fa71 100644
              for index in 0..self.slots.len() {
                  let expired = self.expire(index, now);
                  if let Some(lease) = expired { self.finish(lease); }
-@@ -824,7 +867,11 @@ impl<'a> Pool<'a> {
+@@ -824,7 +870,11 @@ impl<'a> Pool<'a> {
          let mut slot = self.slots[index].lock().unwrap();
          let turn = slot.turn;
          let is_over = match &slot.parked {
@@ -149,7 +157,7 @@ index 34146d5..9f3fa71 100644
              None => false,
          };
          if !is_over { return None; }
-@@ -832,6 +879,21 @@ impl<'a> Pool<'a> {
+@@ -832,6 +882,21 @@ impl<'a> Pool<'a> {
          Some(Lease { index, turn, connection })
      }
  
@@ -171,7 +179,7 @@ index 34146d5..9f3fa71 100644
      fn is_over(&self, connection: &Connection, now: Instant) -> bool {
          if let Some(pending) = &connection.deferred { return !self.may_continue() || pending.active.expired(now); }
          if let Some(session) = &connection.session { return !self.may_continue() || session.session.expired(now, self.config); }
-@@ -1172,7 +1234,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
+@@ -1172,7 +1237,7 @@ fn answered(pool: &Pool, listener: &std::net::TcpListener) -> (TcpStream, Instan
      let mut wire = vec![0; KEPT_RESPONSE.len()];
      client.read_exact(&mut wire).unwrap();
      assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -180,7 +188,7 @@ index 34146d5..9f3fa71 100644
      (client, since)
  }
  
-@@ -1208,6 +1270,58 @@ fn a_followup_that_arrives_in_time_waits_for_one_more_read_timeout() {
+@@ -1208,6 +1273,58 @@ fn a_followup_that_arrives_in_time_waits_for_one_more_read_timeout() {
      }
  }
  
@@ -240,17 +248,39 @@ index 34146d5..9f3fa71 100644
  fn a_stop_ends_only_the_followups_that_have_not_arrived() {
      use std::io::{Read, Write};
 diff --git a/src/server.rt b/src/server.rt
-index dde619c..9231233 100644
+index dde619c..91ae893 100644
 --- a/src/server.rt
 +++ b/src/server.rt
-@@ -186,7 +186,9 @@ impl Server {
+@@ -186,7 +186,8 @@ impl Server {
          let Server { listener, config, max_requests } = self;
          // The accept closure owns the descriptor until admit finishes waiting.
          let fd = listener.as_raw_fd();
 -        concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
-+        crate::pool::LISTENER_FD.store(fd, Ordering::Release);
-+        concurrent(move || { let _ = &listener; Err(io::ErrorKind::WouldBlock.into()) },
-+            || { thread::try_sleep(Duration::from_millis(POLL_MILLIS))?; Ok(false) }, &config, router, stop, limits, max_requests)
++        concurrent_from(move || { let _ = &listener; Err(io::ErrorKind::WouldBlock.into()) },
++            || { thread::try_sleep(Duration::from_millis(POLL_MILLIS))?; Ok(false) }, &config, router, stop, limits, max_requests, fd)
      }
  
      /// Serve with an explicit bounded worker range. The acceptor adds workers
+@@ -274,14 +275,22 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
+     Ok(())
+ }
+ 
++#[cfg(test)]
+ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
+     accept: F, poll: P, config: &ServerConfig,
+     router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize) -> io::Result<()> {
++    concurrent_from(accept, poll, config, router, stop, limits, max_requests, -1)
++}
++
++fn concurrent_from<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
++    accept: F, poll: P, config: &ServerConfig,
++    router: &Router, stop: &AtomicBool, limits: ConcurrentConfig, max_requests: usize, listener: i32) -> io::Result<()> {
+     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
+         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
+         return Err(io::ErrorKind::InvalidInput.into());
+     }
+     let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
++    if listener >= 0 { pool.accept_from(listener)?; }
+     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
+     pool.enable_deferred(limits.queue_capacity);
+     // Workers beyond the number of CPUs take turns. Without a count nobody does.
