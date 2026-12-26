@@ -11,9 +11,11 @@ STAGES = ("accept", "claim", "serve")
 
 def tracer(cpu):
     def start(port):
-        out = tempfile.TemporaryFile("w+")
+        # The tracer writes through its own handle: a shared one would also share the read position.
+        name = tempfile.mktemp(prefix="trace-")
+        sink, out = open(name, "w"), open(name)
         process = subprocess.Popen(["sudo", "env", "BPFTRACE_PERF_RB_PAGES=4096", "bpftrace", str(HERE / "first.bt"), str(port), cpu],
-                                   stdout=out, stderr=subprocess.STDOUT)
+                                   stdout=sink, stderr=subprocess.STDOUT)
         deadline = time.time() + 30
         while True:
             out.seek(0)
@@ -23,7 +25,6 @@ def tracer(cpu):
                 out.seek(0)
                 raise RuntimeError("bpftrace: " + out.read()[-2000:])
             time.sleep(0.05)
-        out.seek(0, os.SEEK_END)
         time.sleep(0.5)
 
         def finish():
@@ -31,6 +32,7 @@ def tracer(cpu):
             subprocess.run(["sudo", "pkill", "-INT", "-x", "bpftrace"], check=True)
             process.wait(timeout=60)
             out.seek(0)
+            os.unlink(name)
             return out.read()
         return finish
     return start
@@ -120,7 +122,7 @@ def main():
     client = sys.argv[1]
     servers = dict(item.split("=", 1) for item in sys.argv[2:])
     place = g.layouts()["one"]
-    for repetition in range(4):
+    for repetition in range(2):
         names = list(servers) if repetition % 2 else list(servers)[::-1]
         for rate in (14000, 24000):
             for name in names:
