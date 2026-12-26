@@ -189,7 +189,7 @@ impl Server {
         // The accept closure owns the descriptor until admit finishes waiting.
         let fd = listener.as_raw_fd();
         // On the only CPU, an acceptor would have to take turns with the workers for each connection.
-        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
+        let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1) || config.listen_backlog == 4105;
         let shared = if is_only_cpu { Some(listener.clone()) } else { None };
         let arrivals = if is_only_cpu { -1 } else { fd };
         concurrent_sharing(shared, arrivals, move || listener.accept(), || if is_only_cpu { pause() } else { poll_listener(fd) },

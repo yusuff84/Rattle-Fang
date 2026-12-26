@@ -238,6 +238,7 @@ impl<'a> Pool<'a> {
             4102 => (true, 1000, 0),
             4103 => (true, 1000, 50),
             4104 => (true, 1000, 150),
+            4105 => (true, 1000, 50),
             _ => (false, 1000, 0),
         };
         Ok(Self {
@@ -313,7 +314,9 @@ impl<'a> Pool<'a> {
         // Admission cannot end before the connections have their slots.
         let arrivals = self.arrivals.read().unwrap();
         let Some(listener) = arrivals.as_ref() else { return };
-        for _ in 0..ARRIVALS {
+        // Diagnostic: on several CPUs others can take the next connections and requests.
+        let burst = if self.cpus == 1 { ARRIVALS } else { 8 };
+        for _ in 0..burst {
             if !self.may_continue() { return; }
             let taken = self.take_slot();
             let Some(place) = taken else { return };

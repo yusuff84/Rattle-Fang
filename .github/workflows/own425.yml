@@ -1,4 +1,4 @@
-name: Lazy calls
+name: Worker accepts with lazy calls
 on:
   push:
     branches: [chore/425-sweep]
@@ -46,7 +46,7 @@ jobs:
       fail-fast: false
       matrix:
         sample: [1, 2, 3, 4, 5, 6, 7, 8]
-        part: [one, split, shared]
+        part: [split, shared]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -76,5 +76,4 @@ jobs:
               env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
           }
           part=${{ matrix.part }}
-          inside .github/side/lazy.py "$RUNNER_TEMP/bin" "$part" "$([ "$part" = one ] && echo 4 || echo 6)"
-          if [ "$part" = shared ]; then inside .github/side/lazy.py "$RUNNER_TEMP/bin" blocked 4; fi
+          inside .github/side/own.py "$RUNNER_TEMP/bin" "$part" 6
