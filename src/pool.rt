@@ -26,7 +26,7 @@ const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
 /// While no new connections come, the workers look for them only once in so many turns.
-const MOST_TURNS: usize = 8;
+const MOST_TURNS: usize = 1;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
