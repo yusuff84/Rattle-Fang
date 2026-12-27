@@ -1,4 +1,4 @@
-name: Request path on few CPUs
+name: Machine code of the request path
 
 on:
   push:
@@ -16,6 +16,8 @@ jobs:
       matrix:
         include:
           - { name: v4, revision: b42ca08df152bdbcc9f50cebcc2557b3bd479559 }
+          - { name: single573, revision: cc250088ec62f09d4ac6700eea03c8ef9219c25c }
+          - { name: base573, revision: f53edd131e83fccac5c1baabbbca638aebdd1400 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
@@ -70,7 +72,9 @@ jobs:
           gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
           python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/hot-path"
       - name: Show the instructions per function
-        run: python3 -I .github/side/perfn.py tools/hot-path "$RUNNER_TEMP/hot-path"
+        run: |
+          python3 -I .github/side/perfn.py tools/hot-path "$RUNNER_TEMP/hot-path"
+          python3 -I .github/side/hotlines.py tools/hot-path "$RUNNER_TEMP/hot-path" "$RUNNER_TEMP/fang_server" fang std time alloc heap core
       - name: Fetch the latest result of master
         if: github.event_name != 'push'
         env:
