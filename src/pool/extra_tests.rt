@@ -467,26 +467,28 @@ fn workers_accept_and_answer_without_an_acceptor() {
 }
 
 #[test]
-fn a_worker_serves_the_first_new_connection_and_the_others_wait_for_their_turn() {
+fn a_worker_serves_every_new_connection_at_its_turn() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
-    let mut early = dial(&listener, b"");
-    drive(&pool, || waits(&pool, 2));
-    // Both arrive before a worker looks, so they share a report.
-    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
-    early.write_all(FIRST_REQUEST).unwrap();
-    serve_arrival(&pool);
-    assert_answered(&mut clients[0]);
-    // The request that came before the accept goes before that of the second connection.
-    for client in [&early, &clients[1]] {
-        let lease = pool.claim(ready(&pool)).unwrap();
-        assert!(lease.connection.peer == Some(client.local_addr().unwrap()));
-        pool.serve(lease, &mut input());
+    let start = Instant::now();
+    loop {
+        let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
+        let mut early = dial(&listener, b"");
+        drive(&pool, || waits(&pool, 2));
+        // Both arrive before a worker looks, so they share a report.
+        let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+        early.write_all(FIRST_REQUEST).unwrap();
+        assert_eq!(ready(&pool), LISTENER);
+        pool.serve_arrivals(&mut input());
+        // The other request came after the new connections, so it is the next one.
+        assert!(waits(&pool, 2));
+        let are_answered = pool.room.lock().unwrap().lingering.len() == clients.len();
+        for client in &mut clients { assert_served(&pool, client); }
+        assert_served(&pool, &mut early);
+        if are_answered { break; }
+        // The kernel can deliver a request after its connection, which then has to wait.
+        assert!(start.elapsed() < Duration::from_secs(5), "a worker let a new connection wait");
     }
-    assert!(pool.is_empty());
-    assert_answered(&mut early);
-    assert_answered(&mut clients[1]);
 }
 
 #[test]
@@ -584,19 +586,18 @@ fn a_connection_can_suspend_or_upgrade_before_it_has_waited() {
 }
 
 #[test]
-fn a_worker_accepts_a_bounded_number_of_connections_at_once() {
+fn a_worker_serves_a_bounded_number_of_new_connections_in_a_row() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(ARRIVALS + 1, Service::Fixed, &config, &stop);
     let mut clients = Vec::new();
     for _ in 0..ARRIVALS + 1 { clients.push(dial(&listener, b"")); }
-    assert_eq!(ready(&pool), LISTENER);
-    let _first = pool.arrive().unwrap();
-    assert_eq!(pool.room.lock().unwrap().free.len(), 1);
-    // Nothing else arrives, so the last one needs the report that the worker asks for.
-    assert_eq!(ready(&pool), LISTENER);
-    let _last = pool.arrive().unwrap();
-    assert_eq!(pool.room.lock().unwrap().free.len(), 0);
+    for left in [1, 0] {
+        // Nothing else arrives, so the last one needs the report that the worker asks for.
+        assert_eq!(ready(&pool), LISTENER);
+        pool.serve_arrivals(&mut input());
+        assert_eq!(pool.room.lock().unwrap().free.len(), left);
+    }
 }
 
 #[test]
@@ -647,12 +648,15 @@ fn workers_keep_the_limit_of_connections_during_a_sweep() {
     let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
     assert_eq!(ready(&pool), LISTENER);
     let mut first = None;
+    let mut second = None;
     pool.keep_answered(|_| {
         first = pool.arrive();
+        second = pool.arrive();
         true
     });
     // The answered connection still needs one of the two slots.
     let lease = first.unwrap();
+    assert!(second.is_none());
     assert!(lease.connection.peer == Some(clients[0].local_addr().unwrap()));
     {
         let room = pool.room.lock().unwrap();
