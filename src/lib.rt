@@ -350,10 +350,8 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     pool::note(handlers, dispatched, write_start);
     match wire {
         Wire::Buffered(wire, next) => {
-            // The write starts now, so its first budget needs no clock.
-            let mut whole = Some(config.write_timeout);
-            let reuse = write_response(stream, &wire, matches!(next, Next::Request),
-                || whole.take().or_else(|| remaining(write_start, config.write_timeout, config.write_timeout)))?;
+            let reuse = write_in_time(stream, &wire, matches!(next, Next::Request),
+                || remaining(write_start, config.write_timeout, config.write_timeout))?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
@@ -555,8 +553,14 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
 // even if this was the first response and the head advertised persistence.
 fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
     mut budget: F) -> Option<bool> {
-    // A response usually fits the send buffer, so only a full one needs a timeout.
     budget()?;
+    write_in_time(stream, wire, reuse, budget)
+}
+
+// The budget begins with the write, so the first check comes afterwards.
+fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
+    mut budget: F) -> Option<bool> {
+    // A response usually fits the send buffer, so only a full one needs a timeout.
     let mut offset = match readiness::send(stream, wire) {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,

@@ -526,6 +526,8 @@ impl<'a> Pool<'a> {
     }
 
     /// Accept a connection and serve it at once. Its first request has usually arrived.
+    // Not inlined, so that accepts stay out of the worker loop of an ordinary request.
+    #[inline(never)]
     fn serve_arrival(&self, input: &mut Input, worker: &mut Worker) {
         let arrived = self.arrive();
         if let Some(lease) = arrived { self.serve(lease, input, worker); }
