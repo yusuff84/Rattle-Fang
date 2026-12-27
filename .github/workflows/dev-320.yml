@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -26,18 +27,46 @@ jobs:
           path: |
             ~/.cache/rattle-dev-disk
             ~/.cache/rattle-dev-state
-          key: dev-320-${{ github.run_id }}
-          restore-keys: dev-320-
+          key: dev-320h-${{ github.run_id }}
+          restore-keys: dev-320h-
       - run: echo "build --disk_cache=$HOME/.cache/rattle-dev-disk" >> ~/.bazelrc
-      - name: Goals
+      - name: Instructions by function
         run: |
-          mkdir -p ~/.cache/rattle-dev-state
-          export RATTLE_DEV_STATE=$HOME/.cache/rattle-dev-state
-          status=0
-          bazel run --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
-            //:fang.dev -- --only routing- > "$RUNNER_TEMP/dev.log" 2>&1 || status=$?
-          tail -c 60000 "$RUNNER_TEMP/dev.log"
-          exit $status
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          gcc -O1 -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          for revision in da7343a6a783d2e6bf5206d46e61b58af3f6c891 0a645111725ac5ac668f7c04708350d12924cf72; do
+            git worktree add -q "$RUNNER_TEMP/$revision" "$revision"
+            (cd "$RUNNER_TEMP/$revision/benchmarks" &&
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server &&
+              install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/server-$revision")
+          done
+          cat > "$RUNNER_TEMP/by_function.py" <<'PY'
+          import sys, re, pathlib
+          sys.path.insert(0, "tools/hot-path")
+          import hot_path as h
+          temp = pathlib.Path(sys.argv[1]); revisions = sys.argv[2:]
+          for name in ("plaintext", "json"):
+              totals = []
+              for revision in revisions:
+                  runs = []
+                  for repetition in range(3):
+                      found = []
+                      for requests in (h.LOW, h.HIGH):
+                          profile = temp / "profile"
+                          h.emulate(temp / f"server-{revision}", temp / "loader", name, requests, profile)
+                          found.append(h.parse_counts(profile.read_text(errors="replace"))[0])
+                      count = {}
+                      for (function, address), value in found[1].items():
+                          key = h.plain(function)
+                          count[key] = count.get(key, 0) + (value - found[0].get((function, address), 0)) / (h.HIGH - h.LOW)
+                      runs.append(count)
+                  totals.append(runs)
+              print("##", name, [[round(sum(run.values()), 1) for run in runs] for runs in totals])
+              for key in sorted({key for runs in totals for run in runs for key in run}):
+                  row = [[round(run.get(key, 0), 2) for run in runs] for runs in totals]
+                  if row[0] != row[1]: print(key, *row)
+          PY
+          python3 "$RUNNER_TEMP/by_function.py" "$RUNNER_TEMP" da7343a6a783d2e6bf5206d46e61b58af3f6c891 0a645111725ac5ac668f7c04708350d12924cf72 | tee "$RUNNER_TEMP/dev.log"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
@@ -49,4 +78,4 @@ jobs:
           path: |
             ~/.cache/rattle-dev-disk
             ~/.cache/rattle-dev-state
-          key: dev-320-${{ github.run_id }}
+          key: dev-320h-${{ github.run_id }}
