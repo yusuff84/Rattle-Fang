@@ -369,8 +369,7 @@ impl<'a> Pool<'a> {
         let mut worker = Worker::new();
         let mut start = Instant::try_now().ok();
         while self.step_in(&mut worker, &mut input) {
-            // A worker that has just put its connection back knows the time.
-            let now = worker.parked.take().or_else(|| Instant::try_now().ok());
+            let now = worker.done.take().or_else(|| Instant::try_now().ok());
             if self.is_paced { worker.end(now); }
             let is_over = match (start, now) {
                 (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
@@ -576,7 +575,10 @@ impl<'a> Pool<'a> {
     }
 
     fn serve(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {
-        if lease.connection.session.is_some() { return self.serve_websocket(lease, input, worker); }
+        if lease.connection.session.is_some() {
+            let Ok(start) = Instant::try_now() else { return self.finish(lease) };
+            return self.serve_websocket(lease, input, start, worker);
+        }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
@@ -615,7 +617,7 @@ impl<'a> Pool<'a> {
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
-                self.defer_limit != 0, Some(&self.open), &mut worker.handled);
+                self.defer_limit != 0, Some(&self.open), &mut worker.handlers);
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
@@ -630,7 +632,7 @@ impl<'a> Pool<'a> {
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
                 lease.connection.since = now;
-                worker.parked = Some(now);
+                worker.done = Some(now);
                 return self.park(lease);
             }
         }
@@ -716,7 +718,7 @@ impl<'a> Pool<'a> {
         let Some((wire, reuse, may_close)) = active.finish(now, self.config.response_body_limit, || self.may_continue())
             else { return self.release(lease); };
         let Ok(start) = Instant::try_now() else { return self.release(lease); };
-        worker.handled = Some(start);
+        worker.handlers += start.duration_since(now);
         let Some(reuse) = write_response(&mut lease.connection.stream, &wire, reuse,
             || remaining(start, self.config.write_timeout, self.config.write_timeout))
             else { return self.finish(lease); };
@@ -732,7 +734,7 @@ impl<'a> Pool<'a> {
         if input.end == 0 {
             let Ok(now) = Instant::try_now() else { return self.finish(lease); };
             lease.connection.since = now;
-            worker.parked = Some(now);
+            worker.done = Some(now);
             self.park(lease);
         } else {
             self.exchange_from(lease, input, true, worker);
@@ -765,10 +767,11 @@ impl<'a> Pool<'a> {
                 return self.release(lease);
             }
         }
-        self.serve_websocket(lease, input, worker);
+        self.serve_websocket(lease, input, start, worker);
     }
 
-    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {
+    /// The time since `start` counts as that of the handlers.
+    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {
         let connection = &mut lease.connection;
         let Some(session) = &mut connection.session else { return self.release(lease); };
         if !self.may_continue() {
@@ -776,7 +779,10 @@ impl<'a> Pool<'a> {
             return self.release(lease);
         }
         let outcome = session.session.drive(&connection.stream, &mut input.bytes, self.config);
-        worker.handled = Instant::try_now().ok();
+        if let Ok(now) = Instant::try_now() {
+            worker.handlers += now.duration_since(start);
+            worker.done = Some(now);
+        }
         match outcome {
             Ok(SessionOutcome::Park) => self.park(lease),
             Ok(SessionOutcome::Closed) => self.release(lease),

@@ -224,7 +224,7 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While a `run_concurrent` server is busy, it therefore lets one worker take report after report. All of these conditions must hold:
 
 - **Many reports:** waiting workers have taken at least 20 reports in the last count of about 10 ms.
-- **Fast handlers:** after a handler that took 20 microseconds or more, including the time to read the request, the workers call in advance again for 256 times as long. If such handlers take more than 1/256 of the time, the workers always call in advance.
+- **Fast handlers:** after a handler that took 20 microseconds or more, the workers call in advance again for 256 times as long. The time to read the request and to send the response does not count. If such handlers take more than 1/256 of the time, the workers always call in advance.
 - **Short steps:** a step is the time from a report until the worker comes back for the next one. It can be long although the handler is fast, because the kernel sends the response in this time and can let other threads run. After a step of 200 microseconds or more, the workers call in advance for 64 times as long.
 - **CPU time to spare:** if a worker had no rest for a millisecond and no CPU was free for another one, the workers call in advance for 64 times as long too.
 - **Nobody is away:** when the acceptor looks, no worker has been in its step for longer than 500 microseconds. Steps of more than a second, such as those of a stream, do not count.
