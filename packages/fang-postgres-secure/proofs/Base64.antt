@@ -46,22 +46,22 @@ either true one other last is = inl (refl, is)
 either false one other last is = inr (refl, is)
 
 first_digit : (a b : ℕ) → b < 64 → (a * 4 + b / 16) / 4 ≡ a
-first_digit a b _ = omega
+first_digit a b small = omega
 
 second_digit : (a b c : ℕ) → b < 64 → c < 64 → (a * 4 + b / 16) % 4 * 16 + (b % 16 * 16 + c / 4) / 16 ≡ b
-second_digit a b c _ _ = omega
+second_digit a b c small_b small_c = omega
 
 third_digit : (b c d : ℕ) → c < 64 → d < 64 → (b % 16 * 16 + c / 4) % 16 * 4 + (c % 4 * 64 + d) / 64 ≡ c
-third_digit b c d _ _ = omega
+third_digit b c d small_c small_d = omega
 
 fourth_digit : (c d : ℕ) → d < 64 → (c % 4 * 64 + d) % 64 ≡ d
-fourth_digit c d _ = omega
+fourth_digit c d small = omega
 
 second_digit_ends : (a b : ℕ) → b < 64 → b % 16 ≡ 0 → (a * 4 + b / 16) % 4 * 16 ≡ b
-second_digit_ends a b _ _ = omega
+second_digit_ends a b small ends = omega
 
 third_digit_ends : (b c : ℕ) → c < 64 → c % 4 ≡ 0 → (b % 16 * 16 + c / 4) % 16 * 4 ≡ c
-third_digit_ends b c _ _ = omega
+third_digit_ends b c small ends = omega
 
 -- What an accepted text adds to the value is spelled by exactly that text.
 abbrev pub Spelled : (limit : ℕ) (out text value : List ℕ) → Type 0
@@ -74,24 +74,24 @@ Later limit rest value =
 
 from_third : (limit : ℕ) (out rest value : List ℕ) (a b c s : ℕ)
     → a < 64 → b < 64 → c < 64
-    → let x = a * 4 + b / 16 in let y = b % 16 * 16 + c / 4 in let two = (out ++ (x ∷ [])) ++ (y ∷ []) in
+    → let x = a * 4 + b / 16 in let y = b % 16 * 16 + c / 4 in let two = (out ++ [ x ]) ++ [ y ] in
       length two ≤ limit
     → cond (eqb s 61)
         (cond (eqb (length rest) 0 && eqb (c % 4) 0) (Ok two) (Err Error.AuthenticationFailed))
         (elim (digit s) [ Err reason ↦ Err reason | Ok d ↦
-            cond (full limit two) (Err Error.Limit) (decode_from limit (two ++ (c % 4 * 64 + d ∷ [])) rest) ])
+            cond (full limit two) (Err Error.Limit) (decode_from limit (two ++ [ c % 4 * 64 + d ]) rest) ])
       ≡ Ok value
     → Later limit rest value
     → Spelled limit out (symbol a ∷ symbol b ∷ symbol c ∷ s ∷ rest) value
 from_third limit out rest value a b c s small_a small_b small_c fits is later =
     let x = a * 4 + b / 16 in
     let y = b % 16 * 16 + c / 4 in
-    let two = (out ++ (x ∷ [])) ++ (y ∷ []) in
+    let two = (out ++ [ x ]) ++ [ y ] in
     elim (either (eqb s 61) _ _ _ is) [
       inl (padded, is_two) ↦
         let (ends, same) = passed _ _ _ _ is_two in
         (x ∷ y ∷ [],
-          grind only (same, append_assoc out (x ∷ []) (y ∷ [])),
+          grind only (same, append_assoc out [ x ] [ y ]),
           grind only (padded, ends, length-eq-zero_iff rest, first_digit a b small_b,
             second_digit a b c small_b small_c, third_digit_ends b c small_c),
           grind only (same, fits))
@@ -101,7 +101,7 @@ from_third limit out rest value a b c s small_a small_b small_c fits is later =
         let z = c % 4 * 64 + d in
         let (is_s, small_d) = digit_is_its_symbol s d is_d in
         let (more, is_value, is_rest, short) =
-          later (two ++ (z ∷ [])) after (grind only (room, fits, length-append two (z ∷ []))) in
+          later (two ++ [ z ]) after (grind only (room, fits, length-append two [ z ])) in
         (x ∷ y ∷ z ∷ more,
           is_value ∙ grind only (append_assoc),
           grind only (is_s, is_rest, first_digit a b small_b, second_digit a b c small_b small_c,
@@ -111,24 +111,24 @@ from_third limit out rest value a b c s small_a small_b small_c fits is later =
 
 from_second : (limit : ℕ) (out rest value : List ℕ) (a b r s : ℕ)
     → a < 64 → b < 64
-    → let one = out ++ (a * 4 + b / 16 ∷ []) in
+    → let one = out ++ [ a * 4 + b / 16 ] in
       length one ≤ limit
     → cond (eqb r 61)
         (cond (eqb (length rest) 0 && eqb s 61 && eqb (b % 16) 0) (Ok one) (Err Error.AuthenticationFailed))
         (elim (digit r) [ Err reason ↦ Err reason | Ok c ↦
             cond (full limit one) (Err Error.Limit)
-            (let two = one ++ (b % 16 * 16 + c / 4 ∷ []) in
+            (let two = one ++ [ b % 16 * 16 + c / 4 ] in
             cond (eqb s 61)
                 (cond (eqb (length rest) 0 && eqb (c % 4) 0) (Ok two) (Err Error.AuthenticationFailed))
                 (elim (digit s) [ Err reason ↦ Err reason | Ok d ↦
                     cond (full limit two) (Err Error.Limit)
-                        (decode_from limit (two ++ (c % 4 * 64 + d ∷ [])) rest) ])) ])
+                        (decode_from limit (two ++ [ c % 4 * 64 + d ]) rest) ])) ])
       ≡ Ok value
     → Later limit rest value
     → Spelled limit out (symbol a ∷ symbol b ∷ r ∷ s ∷ rest) value
 from_second limit out rest value a b r s small_a small_b fits is later =
     let x = a * 4 + b / 16 in
-    let one = out ++ (x ∷ []) in
+    let one = out ++ [ x ] in
     elim (either (eqb r 61) _ _ _ is) [
       inl (padded, is_one) ↦
         let (ends, same) = passed _ _ _ _ is_one in
@@ -142,7 +142,7 @@ from_second limit out rest value a b r s small_a small_b fits is later =
         let (is_r, small_c) = digit_is_its_symbol r c is_c in
         let (more, is_value, is_text, short) =
           from_third limit out rest value a b c s small_a small_b small_c
-            (grind only (room, fits, length-append one (b % 16 * 16 + c / 4 ∷ []))) after later in
+            (grind only (room, fits, length-append one [ b % 16 * 16 + c / 4 ])) after later in
         (more, is_value, grind only (is_r, is_text), short)
     ]
 
@@ -163,7 +163,7 @@ decoded_is_encoded limit out (p ∷ q ∷ r ∷ s ∷ rest) value is fits =
     let (is_q, small_b) = digit_is_its_symbol q b is_b in
     let (more, is_value, is_text, short) =
       from_second limit out rest value a b r s small_a small_b
-        (grind only (room, fits, length-append out (a * 4 + b / 16 ∷ []))) after
+        (grind only (room, fits, length-append out [ a * 4 + b / 16 ])) after
         (λ next. decoded_is_encoded limit next rest value) in
     (more, is_value, grind only (is_p, is_q, is_text), short)
 
