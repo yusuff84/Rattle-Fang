@@ -869,7 +869,8 @@ fn a_worker_calls_another_if_many_reports_wait_and_a_cpu_may_be_free() {
     // The number of CPUs, how many others have come back since the last patrol began, how many of them rest
     // again, and how many reports wait.
     for (cpus, count, done, waiting, is_called) in [(1, 0, 0, 16, false), (2, 0, 0, 3, false), (2, 0, 0, 4, true),
-        (2, 1, 0, 16, false), (2, 1, 1, 4, true), (3, 1, 0, 4, true), (3, 2, 0, 16, false), (3, 2, 1, 4, true)] {
+        (2, 1, 0, 16, false), (2, 1, 1, 4, true), (2, 2, 1, 16, false), (3, 1, 0, 4, true), (3, 2, 0, 16, false),
+        (3, 2, 1, 4, true)] {
         let (mut pace, mut one, mut others) = (busy(cpus, now), worker(), [worker(), worker()]);
         for other in &mut others { comes_back(&mut pace, other, now); }
         rests(&mut pace, &mut worker(), now, 1);
