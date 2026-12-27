@@ -2,6 +2,7 @@
 """Compare two Fang builds with balanced A/A and A/B samples on one runner."""
 
 import argparse
+from dataclasses import dataclass
 import hashlib
 import json
 import math
@@ -27,6 +28,34 @@ ARMS = ("base-1", "head-1", "base-2", "head-2")
 SQUARE = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
 CELLS = tuple((workload, clients) for workload in run.WORKLOADS for clients in (16, 256, 1024))
 REPETITIONS = 16
+
+
+@dataclass(frozen=True)
+class Design:
+    """The cells of a run, and those that decide it."""
+    cells: tuple = CELLS
+    primary: tuple = CELLS
+    repetitions: int = REPETITIONS
+    policy: str | None = None
+
+
+CONTROL = "plaintext"  # Its server has no policy.
+
+
+def policy_design(policy, *workloads):
+    """Compare two builds with an active policy, next to a control without one.
+
+    Only 16 clients decide. With more of them, TCP retransmits segments in nearly every sample even without a policy."""
+    cells = tuple((workload, clients) for workload in (CONTROL, *workloads) for clients in (16, 256))
+    return Design(cells, tuple((workload, 16) for workload in workloads), 2 * REPETITIONS, policy)
+
+
+PLAIN = Design()
+DESIGNS = {
+    None: PLAIN,
+    "cors": policy_design("cors", "cors-listed", "cors-preflight"),
+    "proxies": policy_design("proxies", "proxies-short", "proxies-long"),
+}
 REQUESTS = run.LATENCY_REQUESTS
 METRICS = {
     "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req",
@@ -39,8 +68,8 @@ METRICS = {
 PRIMARY = {"requests_per_second": 1, "server_cpu_us_per_request": -1}
 LOSS = 1.0
 CONTRASTS = {"head_base": "A/B: head against base", "base_copies": "A/A: base copies", "head_copies": "A/A: head copies"}
-# Two-sided 95% quantiles of Student's t, by degrees of freedom: up to ten runs, and sixteen repetitions.
-T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 15: 2.131}
+# Two-sided 95% quantiles of Student's t, by degrees of freedom: up to ten runs, and sixteen or 32 repetitions.
+T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 15: 2.131, 31: 2.040}
 RUN_LIMIT = 10
 SCHEMA = 1
 SHARES = ("server_cpu_share", "client_cpu_share")
@@ -52,23 +81,36 @@ def build_of(arm):
     return arm.partition("-")[0]
 
 
-def settings():
+def settings(design=PLAIN):
     """The design, as every report states it."""
-    return dict(arms=list(ARMS), square=[list(row) for row in SQUARE], cells=[list(cell) for cell in CELLS],
-                repetitions=REPETITIONS, requests_per_sample=REQUESTS, mode="keep-alive", requests_per_connection=16,
-                copies="new files before each repetition", primary=dict(contrast="head_base", metrics=list(PRIMARY), loss_percent=LOSS))
+    result = dict(arms=list(ARMS), square=[list(row) for row in SQUARE], cells=[list(cell) for cell in design.cells],
+                  repetitions=design.repetitions, requests_per_sample=REQUESTS, mode="keep-alive", requests_per_connection=16,
+                  copies="new files before each repetition", primary=dict(contrast="head_base", metrics=list(PRIMARY), loss_percent=LOSS))
+    if design.policy:
+        result["policy"] = design.policy
+        result["primary"]["cells"] = [list(cell) for cell in design.primary]
+    return result
 
 
-def options_of(lead_in):
-    return dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False)
+def design_of(report):
+    return DESIGNS.get(report["settings"].get("policy"), PLAIN)
 
 
-def schedule():
+def options_of(lead_in, workload=CONTROL, design=PLAIN):
+    options = dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False)
+    if design.policy:
+        options["recheck"] = True
+        if workload != CONTROL:
+            options["policy"] = design.policy
+    return options
+
+
+def schedule(design=PLAIN):
     """Yield every sample in run order. A lead-in repeats how a repetition ends, so that each begins alike."""
-    for repetition in range(1, REPETITIONS + 1):
+    for repetition in range(1, design.repetitions + 1):
         row = [ARMS[index] for index in SQUARE[(repetition - 1) % len(SQUARE)]]
-        yield row[-1], *CELLS[-1], repetition, True
-        for workload, clients in CELLS:
+        yield row[-1], *design.cells[-1], repetition, True
+        for workload, clients in design.cells:
             for arm in row:
                 yield arm, workload, clients, repetition, False
 
@@ -92,7 +134,7 @@ def record_order(rows):
     return ordered
 
 
-def check_order(rows):
+def check_order(rows, design=PLAIN):
     """Require the complete design in the recorded order: balance within each cell, and the known unbalanced
     transitions between cells and after a lead-in."""
     ordered = record_order(rows)
@@ -114,8 +156,8 @@ def check_order(rows):
             counts["follows"].append((row["framework"], follows["framework"]))
             continue
         # The first sample of a cell follows the last of the cell before it, or the lead-in.
-        index = CELLS.index(cell)
-        if (follows["workload"], follows["clients"]) != CELLS[index - 1] or follows["lead_in"] != (index == 0):
+        index = design.cells.index(cell)
+        if (follows["workload"], follows["clients"]) != design.cells[index - 1] or follows["lead_in"] != (index == 0):
             raise ValueError(f"{row['logs']} does not follow the cell before it")
         if follows["repetition"] != row["repetition"]:
             raise ValueError(f"{row['logs']} follows another repetition")
@@ -123,17 +165,17 @@ def check_order(rows):
             raise ValueError(f"{row['logs']} does not follow the other copy of its build")
     positions = sorted((arm, position) for arm in ARMS for position in range(1, len(ARMS) + 1))
     pairs = sorted((arm, other) for arm in ARMS for other in ARMS if arm != other)
-    if set(seen) != {(cell, square) for cell in CELLS for square in range(REPETITIONS // len(SQUARE))}:
+    if set(seen) != {(cell, square) for cell in design.cells for square in range(design.repetitions // len(SQUARE))}:
         raise ValueError("a cell is missing")
     for (cell, square), counts in seen.items():
         if sorted(counts["position"]) != positions or sorted(counts["follows"]) != pairs:
             raise ValueError(f"cell {cell} is not balanced in square {square + 1}")
-    if sum(row["lead_in"] for row in rows) != REPETITIONS:
+    if sum(row["lead_in"] for row in rows) != design.repetitions:
         raise ValueError("wrong number of lead-in samples")
-    return coverage(ordered)
+    return coverage(ordered, design)
 
 
-def coverage(rows):
+def coverage(rows, design):
     """Count for each cell how often each arm took each position, and which arm ran just before it: on the same
     cell, on the cell before it, or as a lead-in."""
     def kind(order):
@@ -142,7 +184,7 @@ def coverage(rows):
         return "after_lead_in" if order["follows"]["lead_in"] else "after_another_cell"
 
     result = []
-    for workload, clients in CELLS:
+    for workload, clients in design.cells:
         measured = [row for row in rows if not row["lead_in"] and (row["workload"], row["clients"]) == (workload, clients)]
         for arm in ARMS:
             orders = [row["order"] for row in measured if row["framework"] == arm]
@@ -178,6 +220,9 @@ def analyze(row, cpus):
     stalls = measurement["requests_ge_1s"]
     if type(stalls) is not int or not 0 <= stalls <= REQUESTS:
         raise ValueError(f"the number of stalled requests is impossible: {stalls}")
+    if "tcp" in measurement:
+        before, after = (measurement["tcp"][side]["RetransSegs"]["value"] for side in ("before", "after"))
+        metrics["tcp_retransmits"] = None if before is None or after is None else after - before
     row["metrics"] = metrics
 
 
@@ -200,7 +245,7 @@ def contrast(samples, metric):
                 base_copies=logs["base-2"] - logs["base-1"], head_copies=logs["head-2"] - logs["head-1"])
 
 
-def compare(rows):
+def compare(rows, design=PLAIN):
     """Compare only within one cell and repetition. Lead-in samples take no part."""
     blocks = {}
     for row in rows:
@@ -210,15 +255,15 @@ def compare(rows):
         if row["framework"] in block:
             raise ValueError(f"{row['logs']} is a second sample of its arm")
         block[row["framework"]] = row
-    expected = {(*cell, repetition) for cell in CELLS for repetition in range(1, REPETITIONS + 1)}
+    expected = {(*cell, repetition) for cell in design.cells for repetition in range(1, design.repetitions + 1)}
     if set(blocks) != expected or any(set(block) != set(ARMS) for block in blocks.values()):
         raise ValueError("samples are missing")
     ratios = {key: {metric: contrast(block, metric) for metric in METRICS} for key, block in blocks.items()}
-    repetitions = range(1, REPETITIONS + 1)
-    overall = {metric: {name: estimate([statistics.mean(ratios[(*cell, repetition)][metric][name] for cell in CELLS)
+    repetitions = range(1, design.repetitions + 1)
+    overall = {metric: {name: estimate([statistics.mean(ratios[(*cell, repetition)][metric][name] for cell in design.primary)
                                         for repetition in repetitions]) for name in CONTRASTS} for metric in METRICS}
     cells = []
-    for workload, clients in CELLS:
+    for workload, clients in design.cells:
         values = {}
         for build in ("base", "head"):
             samples = [row["metrics"] for repetition in repetitions
@@ -232,10 +277,22 @@ def compare(rows):
             workload=workload, clients=clients, values=values, requests_ge_1s=stalled,
             changes={metric: {name: estimate([ratios[workload, clients, repetition][metric][name] for repetition in repetitions])
                               for name in CONTRASTS} for metric in METRICS}))
+        if design.policy:
+            cells[-1]["tcp_retransmits"] = {build: retransmits(
+                [row for repetition in repetitions for arm, row in blocks[workload, clients, repetition].items()
+                 if build_of(arm) == build]) for build in ("base", "head")}
     deltas = [dict(workload=workload, clients=clients, repetition=repetition, change_percent={
         metric: {name: percent(value) for name, value in contrasts.items()} for metric, contrasts in metrics.items()})
         for (workload, clients, repetition), metrics in ratios.items()]
     return dict(overall=overall, cells=cells, repetitions=deltas)
+
+
+def retransmits(rows):
+    """Count the segments that TCP sent again, and the samples with any."""
+    counts = [row["metrics"].get("tcp_retransmits") for row in rows]
+    if any(type(count) is not int or count < 0 for count in counts):
+        raise ValueError("a sample lacks its TCP retransmits")
+    return dict(samples=len(counts), affected=sum(count > 0 for count in counts), segments=sum(counts))
 
 
 def show(change):
@@ -266,9 +323,10 @@ def readings(values):
 
 
 def summary(report):
-    metadata = report["metadata"]
+    metadata, design = report["metadata"], design_of(report)
+    title = f"Controlled comparison with an active {design.policy} policy" if design.policy else "Controlled comparison"
     lines = [
-        f"## Controlled comparison: {report['status']}", "",
+        f"## {title}: {report['status']}", "",
         f"Base `{metadata['revisions']['base']}` · head `{metadata['revisions']['head']}` · {metadata['cpu_model']}", "",
     ]
     comparison = report["comparison"]
@@ -282,18 +340,18 @@ def summary(report):
         lines += [IDENTICAL, ""]
     metrics = [name for name in METRICS if name != "client_cpu_us_per_request"]
     lines += [
-        "### All cells", "",
-        f"Geometric mean of the change with its 95% interval over {REPETITIONS} repetitions. Each repetition gives one value, "
-        f"the mean log ratio of its {len(CELLS)} cells.", "",
+        "### Policy workloads with 16 clients" if design.policy else "### All cells", "",
+        f"Geometric mean of the change with its 95% interval over {design.repetitions} repetitions. Each repetition gives one value, "
+        f"the mean log ratio of its {len(design.primary)} cells.", "",
         "| Metric | " + " | ".join(CONTRASTS.values()) + " |", "| --- |" + " ---: |" * len(CONTRASTS),
         *(f"| {title} | " + " | ".join(show(comparison["overall"][metric][name]) for name in CONTRASTS) + " |"
           for metric, title in METRICS.items()), "",
     ]
     if not metadata["identical_builds"]:
-        lines += ["What the A/B change over all cells says about this run alone. Repeat the run before you rely on it, because these "
-                  "intervals leave out the spread between runs:", "", *readings(comparison["overall"]), ""]
+        lines += [f"What the A/B change over {'these' if design.policy else 'all'} cells says about this run alone. Repeat the run before you "
+                  "rely on it, because these intervals leave out the spread between runs:", "", *readings(comparison["overall"]), ""]
     lines += [
-        "### Each cell", "", f"Geometric mean of the {REPETITIONS} paired changes with its 95% interval.", "",
+        "### Each cell", "", f"Geometric mean of the {design.repetitions} paired changes with its 95% interval.", "",
         "| Payload | Clients | Comparison | " + " | ".join(METRICS[metric] for metric in metrics) + " |",
         "| --- | ---: | --- |" + " ---: |" * len(metrics),
     ]
@@ -315,18 +373,24 @@ def summary(report):
                 f"{middle['p95_ms']:.2f} | {middle['p99_ms']:.2f} | {middle['server_cpu_us_per_request']:.2f} | "
                 f"{middle['client_cpu_us_per_request']:.2f} | {middle['server_peak_rss_mib']:.1f} | "
                 f"{middle['server_cpu_share']:.0%} | {middle['client_cpu_share']:.0%} | {cell['requests_ge_1s'][build]} |")
+    if design.policy:
+        lines += [
+            "", "### TCP retransmits", "", "Samples in which TCP sent a segment again, and the number of those segments. No sample is left out.", "",
+            "| Payload | Clients | Build | Samples | Affected | Segments |", "| --- | ---: | --- |" + " ---: |" * 3,
+            *(f"| {cell['workload']} | {cell['clients']} | {build} | {counts['samples']} | {counts['affected']} | {counts['segments']} |"
+              for cell in comparison["cells"] for build, counts in cell["tcp_retransmits"].items())]
     lines += [
-        "", f"- The samples are {REPETITIONS} repetitions × {len(CELLS)} cells × {len(ARMS)} copies on one runner, not "
-        f"{REPETITIONS * len(CELLS) * len(ARMS)} independent observations. Each interval uses {REPETITIONS} values and describes "
+        "", f"- The samples are {design.repetitions} repetitions × {len(design.cells)} cells × {len(ARMS)} copies on one runner, not "
+        f"{design.repetitions * len(design.cells) * len(ARMS)} independent observations. Each interval uses {design.repetitions} values and describes "
         "the spread within this run. One run says nothing about the spread between runs or about other processors.",
-        f"- Within a cell every copy took each position and directly followed each other copy {REPETITIONS // len(SQUARE)} times. "
+        f"- Within a cell every copy took each position and directly followed each other copy {design.repetitions // len(SQUARE)} times. "
         "Between cells the order is not balanced: the first sample of a cell always followed the other copy of its own build, "
         "on the cell before it or on a lead-in.",
         "- Every change is computed from logarithms of ratios, so all means of changes and of copies are geometric, not arithmetic.",
         "- An A/A column compares single samples and the A/B column geometric means of two, so at equal noise an A/A interval is about 1.4 times as wide.",
         "- About one in twenty of these intervals misses zero by chance alone, even between identical executables. Read the A/B change next to both A/A columns.",
         "- The server and the client share all CPUs and keep them busy together, so a change in server cost moves throughput by less than its own size.",
-        "- The last column counts requests that took 1 s or more, over all samples of a build. One stalled connection can move its whole cell.",
+        "- \"Requests ≥1 s\" counts requests that took 1 s or more, over all samples of a build. One stalled connection can move its whole cell.",
         "", "See `controlled-results.json` for the recorded order, every per-repetition change and all values, and the per-sample logs for raw latency.",
     ]
     return "\n".join(lines) + "\n"
@@ -335,7 +399,7 @@ def summary(report):
 def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, renew=lambda: None):
     """Run the whole schedule. The first failed sample ends the run, because the rest could not be balanced.
     `renew` runs before each repetition, ahead of its lead-in."""
-    cpus = report["metadata"]["cpu_affinity"]
+    cpus, design = report["metadata"]["cpu_affinity"], design_of(report)
     env = dict(os.environ, GOMAXPROCS=str(len(cpus)))
 
     def publish():
@@ -350,14 +414,14 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
 
     publish()
     begin = clock()
-    for arm, workload, clients, repetition, lead_in in schedule():
+    for arm, workload, clients, repetition, lead_in in schedule(design):
         if lead_in:
             try:
                 renew()
             except (OSError, ValueError) as error:
                 return fail(f"repetition {repetition}: {error}")
         started = clock() - begin
-        row = sample(arm, workload, clients, "keep-alive", repetition, binaries, output, env, options_of(lead_in))
+        row = sample(arm, workload, clients, "keep-alive", repetition, binaries, output, env, options_of(lead_in, workload, design))
         row.update(lead_in=lead_in, started_seconds=started, finished_seconds=clock() - begin)
         report["samples"].append(row)
         if row["status"] == "passed":
@@ -371,8 +435,8 @@ def measure(report, binaries, output, sample=run.sample, clock=time.monotonic, r
         if row["status"] != "passed":
             return fail(f"{row['logs']}: {row['reason']}")
     try:
-        report["coverage"] = check_order(report["samples"])
-        report["comparison"] = compare(report["samples"])
+        report["coverage"] = check_order(report["samples"], design)
+        report["comparison"] = compare(report["samples"], design)
     except ValueError as error:
         return fail(f"invalid run: {error}")
     report["status"] = "passed"
@@ -431,19 +495,22 @@ def agrees(saved, value):
     return type(saved) is type(value) and saved == value
 
 
-def phases(clients):
+def phases(clients, design=PLAIN):
     """What run.sample asks for in each phase: the clients, and the requests for each client and on each connection."""
-    return dict(readiness=(1, 1, 1), warmup=(clients, max(4, 1024 // clients), 16), measurement=(clients, REQUESTS // clients, 16))
+    result = dict(readiness=(1, 1, 1), warmup=(clients, max(4, 1024 // clients), 16), measurement=(clients, REQUESTS // clients, 16))
+    if design.policy:
+        result["recheck"] = (1, 1, 1)
+    return result
 
 
-def check_sample(row):
+def check_sample(row, design=PLAIN):
     """Require everything that a passed sample of this design records about its own success."""
     measurement, window = row["measurement"], row["measurement"]["server_cpu_window"]
-    design = dict(status="passed", reason=None, server_exit_code=0, mode="keep-alive", max_requests_per_connection=16,
-                  diagnostic=options_of(row["lead_in"]))
-    if not agrees({name: row[name] for name in design}, design):
+    expected = dict(status="passed", reason=None, server_exit_code=0, mode="keep-alive", max_requests_per_connection=16,
+                    diagnostic=options_of(row["lead_in"], row["workload"], design))
+    if not agrees({name: row[name] for name in expected}, expected):
         raise ValueError("not a passed sample of this design")
-    for phase, (clients, requests, batch) in phases(row["clients"]).items():
+    for phase, (clients, requests, batch) in phases(row["clients"], design).items():
         connections = clients * math.ceil(requests / batch)
         counts = dict(status="passed", client_exit_code=0, expected_requests=clients * requests, successes=clients * requests,
                       errors=0, unattempted=0, connections=connections, expected_connections=connections)
@@ -459,10 +526,10 @@ def check_sample(row):
 def recompute(report):
     """Compare a saved run again from its raw samples. Each value that the file derives from them must agree: the
     metrics, the order, its coverage and the comparison."""
-    metadata = report["metadata"]
+    metadata, design = report["metadata"], design_of(report)
     if (report["matrix"], report["status"], report["reason"]) != ("controlled", "passed", None):
         raise ValueError("only complete controlled runs can be combined")
-    if report["schema_version"] != SCHEMA or report["settings"] != settings():
+    if report["schema_version"] != SCHEMA or report["settings"] != settings(design):
         raise ValueError("the run has another report format or design than this harness. Use the harness that wrote it")
     images = metadata["binaries"]
     if any(images[arm] != images[f"{build_of(arm)}-1"] for arm in ARMS):
@@ -473,15 +540,15 @@ def recompute(report):
     for saved in report["samples"]:
         row = {name: value for name, value in saved.items() if name not in ("metrics", "order")}
         try:
-            check_sample(row)
+            check_sample(row, design)
             analyze(row, len(metadata["cpu_affinity"]))
         except ValueError as error:
             raise ValueError(f"{row['logs']}: {error}") from None
         rows.append(row)
     ordered = record_order(rows)
-    if [(row["framework"], row["workload"], row["clients"], row["repetition"], row["lead_in"]) for row in ordered] != list(schedule()):
+    if [(row["framework"], row["workload"], row["clients"], row["repetition"], row["lead_in"]) for row in ordered] != list(schedule(design)):
         raise ValueError("the samples are not the whole schedule in its order")
-    counts, comparison = check_order(rows), compare(rows)
+    counts, comparison = check_order(rows, design), compare(rows, design)
     for saved, row in zip(report["samples"], rows):
         # Another version of the harness may record further metrics. Those that both know must agree as well.
         names = {*METRICS, *SHARES, *(saved["metrics"].keys() & row["metrics"].keys())}
@@ -499,7 +566,7 @@ def recompute(report):
 def combine(reports, labels=None):
     """Compare whole runs of the same executables, each recomputed from its samples. Runs on different processors or CPU
     counts, or on hosted runners and other machines, stay apart. `labels` name the reports in errors."""
-    identities, versions, processors, names, samples = [], [], {}, set(), set()
+    identities, versions, policies, processors, names, samples = [], [], [], {}, set(), set()
     if not reports:
         raise ValueError("no run is given")
     if len(reports) > RUN_LIMIT:
@@ -512,6 +579,7 @@ def combine(reports, labels=None):
             metadata = report["metadata"]
             identities.append({name: metadata["binaries"][name]["sha256"] for name in ("base-1", "head-1", "client")})
             versions.append(metadata["harness"])
+            policies.append(report["settings"].get("policy"))
             system = (metadata["runner_image"], metadata["uname"]["release"])
             revisions, model = metadata["revisions"], metadata["cpu_model"]
             name = f"{metadata['run_id']} attempt {metadata['run_attempt']}" if metadata["run_id"] else f"local {index}"
@@ -521,6 +589,8 @@ def combine(reports, labels=None):
             raise ValueError(f"{label}: {error}") from error
         if identities[-1] != identities[0]:
             raise ValueError(f"{label}: the runs compare different executables")
+        if policies[-1] != policies[0]:
+            raise ValueError(f"{label}: the runs measure different policies")
         if name in names:
             raise ValueError(f"{label}: run {name} is listed twice")
         names.add(name)
@@ -588,6 +658,7 @@ def main(arguments=None):
     measured.add_argument("--head", type=revision, required=True)
     measured.add_argument("--bin-dir", type=Path, required=True, help="holds client and one executable named after each commit")
     measured.add_argument("--output", type=Path, required=True)
+    measured.add_argument("--policy", choices=[name for name in DESIGNS if name], help="measure builds of policy_server.rt with this policy")
     combined = commands.add_parser("combine", help="compare whole runs of the same executables")
     combined.add_argument("reports", nargs="+", type=Path, metavar="controlled-results.json")
     args = parser.parse_args(arguments)
@@ -615,7 +686,7 @@ def main(arguments=None):
         identical_builds=images["base-1"]["sha256"] == images["head-1"]["sha256"])
     report = dict(
         schema_version=SCHEMA, matrix="controlled", status="incomplete", reason=None, metadata=metadata,
-        settings=settings(), samples=[], coverage=None, comparison=None)
+        settings=settings(DESIGNS[args.policy]), samples=[], coverage=None, comparison=None)
 
     def sample(*case):
         row = run.sample(*case)

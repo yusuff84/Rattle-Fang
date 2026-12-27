@@ -140,6 +140,28 @@ It accepts only runs with the report format and design of its own harness. For a
 
 `fang-controlled-comparison-<attempt>` contains `controlled-results.json` with the digests, processor and topology, the order, every per-repetition change and all values, plus the raw latency of every request per sample. A run that was stopped early leaves its samples in `progress.jsonl`.
 
+### Active policies
+
+The routes above run without a policy. To compare the cost of a policy that a request uses, give a manual run the option `policy`, which is `cors` or `proxies`:
+
+```sh
+gh workflow run controlled-benchmark.yml --repo hvckfy/Rattle-Fang --ref <branch> -f base=<full-commit> -f head=<full-commit> -f policy=cors
+```
+
+Both servers are then built from the harness's own [source](../benchmarks/policy_server.rt), each against the library of its commit, so only the library differs. The target sets `fallback = False`, and the job stops unless Bazel took the library from that commit's tree. Copies, order, client, server settings and network namespace are those above.
+
+| Workload | Request | Required response |
+| --- | --- | --- |
+| `plaintext` | The ordinary request, to a server without a policy. | The ordinary response. This is the control. |
+| `cors-listed` | `GET` with the second of two listed origins. | 200 with that exact origin, credentials, the exposed header and `Vary: Origin`. |
+| `cors-preflight` | `OPTIONS` that asks for `PUT` and two headers in lowercase. | 204 with that origin, credentials, the methods, the headers, the lifetime and `Vary`. |
+| `proxies-short` | `X-Forwarded-For` with a claim, the client and one trusted proxy. | 200 with the client's address as the body. |
+| `proxies-long` | The same with 14 trusted proxies, 16 entries in all. | 200 with the client's address as the body. |
+
+The client checks each response of the readiness check, the warm-up and the measurement in full: status, body, and every CORS and `Vary` field, exactly once and with no other. After the measurement, one more request checks the same server again. The server returns the address that `Request::client_ip` selected, and the peer, the claim and the proxies are all other addresses. A server that ignores its policy therefore fails the first sample, and the run.
+
+A run measures the control and both workloads of its policy with 16 and 256 clients, in 32 repetitions: 768 samples and 32 lead-in samples. **The primary result is the A/B change over the two policy workloads with 16 clients**, read as above. The other cells are reported next to it. With 256 clients or more, TCP retransmits segments in nearly every sample even without a policy, so those cells can't support a claim about small changes. The summary counts the retransmitted segments and the affected samples of every cell, and `controlled-results.json` holds the count of each sample. No sample is left out because of them, and a run whose count can't be read fails.
+
 ## HTTP/2 comparison
 
 Use the [HTTP/2 comparison](../.github/workflows/http2-comparison.yml) when a change touches the experimental [cleartext HTTP/2 listener](HTTP2_EVALUATION.md#experimental-cleartext-listener-implementation). Every other matrix on this page drives HTTP/1 only. It is opt-in, and its samples do not mix with those of another matrix.

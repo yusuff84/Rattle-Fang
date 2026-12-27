@@ -55,22 +55,25 @@ class Runner:
                    readiness=phase(1, 1), warmup={16: phase(1024, 64), 256: phase(1024, 256), 1024: phase(4096, 1024)}[clients],
                    measurement=measurement(rate, (64_000 * self.pause + len(self.arms)) / 1e6, ticks),
                    server_peak_rss_bytes=run.observed(20 * 2**20), diagnostic=options)
+        if options.get("recheck"):
+            row["recheck"] = phase(1, 1)
+            row["measurement"]["tcp"] = {side: dict(RetransSegs=run.observed(5)) for side in ("before", "after")}
         if self.change:
             self.change(len(self.arms), row)
         return row
 
 
-def new_report():
+def new_report(policy=None):
     images = {arm: dict(bytes=1, sha256=controlled.build_of(arm)) for arm in controlled.ARMS}
     return dict(schema_version=controlled.SCHEMA, matrix="controlled", status="incomplete", reason=None, samples=[], coverage=None,
-                comparison=None, settings=controlled.settings(), metadata=dict(
+                comparison=None, settings=controlled.settings(controlled.DESIGNS[policy]), metadata=dict(
                     revisions=dict(base=BASE, head=HEAD), cpu_model="Processor A", cpu_affinity=[0, 1, 2, 3], run_id="1",
                     run_attempt="1", runner_image="1", uname=dict(release="kernel 1"), identical_builds=False,
                     harness=dict.fromkeys(controlled.HARNESS, "digest"), binaries=dict(images, client=dict(bytes=1, sha256="client"))))
 
 
-def execute(runner, **options):
-    report = new_report()
+def execute(runner, policy=None, **options):
+    report = new_report(policy)
     with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stderr(io.StringIO()):
         code = controlled.measure(report, {}, Path(directory), runner.sample, runner.clock, **options)
         stored = json.loads((Path(directory) / "controlled-results.json").read_text())
@@ -300,7 +303,8 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(sum(line.endswith("| 47% | 39% | 0 |") for line in text.splitlines()), 11)
 
     def test_interval_table_covers_repetitions_and_runs(self):
-        self.assertIn(controlled.REPETITIONS - 1, controlled.T95)
+        for design in controlled.DESIGNS.values():
+            self.assertIn(design.repetitions - 1, controlled.T95)
         self.assertLessEqual(set(range(1, controlled.RUN_LIMIT)), set(controlled.T95))
 
     def test_interval_of_known_values(self):
@@ -332,6 +336,86 @@ class ComparisonTests(unittest.TestCase):
         for broken in (rows[:-1], [*rows, dict(rows[-1])], [*rows[:-1], dict(rows[-1], framework="other")]):
             with self.assertRaises(ValueError):
                 controlled.compare(broken)
+
+
+class PolicyTests(unittest.TestCase):
+    def test_each_design_measures_its_policy_beside_a_control_without_one(self):
+        for policy in ("cors", "proxies"):
+            runner = Runner()
+            code, report, text = execute(runner, policy)
+            self.assertEqual((code, report["status"], report["settings"]["policy"]), (0, "passed", policy))
+            self.assertEqual(len(report["samples"]), 32 * 6 * 4 + 32)
+            for workload, clients, _, options, _ in runner.cases:
+                self.assertIn(clients, (16, 256))
+                self.assertTrue(options["recheck"])
+                self.assertEqual(options.get("policy"), None if workload == "plaintext" else policy)
+                self.assertTrue(workload == "plaintext" or workload.startswith(policy))
+            self.assertIn(f"with an active {policy} policy", text)
+            self.assertIn("### Policy workloads with 16 clients", text)
+            self.assertIn("not 768 independent observations", text)
+            self.assertIn("with an active", controlled.summary(report))
+            self.assertIn("Req/s", controlled.combine([report]))
+
+    def test_only_policy_workloads_with_few_clients_decide(self):
+        def slower(clients, control):
+            def change(count, row):
+                if row["framework"].startswith("head") and row["clients"] == clients and (row["workload"] == "plaintext") == control:
+                    row["measurement"].update(requests_per_second=90_000.0, elapsed_seconds=controlled.REQUESTS / 90_000)
+            return change
+
+        for clients, control, expected in ((16, False, -10), (16, True, 0), (256, False, 0), (256, True, 0)):
+            _, report, _ = execute(Runner(change=slower(clients, control)), "cors")
+            self.assertAlmostEqual(change_of(report)["percent"], expected)
+            # Every cell is reported, whether it decides or not.
+            changed = sum(cell["changes"]["requests_per_second"]["head_base"]["percent"] < -9 for cell in report["comparison"]["cells"])
+            self.assertEqual(changed, 1 if control else 2)
+
+    def test_retransmits_are_counted_for_every_sample_and_required(self):
+        def resend(count, row):
+            if (row["framework"], row["workload"], row["clients"], row["repetition"]) == ("head-2", "cors-listed", 256, 7):
+                row["measurement"]["tcp"]["after"]["RetransSegs"] = run.observed(8)
+
+        _, report, text = execute(Runner(change=resend), "cors")
+        self.assertIn("| cors-listed | 256 | head | 64 | 1 | 3 |", text)
+        self.assertEqual(sum(line.endswith("| 64 | 0 | 0 |") for line in text.splitlines()), 11)
+        for broken in (run.unavailable("gone"), run.observed(4)):
+            def lose(count, row):
+                if count == 30:
+                    row["measurement"]["tcp"]["after"]["RetransSegs"] = broken
+            code, report, _ = execute(Runner(change=lose), "cors")
+            self.assertEqual((code, report["comparison"]), (1, None))
+            self.assertIn("lacks its TCP retransmits", report["reason"])
+
+    def test_runs_of_two_policies_or_without_a_recheck_are_not_combined(self):
+        reports = [execute(Runner(pause=1 + number / 64), policy)[1] for number, policy in enumerate(("cors", "proxies"))]
+        reports[1]["metadata"]["run_id"] = "2"
+        with self.assertRaisesRegex(ValueError, "different policies"):
+            controlled.combine(reports)
+        reports[0]["samples"][30]["recheck"]["errors"] = 1
+        with self.assertRaisesRegex(ValueError, "the recheck did not pass"):
+            controlled.combine(reports[:1])
+
+    def test_the_sampler_starts_the_policy_and_checks_it_again(self):
+        design = controlled.DESIGNS["cors"]
+        for workload, arguments in (("plaintext", []), ("cors-listed", ["--policy=cors"])):
+            for failing in (None, "recheck"):
+                seen = {}
+
+                def request(client, port, workload, clients, per_client, batch, logs, name, *_, **__):
+                    seen[name] = (clients, per_client, batch)
+                    return dict(status="failed" if name == failing else "passed"), run.observed(1.0)
+
+                with tempfile.TemporaryDirectory() as directory, patch.object(run, "request_phase", request), \
+                        patch.object(run, "await_port", return_value=1), patch.object(run, "peak_rss", return_value=run.observed(1)), \
+                        patch.object(run.subprocess, "Popen") as server:
+                    server.return_value.wait.return_value = 0
+                    binary = Path(directory) / "binary"
+                    binary.touch()
+                    row = run.sample("base-1", workload, 16, "keep-alive", 1, {"base-1": binary, "client": binary}, Path(directory), {},
+                                     controlled.options_of(False, workload, design))
+                self.assertEqual(server.call_args.args[0], [binary, *arguments])
+                self.assertEqual(seen, controlled.phases(16, design))
+                self.assertEqual(row["reason"], failing and "recheck workload failed")
 
 
 class FailureTests(unittest.TestCase):

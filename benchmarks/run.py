@@ -259,7 +259,7 @@ def await_port(server, stdout):
 def tcp_snapshot(root=Path("/proc/net")):
     counters = {}
     for file, group, names in (
-        ("netstat", "TcpExt:", ("ListenOverflows", "ListenDrops", "TCPSynRetrans")),
+        ("netstat", "TcpExt:", ("ListenOverflows", "ListenDrops", "TCPSynRetrans", "TCPLossProbes", "TCPTimeouts")),
         ("snmp", "Tcp:", ("RetransSegs",)),
     ):
         try:
@@ -627,6 +627,8 @@ def server_command(binary, diagnostic):
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
         if diagnostic.get("mixed"):
             command.append("--mixed")
+        if "policy" in diagnostic:
+            command.append(f"--policy={diagnostic['policy']}")
     return command
 
 
@@ -701,6 +703,11 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                         server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
                     raise RuntimeError("measured workload failed")
+                if diagnostic and diagnostic.get("recheck"):
+                    report["recheck"], _ = request_phase(
+                        binaries["client"], port, workload, 1, 1, 1, logs, "recheck", env, cpus=client_cpus)
+                    if report["recheck"]["status"] != "passed":
+                        raise RuntimeError("recheck workload failed")
                 if diagnostic and diagnostic.get("adaptive_profile"):
                     report["memory"]["after"] = process_memory(server.pid, logs, "after")
                     report["first_peak_rss_bytes"] = report["server_peak_rss_bytes"]
