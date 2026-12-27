@@ -308,7 +308,7 @@ fn concurrent_on(listener: TcpListener, config: &ServerConfig, router: &Router, 
     // The accept closure owns the descriptor until admit finishes waiting.
     let fd = listener.as_raw_fd();
     // On the only CPU, an acceptor would have to take turns with the workers for each connection.
-    let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
+    let is_only_cpu = true;
     let shared = if is_only_cpu { Some(listener.clone()) } else { None };
     let poll = || if is_only_cpu { pause() } else { poll_listener(fd) };
     concurrent_sharing(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion)
