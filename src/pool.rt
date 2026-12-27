@@ -460,11 +460,10 @@ impl<'a> Pool<'a> {
     /// several connections come before a worker takes it, the later ones have none.
     fn end_turn(&self, now: Instant, turn: Duration) {
         if !self.is_shared.load(Ordering::Relaxed) { return; }
-        let turns = self.lookout.turns.load(Ordering::Relaxed).saturating_add(1);
+        let turns = self.lookout.turns.fetch_add(1, Ordering::Relaxed) + 1;
         let pause = self.lookout.pause.load(Ordering::Relaxed);
-        let is_time = turns >= pause && self.has_followups.load(Ordering::Relaxed);
-        self.lookout.turns.store(if is_time { 0 } else { turns }, Ordering::Relaxed);
-        if !is_time { return; }
+        if turns < pause || !self.has_followups.load(Ordering::Relaxed) { return; }
+        self.lookout.turns.store(0, Ordering::Relaxed);
         let has_found = self.queue_arrivals(now, turn);
         self.lookout.pause.store(if has_found { 1 } else { MOST_TURNS.min(2 * pause) }, Ordering::Relaxed);
     }
