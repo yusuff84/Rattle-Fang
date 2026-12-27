@@ -291,15 +291,16 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None, &mut 0)
+        may_continue, may_dispatch, false, false, None, None, &mut None)
 }
 
-/// `handlers` counts the time of the handler, which includes neither the request nor the response.
+/// `handlers` counts the time of the handler if somebody asks for it. This time includes neither the request nor
+/// the response.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>, handlers: &mut u64) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, handlers: &mut Option<u64>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
