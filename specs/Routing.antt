@@ -1,7 +1,7 @@
 -- What a route pattern compiles to, which routes exclude each other, and the methods that `Allow` lists.
 from Prim.Native.Nat use suc, ℕ, ◌+◌
 from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_digit
-from Rattle.core.specs.Traits.Cmp use Ordering, is_eq, list_cmp, list_eq, nat_cmp
+from Rattle.core.specs.Traits.Cmp use Less, Ordering, is_eq, list_cmp, list_eq, nat_cmp
 from Rattle.fang.types use routing-Entry as Entry, routing-Origin as Origin, routing-pattern-Segment as Segment
 from RattleGenerated.Prelude use None, Option, Some
 from RattleLanguage.Options use any
@@ -187,3 +187,17 @@ joined_onto value (method ∷ later) =
 
 abbrev pub allow : (accepts : Entry → Bool) → List Entry → List ℕ
 allow accepts entries = joined_onto [] (methods accepts [] entries)
+
+abbrev pub is_less : Ordering → Bool
+is_less Less = true
+is_less _ = false
+
+-- Each method is greater than the one before it, in the order of their bytes.
+abbrev pub ascend : (last : List ℕ) → List (List ℕ) → Bool
+ascend _ [] = true
+ascend last (method ∷ later) = is_less (list_cmp nat_cmp last method) && ascend method later
+
+-- What the methods and the separators of a list take, with one separator more than it has.
+abbrev pub width : List (List ℕ) → ℕ
+width [] = 0
+width (method ∷ later) = length method + 2 + width later

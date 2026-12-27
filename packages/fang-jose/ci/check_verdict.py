@@ -2130,6 +2130,9 @@ FANG_SOURCE_PATHS = [
     "src/referrer_policy.rt",
     "src/request_log.rt",
     "src/routing.rt",
+    "src/routing/pattern.rt",
+    "src/routing/table.rt",
+    "src/routing/tests.rt",
     "src/server.rt",
     "src/stream.rt",
     "src/stream_tests.rt",
@@ -3028,9 +3031,9 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("Framing.antt", "HeadLines.antt", "Lib.antt"))
+                           ("Framing.antt", "HeadLines.antt", "Lib.antt", "Routing.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt"))
+                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt", "Routing.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",

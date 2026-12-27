@@ -1,0 +1,118 @@
+use super::{RouteGroup, RouterBuilder, key_limit, unused};
+use super::pattern::{CAPTURE_LIMIT, Segment, compile};
+
+fn shown(path: &[u8], literal: usize) -> Option<Vec<u8>> {
+    let mut all = Vec::new();
+    for segment in compile(path, literal).ok()? {
+        let (kind, text) = match &segment {
+            Segment::Literal(text) => (b'=', text),
+            Segment::Param(name) => (b':', name),
+            Segment::Wild(name) => (b'*', name),
+        };
+        all.push(kind);
+        all.extend_from_slice(text);
+        all.push(b' ');
+    }
+    Some(all)
+}
+
+#[test]
+fn a_literal_prefix_ends_where_its_pattern_starts() {
+    let expected: &[(&[u8], usize, Option<&[u8]>)] = &[
+        (b"/", 0, Some(b"= ")),
+        (b"//", 0, Some(b"= = ")),
+        (b"/:a/*b", 0, Some(b":a *b ")),
+        (b"/:a/*b", 1, Some(b"=:a *b ")),
+        (b"/:a/*b", 3, Some(b"=:a *b ")),
+        (b"/:a/*b", 4, Some(b"=:a =*b ")),
+        (b"/x:/:a", 2, Some(b"=x: :a ")),
+        (b"/x:/:a", 0, None),
+        (b"/*a/", 0, None),
+        (b"/*a/", 1, Some(b"=*a = ")),
+        (b"/:a/:a", 1, Some(b"=:a :a ")),
+        (b"/:a/*a", 0, None),
+        (b"/:_9Z", 0, Some(b":_9Z ")),
+        (b"/:9", 0, None),
+        (b"/:a.b", 0, None),
+        (b"/:a:b", 0, None),
+    ];
+    for &(path, literal, segments) in expected {
+        assert_eq!(shown(path, literal).as_ref().map(|all| all.as_slice()), segments);
+    }
+    // The wildcard counts as a capture, and a literal prefix does not.
+    for captures in [CAPTURE_LIMIT - 1, CAPTURE_LIMIT] {
+        let mut path = b"/:p".to_vec();
+        for i in 0..captures { path.extend_from_slice(b"/:v"); path.push(b'a' + i as u8); }
+        path.extend_from_slice(b"/*rest");
+        assert_eq!(compile(&path, 1).is_ok(), captures < CAPTURE_LIMIT);
+    }
+}
+
+fn paths(builder: &RouterBuilder) -> Vec<Vec<u8>> {
+    let mut all = Vec::new();
+    for (entry, origin) in builder.table.routes() {
+        let mut key = entry.method.as_slice().to_vec();
+        key.push(b' ');
+        key.extend_from_slice(&origin.path);
+        all.push(key);
+    }
+    all
+}
+
+fn module(patterns: &[&[u8]]) -> RouterBuilder {
+    let mut module = RouterBuilder::new(&[]);
+    for &pattern in patterns { module.add_pattern(b"GET", pattern, unused, &[]).unwrap(); }
+    module
+}
+
+#[test]
+fn a_rejected_route_or_module_leaves_the_table_unchanged() {
+    let mut builder = module(&[b"/a/:id", b"/b"]);
+    let before = paths(&builder);
+    for pattern in [b"/a/:other".as_slice(), b"/b", b"/b/:x/:x", b"/*all/x"] {
+        assert!(builder.add_pattern(b"GET", pattern, unused, &[]).is_err());
+        assert_eq!(paths(&builder), before);
+    }
+    // The conflict is with the first, a middle and the last route of the module.
+    let modules: [&[&[u8]]; 3] = [&[b"/:x", b"/c", b"/d"], &[b"/c", b"/:x", b"/d"], &[b"/c", b"/d", b"/:x"]];
+    for patterns in modules {
+        assert_eq!(builder.mount(b"/a", &[], module(patterns)), Err("duplicate route shape"));
+        assert_eq!(paths(&builder), before);
+    }
+    // One route of the module no longer fits below the prefix.
+    let mut long = vec![b'x'; key_limit() - b"GET".len()];
+    long[0] = b'/';
+    assert!(builder.mount(b"/m", &[], module(&[b"/first", &long])).is_err());
+    assert_eq!(paths(&builder), before);
+    builder.add_pattern(b"GET", &long, unused, &[]).unwrap();
+    long.push(b'x');
+    assert!(builder.add_pattern(b"GET", &long, unused, &[]).is_err());
+    builder.mount(b"/m", &[], module(&[b"/a/:id", b"/b"])).unwrap();
+    assert_eq!(paths(&builder).len(), before.len() + 3);
+}
+
+#[test]
+fn allow_lists_each_method_of_a_full_match_once() {
+    let mut builder = RouterBuilder::new(&[]);
+    let group = RouteGroup::new(b"/x", &[]).unwrap();
+    for method in [b"PUT".as_slice(), b"GET", b"get", b"GETS"] {
+        builder.add_group_pattern(&group, method, b"/:id", unused, &[]).unwrap();
+    }
+    builder.add_pattern(b"PUT", b"/x/y", unused, &[]).unwrap();
+    builder.add_pattern(b"DELETE", b"/*all", unused, &[]).unwrap();
+    builder.add_pattern(b"PATCH", b"/x/y/z", unused, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let cases: [(&[u8], &[u8]); 3] = [
+        (b"HEAD /x/y HTTP/1.0\r\n\r\n", b"\r\nAllow: DELETE, GET, GETS, PUT, get\r\n"),
+        (b"POST /x/y HTTP/1.0\r\n\r\n", b"\r\nAllow: DELETE, GET, GETS, PUT, get\r\n"),
+        (b"POST /x HTTP/1.0\r\n\r\n", b"\r\nAllow: DELETE\r\n"),
+    ];
+    for (request, line) in cases {
+        let answer = crate::testing::exchange(&router, request).unwrap();
+        assert!(answer.starts_with(b"HTTP/1.0 405 "));
+        assert!(answer.windows(line.len()).any(|part| part == line));
+    }
+    let missed = crate::testing::exchange(&module(&[b"/x"]).build().unwrap(), b"POST /x/ HTTP/1.0\r\n\r\n").unwrap();
+    assert!(missed.starts_with(b"HTTP/1.0 404 "));
+    assert!(!missed.windows(6).any(|part| part == b"Allow:"));
+}

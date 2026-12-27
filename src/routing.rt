@@ -1,5 +1,7 @@
 mod pattern;
 mod table;
+#[cfg(test)]
+mod tests;
 
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
