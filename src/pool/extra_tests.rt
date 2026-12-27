@@ -763,8 +763,7 @@ fn call_after<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(is_open: bool, act: 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.call_on_demand(3, 3);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     let now = Instant::now();
     let (pace, mut worker) = pace::allowed(3, 3, now);
     pool.watch.lock().unwrap().pace = Some(pace);
@@ -876,10 +875,9 @@ fn a_worker_takes_over_when_the_acceptor_leaves() {
 fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     for is_paced in [false, true] {
         if is_paced {
-            pool.call_on_demand(1, 2);
             // The next count of reports starts an hour later.
             let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 3_600_000_000));
             pool.watch.lock().unwrap().pace = Some(pace);
@@ -894,13 +892,12 @@ fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
     }
 }
 
-/// A pool whose workers keep the times of their steps, and a client that has sent these bytes.
-fn timed<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool, bytes: &[u8]) -> (Pool<'a>, TcpStream) {
+/// A pool with one connection, and its client, which has sent these bytes.
+fn connected<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool, bytes: &[u8]) -> (Pool<'a>, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let mut pool = Pool::new(1, service, config, stop, 1).unwrap();
     pool.enable_deferred(1);
     pool.enable_websockets(1);
-    pool.call_on_demand(1, 2);
     let client = dial(&listener, bytes);
     let (stream, _) = listener.accept().unwrap();
     pool.admit(stream, None, Instant::now());
@@ -945,7 +942,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
         scope.spawn(|| wait_for_test_flag(&is_over));
         // What the client sends after the first step. The second one then runs the handler.
         for (request, later) in [(buffered, None), (stream, None), (deferred, Some(&b""[..])), (socket, Some(hello))] {
-            let (pool, mut client) = timed(Service::Compiled(&router), &config, &stop, request);
+            let (pool, mut client) = connected(Service::Compiled(&router), &config, &stop, request);
             let mut worker = OnDemand::new();
             assert!(pool.step_as(&mut worker, &mut input()));
             if let Some(bytes) = later {
@@ -969,7 +966,7 @@ fn the_time_of_a_handler_includes_neither_the_request_nor_the_response() {
     let config = ServerConfig { response_body_limit: SIZE, ..ServerConfig::default() };
     let stop = AtomicBool::new(false);
     let (first, rest) = FIRST_REQUEST.split_at(5);
-    let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, first);
+    let (pool, mut client) = connected(Service::Exact(&routes, &middleware), &config, &stop, first);
     let mut worker = OnDemand::new();
     let is_over = AtomicBool::new(false);
     thread::scope(|scope| {
