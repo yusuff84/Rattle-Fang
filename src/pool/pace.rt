@@ -254,19 +254,21 @@ impl Pace {
     }
 
     /// A worker did not expect that it would be busy from `start` until now. If nobody waits for reports
-    /// although a worker rests, because the workers call on demand, requests may have waited. Then end calls
-    /// on demand for much longer, and even more so if they have not lasted as long as they were off before.
-    /// Returns whether there has been a surprise since `start`. A resting worker may have noticed it first.
-    pub(super) fn surprise(&mut self, start: u64, now: u64, is_unwatched: bool) -> bool {
-        if is_unwatched && self.is_on_demand(now) {
+    /// although a worker rests, because the workers call on demand, requests may have waited since somebody
+    /// last took a report. If that is long, end calls on demand for much longer, and even more so if they have
+    /// not lasted as long as they were off before. Returns the time that counts, or zero. If a resting worker
+    /// has noticed a surprise since `start`, all of it counts.
+    pub(super) fn surprise(&mut self, start: u64, now: u64, is_unwatched: bool) -> u64 {
+        let time = now.saturating_sub(start.max(self.taken));
+        if is_unwatched && self.is_on_demand(now) && is_slow(time) {
             let factor = if now - self.on_demand_from < self.advance { SOON_FACTOR } else { 1 };
-            let time = harm(now.saturating_sub(start)).saturating_mul(ADVANCE_NANOS * factor);
-            self.advance = time.min(MAX_ADVANCE_NANOS);
+            self.advance = harm(time).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
             self.in_advance_until = now.saturating_add(self.advance);
             self.on_demand_from = self.in_advance_until;
             self.surprised = now;
+            return time;
         }
-        self.surprised >= start
+        if self.surprised >= start { now.saturating_sub(start) } else { 0 }
     }
 }
 
@@ -587,12 +589,13 @@ pub(super) fn busy(cpus: usize, now: u64) -> Pace {
 }
 
 /// The same until a surprise, whatever the clock says. A new worker has not read it yet, so it still joins
-/// another one that waits.
+/// another one that waits. Nobody has taken a report.
 #[cfg(test)]
 pub(super) fn always_busy(cpus: usize) -> Pace {
     let mut pace = busy(cpus, START);
     pace.on_demand_from = 1;
     pace.next_count = u64::MAX;
+    pace.taken = 0;
     pace
 }
 
@@ -895,7 +898,7 @@ fn a_surprise_ends_calls_on_demand_for_a_time_that_grows_with_its_harm() {
         (600_000_000, 4_000_000)] {
         let mut pace = busy(1, now);
         let end = after(now, waited);
-        assert!(pace.surprise(now, end, true));
+        assert_eq!(pace.surprise(now, end, true), 1_000 * waited);
         assert_on_demand_from(&pace, after(end, time));
     }
     assert_eq!(harm(u64::MAX), u64::MAX);
@@ -907,26 +910,39 @@ fn only_calls_on_demand_that_leave_nobody_waiting_can_surprise() {
     // Somebody waits for reports, or no worker rests.
     let mut pace = busy(1, now);
     let end = after(now, 199);
-    assert!(!pace.surprise(now, end, false));
+    assert_eq!(pace.surprise(now, end, false), 0);
     assert!(pace.is_on_demand(end));
     // The workers call in advance already.
     pace.on_demand_from = u64::MAX;
-    assert!(!pace.surprise(now, end, true));
+    assert_eq!(pace.surprise(now, end, true), 0);
     assert_eq!(pace.in_advance_until, 0);
+}
+
+#[test]
+fn a_late_worker_is_no_surprise_while_others_take_reports() {
+    let now = START;
+    let end = after(now, 1_000);
+    // When another worker last took a report before the end of a request, and how much of its time counts.
+    for (micros, counted) in [(9, 0), (10, 10), (999, 999), (1_000, 1_000), (1_001, 1_000)] {
+        let mut pace = busy(2, now);
+        takes(&mut pace, &mut worker(), end - 1_000 * micros);
+        assert_eq!((micros, pace.surprise(now, end, true)), (micros, 1_000 * counted));
+        assert_eq!((micros, pace.is_on_demand(end)), (micros, counted == 0));
+    }
 }
 
 #[test]
 fn a_slow_request_has_a_part_in_every_surprise_since_its_start() {
     let now = START;
     let mut pace = busy(1, now);
-    assert!(pace.surprise(now, after(now, 20), true));
-    for (start, has_a_part) in [(0, true), (20, true), (21, false)] {
-        assert_eq!((start, pace.surprise(after(now, start), after(now, 419), true)), (start, has_a_part));
+    assert_eq!(pace.surprise(now, after(now, 20), true), 20_000);
+    for (start, counted) in [(0, 419_000), (20, 399_000), (21, 0)] {
+        assert_eq!((start, pace.surprise(after(now, start), after(now, 419), true)), (start, counted));
     }
     // The workers call in advance already, so this does not take longer.
     assert_on_demand_from(&pace, after(now, 20 + 400));
     // A resting worker can notice it: nobody has waited for a while, or nobody does so although the workers
-    // call in advance again.
+    // call in advance again. Then all of the time counts, although another worker took a report meanwhile.
     for (micros, is_unwatched, is_surprise) in [(199, true, false), (200, true, true), (9_999, false, false),
         (10_000, true, true), (10_000, false, false)] {
         let (mut pace, mut one) = (busy(1, now), worker());
@@ -934,7 +950,8 @@ fn a_slow_request_has_a_part_in_every_surprise_since_its_start() {
         rests(&mut pace, &mut one, now, 0);
         let end = after(now, micros);
         looks(&mut pace, &mut one, end, is_unwatched);
-        assert_eq!((micros, is_unwatched, pace.surprise(now, end, false)), (micros, is_unwatched, is_surprise));
+        let counted = if is_surprise { 1_000 * (micros + 50) } else { 0 };
+        assert_eq!((micros, is_unwatched, pace.surprise(now - 50_000, end, false)), (micros, is_unwatched, counted));
     }
 }
 
@@ -945,14 +962,14 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
     // For how long calls on demand last, and for how long they are off then.
     for (lasted, time) in [(20, 400), (399, 1_600), (1_599, 1_600), (1_600, 400), (400, 400)] {
         let end = after(now, lasted);
-        assert!(pace.surprise(after(now, lasted - 20), end, true));
+        assert_eq!(pace.surprise(after(now, lasted - 20), end, true), 20_000);
         now = after(end, time);
         assert_on_demand_from(&pace, now);
     }
     // The limit stays the same.
     pace.advance = 3_000_000;
     let end = after(now, 1_500);
-    assert!(pace.surprise(now, end, true));
+    assert_eq!(pace.surprise(now, end, true), 1_500_000);
     assert_on_demand_from(&pace, after(end, 4_000_000));
     // A time with few reports ends calls on demand too, so they have lasted since the next busy time. The one
     // after that does not change it.
@@ -965,7 +982,7 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
             pace.overlaps = MANY_OVERLAPS;
             pace.count(after(start, time));
         }
-        assert!(pace.surprise(after(start, 19_980 + lasted), after(start, 20_000 + lasted), true));
+        assert_eq!(pace.surprise(after(start, 19_980 + lasted), after(start, 20_000 + lasted), true), 20_000);
         assert_eq!((lasted, pace.advance), (lasted, advance));
     }
 }
@@ -975,7 +992,7 @@ fn a_busy_time_does_not_end_calls_in_advance_after_a_surprise() {
     let now = START;
     let mut pace = busy(1, now);
     let end = after(now, 200);
-    assert!(pace.surprise(now, end, true));
+    assert_eq!(pace.surprise(now, end, true), 200_000);
     // Meanwhile few reports come during a step, and later many again.
     for (time, overlaps) in [(10_000, 0), (20_000, MANY_OVERLAPS)] {
         pace.overlaps = overlaps;
