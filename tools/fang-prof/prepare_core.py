@@ -36,7 +36,7 @@ INJECTIONS = {
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
-        ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    delay: &mut Option<pool::Delay>, mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -70,9 +70,9 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
-        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
+        ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch<W: Worker>(&self, worker: &W, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch<W: Worker>(&self, worker: &mut W, now: Option<Instant>) {", "WATCH_LEAVE", "0"),
         ("fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {",
          "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
