@@ -6,14 +6,14 @@
 //! handler while a worker rests. But if handlers are fast, most calls only cost thread
 //! switches, because the worker would have been back in time.
 //!
-//! On demand: one worker takes report after report. It calls another one when it falls
-//! behind and a CPU is free. This needs few CPUs, many reports that come during a step, and
-//! handlers and clients that hardly delay a worker. The acceptor allows it for a few
-//! milliseconds at a time, and ends it when nobody comes back.
+//! On demand: one worker takes report after report. It calls another one before it does something
+//! that may take long, and when it falls behind and a CPU is free. This needs few CPUs and many
+//! reports that come during a step. The acceptor allows it for a few milliseconds at a time, and
+//! ends it when nobody comes back.
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
-use std::mem;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
 /// Workers that wait for reports at the same time while they call in advance. Every
@@ -31,16 +31,20 @@ const LEASE_MILLIS: u64 = 4;
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
 const MANY_OVERLAPS: u32 = 20;
-/// Requests that arrive during a delay this long should not have to wait for its end.
-const SLOW_NANOS: u64 = 20_000;
-/// The same if nobody has waited for reports for this long. The delay may still go on, or the
-/// kernel lets other threads run.
+/// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
+const SLOW_NANOS: u64 = 10_000;
+/// The pool counts slow requests for this many kinds.
+const KINDS: usize = 1024;
+/// Nobody has come back for reports for this long. A worker may be busy with something slow that it
+/// did not expect, or the kernel lets other threads run.
 const AWAY_NANOS: u64 = 200_000;
-/// After such a time the workers call in advance for this many times as long, so less than
-/// 1/256 of the time passes like this.
-const ADVANCE_FACTOR: u64 = 256;
-/// They do so for at most this long. The limit matters only after more than 3.9 ms.
-const MAX_ADVANCE_NANOS: u64 = 1_000_000_000;
+/// After such a surprise the workers call in advance for this long times its harm. Requests then wait
+/// for less than a microsecond longer on average.
+const ADVANCE_NANOS: u64 = 100_000;
+/// They do so for this many times as long if the last surprise was not long ago, but not longer than
+/// the limit. Without this factor the limit matters only after 2 ms or more.
+const SOON_FACTOR: u64 = 4;
+const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 /// A worker that had no rest for this long has more to do than it can.
 const BEHIND_NANOS: u64 = 100_000;
 
@@ -48,7 +52,8 @@ const BEHIND_NANOS: u64 = 100_000;
 pub(super) struct Pace {
     cpus: usize,
     workers: usize,
-    /// Reports that came during a step since the acceptor counted them.
+    /// Reports that came during a step since the acceptor counted them, without the calls that
+    /// the workers had to make anyway.
     overlaps: u32,
     /// The workers call on demand until then.
     on_demand_until: Option<Instant>,
@@ -98,22 +103,25 @@ impl Pace {
     }
 
     /// A worker has come back. Returns how many may wait for reports now.
-    fn places(&mut self, worker: &OnDemand) -> usize {
-        let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
-        if worker.delayed >= SLOW_NANOS {
-            self.call_in_advance(now, worker.delayed);
-            return WATCHERS;
+    fn places(&self, worker: &OnDemand) -> usize {
+        match (self.on_demand_until, worker.done) {
+            (Some(until), Some(now)) if now < until => 1,
+            _ => WATCHERS,
         }
-        if now < until { 1 } else { WATCHERS }
     }
 
-    /// The acceptor comes back. Returns whether the workers may call on demand until the
-    /// next time. If not, somebody has to wait for reports from now on.
-    pub(super) fn look(&mut self, now: Instant, watchers: usize) -> bool {
-        if self.on_demand_until.is_some() && watchers == 0 {
-            let away = self.left.map_or(0, |left| nanos(now, left));
-            if away >= AWAY_NANOS { self.call_in_advance(now, away); }
-        }
+    /// A worker makes sure that another one waits for reports. This is no call to save.
+    pub(super) fn cover(&mut self) { self.overlaps = self.overlaps.saturating_sub(1); }
+
+    /// A worker has not come back, but it goes on working.
+    pub(super) fn go_on(&mut self, now: Option<Instant>) { if now.is_some() { self.left = now; } }
+
+    /// The acceptor comes back. `is_unwatched` tells whether nobody waits for reports although a
+    /// worker rests. Returns whether the workers may call on demand until the next time. If not,
+    /// somebody has to wait for reports from now on.
+    pub(super) fn look(&mut self, now: Instant, is_unwatched: bool) -> bool {
+        let away = self.left.map_or(0, |left| nanos(now, left));
+        if away >= AWAY_NANOS { self.surprise(now, away, is_unwatched); }
         if self.counted.map_or(true, |since| nanos(now, since) >= COUNT_NANOS) {
             self.is_busy = self.overlaps >= MANY_OVERLAPS;
             self.overlaps = 0;
@@ -134,15 +142,19 @@ impl Pace {
     /// The workers call in advance until the acceptor comes back.
     pub(super) fn pause(&mut self) { self.on_demand_until = None; }
 
-    /// A request may have waited for this long although a worker rested. End calls on demand for
-    /// much longer. If they have not lasted as long as they were off before, double that time.
-    fn call_in_advance(&mut self, now: Instant, waited: u64) {
+    /// A worker did not expect that it would be busy for this long. If nobody waits for reports although
+    /// a worker rests, because the workers call on demand, requests may have waited. Then end calls on
+    /// demand for much longer, and even more so if they have not lasted as long as they were off before.
+    /// Returns whether this was the case.
+    pub(super) fn surprise(&mut self, now: Instant, waited: u64, is_unwatched: bool) -> bool {
+        if self.on_demand_until.is_none() || !is_unwatched { return false; }
         let lasted = self.allowed.map_or(0, |allowed| nanos(now, allowed));
-        let again = if lasted < self.advance { self.advance.saturating_mul(2) } else { 0 };
-        self.advance = waited.saturating_mul(ADVANCE_FACTOR).max(again).min(MAX_ADVANCE_NANOS);
+        let factor = if lasted < self.advance { SOON_FACTOR } else { 1 };
+        self.advance = harm(waited).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
         self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
         self.on_demand_until = None;
         self.allowed = None;
+        true
     }
 }
 
@@ -152,8 +164,6 @@ impl Pace {
 pub(super) trait Worker {
     /// The time, if this kind of worker needs it.
     fn now(&self) -> Option<Instant>;
-    /// Counts the delays of its steps, if this kind of worker needs them.
-    fn delay(&self) -> Option<Delay>;
     /// The worker comes back. Returns how many may wait for reports now.
     fn places(&self, pace: &mut Option<Pace>) -> usize;
     /// The worker leaves the watch with a report, while others still wait for reports or rest.
@@ -162,7 +172,7 @@ pub(super) trait Worker {
     /// A step begins.
     fn begin(&mut self, now: Option<Instant>);
     /// The step is over.
-    fn finish(&mut self, now: Option<Instant>, delay: &mut Option<Delay>);
+    fn finish(&mut self, now: Option<Instant>);
 }
 
 /// A worker that always calls in advance.
@@ -170,13 +180,12 @@ pub(super) struct InAdvance;
 
 impl Worker for InAdvance {
     fn now(&self) -> Option<Instant> { None }
-    fn delay(&self) -> Option<Delay> { None }
     fn places(&self, _pace: &mut Option<Pace>) -> usize { WATCHERS }
     fn leave(&mut self, _pace: &mut Option<Pace>, _now: Option<Instant>, watchers: usize, _resting: usize) -> bool {
         watchers == 0
     }
     fn begin(&mut self, _now: Option<Instant>) {}
-    fn finish(&mut self, _now: Option<Instant>, _delay: &mut Option<Delay>) {}
+    fn finish(&mut self, _now: Option<Instant>) {}
 }
 
 /// A worker that calls on demand while its pool allows it. It needs no lock for what it
@@ -186,15 +195,13 @@ pub(super) struct OnDemand {
     began: Option<Instant>,
     /// When it was done with the last report. Nobody knows this during a step.
     done: Option<Instant>,
-    /// For how many nanoseconds that step was delayed.
-    delayed: u64,
     /// For how many nanoseconds it has found every report almost at once, while it alone waited
     /// for reports on demand.
     busy: u64,
 }
 
 impl OnDemand {
-    pub(super) fn new() -> Self { Self { began: None, done: None, delayed: 0, busy: 0 } }
+    pub(super) fn new() -> Self { Self { began: None, done: None, busy: 0 } }
 
     /// How long the worker has had no rest when it finds its next report. Less than half of the
     /// last step is no rest. A fixed limit would not suit every machine.
@@ -208,7 +215,6 @@ impl OnDemand {
 // Without a pace the acceptor does not come back, so the worker calls in advance.
 impl Worker for OnDemand {
     fn now(&self) -> Option<Instant> { Instant::try_now().ok() }
-    fn delay(&self) -> Option<Delay> { Some(Delay::new()) }
     fn places(&self, pace: &mut Option<Pace>) -> usize {
         let Some(pace) = pace else { return WATCHERS };
         pace.places(self)
@@ -221,45 +227,61 @@ impl Worker for OnDemand {
         self.began = now;
         self.done = None;
     }
-    fn finish(&mut self, now: Option<Instant>, delay: &mut Option<Delay>) {
-        self.done = now;
-        self.delayed = delay.as_mut().map_or(0, |delay| delay.take(now));
+    fn finish(&mut self, now: Option<Instant>) { self.done = now; }
+}
+
+/// Which requests may be slow. The pool counts for each kind of request how many more of them it expects
+/// to be slow. Requests with the same method and path are of one kind, and others can share a count by chance.
+pub(super) struct Habits(Vec<AtomicU16>);
+
+impl Habits {
+    /// Nobody knows a kind before its first fast request, so it may be slow until then.
+    pub(super) fn new() -> Self { Self((0..KINDS).map(|_| AtomicU16::new(1)).collect()) }
+
+    pub(super) fn kind(method: &[u8], path: &[u8]) -> usize {
+        // This is FNV-1a.
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for bytes in [method, path] {
+            for &byte in bytes { hash = (hash ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3); }
+        }
+        hash as usize % KINDS
+    }
+
+    pub(super) fn may_be_slow(&self, kind: usize) -> bool { self.0[kind].load(Ordering::Relaxed) != 0 }
+
+    /// A request was slow, and nobody expected that.
+    pub(super) fn remember(&self, kind: usize, nanos: u64) {
+        self.0[kind].store(harm(nanos).min(u64::from(u16::MAX)) as u16, Ordering::Relaxed);
+    }
+
+    /// A request was fast although it might have been slow.
+    pub(super) fn forget(&self, kind: usize) {
+        let count = &self.0[kind];
+        let left = count.load(Ordering::Relaxed);
+        // If another worker has just changed the count, that is as good.
+        if left != 0 { let _ = count.compare_exchange(left, left - 1, Ordering::Relaxed, Ordering::Relaxed); }
     }
 }
 
-/// For how long handlers and clients delay a step. This is the only time in a step that has no
-/// short limit: code of the application runs, or the worker reads the rest of a request that is long
-/// or late, or it waits for a client that does not read its response.
-pub(crate) struct Delay {
-    nanos: u64,
-    /// The time from then on counts too.
-    since: Option<Instant>,
+/// A handler that runs.
+pub(crate) struct Run {
+    pub(super) kind: usize,
+    pub(super) start: Instant,
+    /// Another worker waits for reports in the meantime, if one rested.
+    pub(super) is_covered: bool,
 }
 
-impl Delay {
-    fn new() -> Self { Self { nanos: 0, since: None } }
-
-    fn end(&mut self, start: Instant, end: Instant) {
-        let start = self.since.take().map_or(start, |since| since.min(start));
-        self.nanos = self.nanos.saturating_add(nanos(end, start));
-    }
-
-    /// The step ends, and with it every delay. Returns their time.
-    pub(super) fn take(&mut self, now: Option<Instant>) -> u64 {
-        if let (Some(since), Some(now)) = (self.since.take(), now) { self.end(since, now); }
-        mem::replace(&mut self.nanos, 0)
-    }
+impl Run {
+    pub(super) fn time(&self, now: Instant) -> u64 { nanos(now, self.start) }
 }
 
-/// A delay starts now, unless one goes on already. It lasts until `end_delay` or the end of the step.
-pub(crate) fn start_delay(delay: &mut Option<Delay>) {
-    let Some(delay) = delay else { return };
-    if delay.since.is_none() { delay.since = Instant::try_now().ok(); }
-}
+pub(super) fn is_slow(nanos: u64) -> bool { nanos >= SLOW_NANOS }
 
-/// The delay is over. It began at `start` if `start_delay` has not told an earlier time.
-pub(crate) fn end_delay(delay: &mut Option<Delay>, start: Instant, end: Instant) {
-    if let Some(delay) = delay { delay.end(start, end); }
+/// How much it matters that nobody waits for reports for this long. The longer it takes, the more requests
+/// arrive, and the longer each of them waits, so this grows with the square of the time.
+fn harm(nanos: u64) -> u64 {
+    let times = nanos / SLOW_NANOS;
+    times.saturating_mul(times)
 }
 
 /// Zero if `since` is later. Another thread may have read the clock in between.

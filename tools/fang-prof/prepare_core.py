@@ -36,7 +36,7 @@ INJECTIONS = {
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
-        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    delay: &mut Option<pool::Delay>, mut budget: F) -> Option<bool> {",
+        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    crew: Option<&pool::Pool<'_>>, mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
