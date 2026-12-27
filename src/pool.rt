@@ -242,6 +242,10 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
 }
 
+// Only for a step that ends without a time. Not inlined, because an ordinary request notes the time itself.
+#[inline(never)]
+fn read_clock() -> Option<Instant> { Instant::try_now().ok() }
+
 /// When a turn that starts now is over. Nobody knows this without a clock.
 fn turn_end() -> Option<Instant> { Instant::try_now().ok()?.checked_add(Duration::from_micros(TURN_MICROS)) }
 
@@ -473,7 +477,7 @@ impl<'a> Pool<'a> {
         let mut worker = Worker::new();
         let mut end = turn_end();
         while self.step_in(&mut worker, &mut input) {
-            if worker.done.is_none() { worker.done = Instant::try_now().ok(); }
+            if worker.done.is_none() { worker.done = read_clock(); }
             let is_over = match (end, worker.done) {
                 (Some(end), Some(now)) => now >= end,
                 _ => true,
