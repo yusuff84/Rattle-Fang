@@ -193,9 +193,31 @@ struct Watch {
     pace: Option<Pace>,
 }
 
+/// What a worker does that has come back for a report.
+enum Duty {
+    /// Wait for one. The worker has joined the watch.
+    Wait,
+    /// Take one that is ready. Enough others wait.
+    Look,
+    /// Act on this one.
+    Act(u64),
+}
+
 impl Watch {
     /// Whether nobody waits for reports although a worker rests.
     fn is_unwatched(&self) -> bool { self.watchers == 0 && self.resting != 0 }
+
+    /// Take a report that has left the kernel, or join the watch unless it is full.
+    fn join<W: Worker>(&mut self, worker: &mut W, readiness: &Readiness) -> io::Result<Duty> {
+        let found = worker.come_back(&mut self.pace, self.watchers, readiness)?;
+        if let Some(report) = found {
+            worker.stand_in();
+            return Ok(Duty::Act(report));
+        }
+        if self.watchers >= worker.places(&mut self.pace) { return Ok(Duty::Look); }
+        self.watchers += 1;
+        Ok(Duty::Wait)
+    }
 
     /// Let a resting worker wait for reports. If this returns true, the caller has to wake it.
     fn call(&mut self) -> bool {
@@ -558,19 +580,22 @@ impl<'a> Pool<'a> {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
         while self.step_as(worker, &mut input) {
-            let now = Instant::try_now().ok();
-            worker.finish(now);
+            let mut now = Instant::try_now().ok();
             let is_over = match (start, now) {
                 (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
-            if !is_over { continue; }
-            if let (true, Some(now)) = (self.has_followups.load(Ordering::Relaxed), now) {
-                self.queue_arrivals(now, Duration::from_micros(TURN_MICROS));
+            if is_over {
+                if let (true, Some(now)) = (self.has_followups.load(Ordering::Relaxed), now) {
+                    self.queue_arrivals(now, Duration::from_micros(TURN_MICROS));
+                }
+                // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
+                if self.is_crowded(spare) { thread::yield_now(); }
+                now = Instant::try_now().ok();
+                start = now;
             }
-            // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-            if self.is_crowded(spare) { thread::yield_now(); }
-            start = Instant::try_now().ok();
+            // Until now the worker could take no report.
+            worker.finish(now);
         }
     }
 
@@ -639,44 +664,50 @@ impl<'a> Pool<'a> {
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
     fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {
-        while !self.join_watch(worker) {
+        loop {
+            match self.join_watch(worker)? {
+                Duty::Act(report) => return Ok(Some(report)),
+                Duty::Wait => break,
+                Duty::Look => (),
+            }
             let ready = self.readiness.look()?;
             if ready.is_some() {
                 worker.wake();
-                if worker.stand_in() { self.hand_over(self.watch.lock().unwrap(), worker); }
-                worker.begin();
+                if worker.stand_in() { self.hand_over(self.watch.lock().unwrap(), worker); } else { worker.begin(); }
                 return Ok(ready);
             }
-            match self.rest(worker) {
-                Some(true) => break,
-                Some(false) => return Ok(Some(BELL)),
-                None => (),
+            match self.rest(worker)? {
+                Duty::Act(report) => return Ok(Some(report)),
+                Duty::Wait => break,
+                Duty::Look => (),
             }
         }
         let report = self.readiness.wait();
         worker.wake();
         self.leave_watch(worker);
-        worker.begin();
         report
     }
 
-    /// Join the watch, or return false at once if it is full.
-    fn join_watch<W: Worker>(&self, worker: &mut W) -> bool {
+    /// Join the watch unless it is full.
+    fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
         let mut watch = self.watch.lock().unwrap();
-        let places = worker.places(&mut watch.pace);
-        if watch.watchers >= places { return false; }
-        watch.watchers += 1;
-        true
+        let duty = watch.join(worker, &self.readiness)?;
+        if let Duty::Act(_) = duty { self.hand_over(watch, worker); }
+        Ok(duty)
     }
 
-    /// Join the watch. While it is full, rest until another worker calls. Returns false if the worker has
-    /// to retire, and nothing if it has to look for reports itself.
-    fn rest<W: Worker>(&self, worker: &mut W) -> Option<bool> {
+    /// Join the watch. While it is full, rest until another worker calls, or until this one has to look for
+    /// reports itself.
+    fn rest<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
         let mut watch = self.watch.lock().unwrap();
-        let places = worker.places(&mut watch.pace);
-        if watch.watchers < places {
-            watch.watchers += 1;
-            return Some(true);
+        let duty = watch.join(worker, &self.readiness)?;
+        match duty {
+            Duty::Look => (),
+            Duty::Wait => return Ok(Duty::Wait),
+            duty => {
+                self.hand_over(watch, worker);
+                return Ok(duty);
+            }
         }
         watch.resting += 1;
         while watch.called == 0 && watch.retiring == 0 {
@@ -696,19 +727,25 @@ impl<'a> Pool<'a> {
             };
             if has_to_look && watch.called == 0 {
                 watch.resting -= 1;
-                return None;
+                return Ok(Duty::Look);
             }
         }
-        if watch.called != 0 {
-            watch.called -= 1;
-            return Some(true);
+        if watch.called == 0 {
+            // This worker has not been called and owns no connection. It takes one
+            // retirement reservation instead of joining the readiness watch.
+            watch.retiring -= 1;
+            watch.resting -= 1;
+            watch.live -= 1;
+            return Ok(Duty::Act(BELL));
         }
-        // This worker has not been called and owns no connection. It takes one
-        // retirement reservation instead of joining the readiness watch.
-        watch.retiring -= 1;
-        watch.resting -= 1;
-        watch.live -= 1;
-        Some(false)
+        // The call has given the worker its place in the watch, but whoever waits there does not see a
+        // report that has left the kernel.
+        watch.called -= 1;
+        let found = worker.answer(&mut watch.pace);
+        let Some(report) = found else { return Ok(Duty::Wait) };
+        watch.watchers -= 1;
+        self.hand_over(watch, worker);
+        Ok(Duty::Act(report))
     }
 
     fn leave_watch<W: Worker>(&self, worker: &mut W) {
@@ -717,9 +754,9 @@ impl<'a> Pool<'a> {
         self.hand_over(watch, worker);
     }
 
-    /// A worker takes a report. If nobody waits for the next one, it calls a resting worker first, so
-    /// that this one never waits for a handler. At the end the workers call each other this way. On demand
-    /// it only makes sure that a resting worker looks for reports now and then.
+    /// A worker takes a report, and its step begins. If nobody waits for the next one, it calls a resting
+    /// worker first, so that this one never waits for a handler. At the end the workers call each other this
+    /// way. On demand it only makes sure that a resting worker looks for reports now and then.
     fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
         let (watchers, resting) = (watch.watchers, watch.resting);
         let need = worker.take(&mut watch.pace, watchers, resting);
@@ -730,6 +767,7 @@ impl<'a> Pool<'a> {
         };
         drop(watch);
         if is_called { self.call.notify_one(); }
+        worker.begin();
     }
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
@@ -2292,7 +2330,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(&mut InAdvance)); }
+        for _ in 0..WATCHERS { assert!(matches!(pool.join_watch(&mut InAdvance), Ok(Duty::Wait))); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);
