@@ -344,7 +344,7 @@ impl<'a> Pool<'a> {
         let mut watch = self.watch.lock().unwrap();
         let is_unwatched = watch.is_unwatched();
         let Some(pace) = &mut watch.pace else { return };
-        if pace.surprise(now, time, is_unwatched) { habits.remember(run.kind, time); }
+        if pace.surprise(run.start, now, is_unwatched) { habits.remember(run.kind, time); }
     }
 
     /// The worker does not come back yet, but only because it goes on with another connection.

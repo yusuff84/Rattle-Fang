@@ -1175,6 +1175,42 @@ fn fast_requests_on_demand_leave_another_worker_at_rest() {
 }
 
 #[test]
+fn a_worker_calls_another_before_slow_work_only_if_nobody_waits() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.call_on_demand(1, 2);
+    for (watchers, left) in [(1, 1), (0, 0)] {
+        {
+            let mut watch = pool.watch.lock().unwrap();
+            watch.watchers = watchers;
+            watch.resting = 1;
+        }
+        pool.cover();
+        assert_eq!((watchers, resting(&pool)), (watchers, left));
+    }
+}
+
+#[test]
+fn a_call_before_slow_work_is_no_call_to_save() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    for (covers, millis) in [(0, LOOK_MILLIS), (1, TICK_MILLIS)] {
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.call_on_demand(1, 2);
+        let now = Instant::now();
+        let mut worker = OnDemand::new();
+        // Just enough reports come while nobody else waits.
+        for _ in 0..20 {
+            assert!(pool.join_watch(&worker, false));
+            leave(&pool, &mut worker, now);
+        }
+        for _ in 0..covers { pool.cover(); }
+        assert_eq!((covers, pool.look_after(now)), (covers, millis));
+    }
+}
+
+#[test]
 fn workers_expect_slow_requests_after_a_surprise() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
@@ -1210,10 +1246,35 @@ fn workers_expect_slow_requests_after_a_surprise() {
 }
 
 #[test]
+fn workers_expect_slow_requests_although_the_acceptor_noticed_the_first_one() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    on_demand(&mut pool);
+    let now = Instant::now();
+    let (pace, _) = pace::allowed(1, 2, now);
+    {
+        let mut watch = pool.watch.lock().unwrap();
+        watch.pace = Some(pace);
+        watch.resting = 1;
+    }
+    let run = pool.begin(b"GET", b"/", now).unwrap();
+    assert!(!run.is_covered);
+    // The acceptor calls the other worker long before the handler returns.
+    assert_eq!(pool.look_after(pace::later(now, 200)), TICK_MILLIS);
+    assert_eq!(resting(&pool), 0);
+    pool.end(run, pace::later(now, 1_000));
+    assert!(pool.begin(b"GET", b"/", now).unwrap().is_covered);
+}
+
+#[test]
 fn requests_of_an_unknown_kind_may_be_slow_until_one_was_fast() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    // With many CPUs nobody needs to know.
+    pool.call_on_demand(4, 2);
+    assert!(pool.crew().is_none());
     pool.call_on_demand(1, 2);
     let before = Instant::now();
     // The worker read the clock at this time.

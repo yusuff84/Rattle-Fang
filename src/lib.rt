@@ -353,14 +353,13 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         None => BodyReader::memory(&[]),
     };
     let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
-        || below_cap && may_continue(), completion.as_ref());
+        || below_cap && may_continue(), completion.as_ref())?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     let write_start = Instant::try_now().ok()?;
-    // Without a response, too, the handler may have run.
     if let (Some(crew), Some(run)) = (crew, run) { crew.end(run, write_start); }
-    match wire? {
+    match wire {
         Wire::Buffered(wire, next) => {
             let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), crew,
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;

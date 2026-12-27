@@ -64,6 +64,8 @@ pub(super) struct Pace {
     allowed: Option<Instant>,
     advance: u64,
     in_advance_until: Option<Instant>,
+    /// When the last surprise was.
+    surprised: Option<Instant>,
     /// When the acceptor counted the reports, and whether there were enough.
     counted: Option<Instant>,
     is_busy: bool,
@@ -75,7 +77,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, workers, overlaps: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
-            in_advance_until: None, counted: None, is_busy: false,
+            in_advance_until: None, surprised: None, counted: None, is_busy: false,
         })
     }
 
@@ -120,8 +122,9 @@ impl Pace {
     /// worker rests. Returns whether the workers may call on demand until the next time. If not,
     /// somebody has to wait for reports from now on.
     pub(super) fn look(&mut self, now: Instant, is_unwatched: bool) -> bool {
-        let away = self.left.map_or(0, |left| nanos(now, left));
-        if away >= AWAY_NANOS { self.surprise(now, away, is_unwatched); }
+        if let Some(left) = self.left {
+            if nanos(now, left) >= AWAY_NANOS { self.surprise(left, now, is_unwatched); }
+        }
         if self.counted.map_or(true, |since| nanos(now, since) >= COUNT_NANOS) {
             self.is_busy = self.overlaps >= MANY_OVERLAPS;
             self.overlaps = 0;
@@ -142,19 +145,21 @@ impl Pace {
     /// The workers call in advance until the acceptor comes back.
     pub(super) fn pause(&mut self) { self.on_demand_until = None; }
 
-    /// A worker did not expect that it would be busy for this long. If nobody waits for reports although
-    /// a worker rests, because the workers call on demand, requests may have waited. Then end calls on
-    /// demand for much longer, and even more so if they have not lasted as long as they were off before.
-    /// Returns whether this was the case.
-    pub(super) fn surprise(&mut self, now: Instant, waited: u64, is_unwatched: bool) -> bool {
-        if self.on_demand_until.is_none() || !is_unwatched { return false; }
-        let lasted = self.allowed.map_or(0, |allowed| nanos(now, allowed));
-        let factor = if lasted < self.advance { SOON_FACTOR } else { 1 };
-        self.advance = harm(waited).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
-        self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
-        self.on_demand_until = None;
-        self.allowed = None;
-        true
+    /// A worker did not expect that it would be busy from `start` until now. If nobody waits for reports
+    /// although a worker rests, because the workers call on demand, requests may have waited. Then end calls
+    /// on demand for much longer, and even more so if they have not lasted as long as they were off before.
+    /// Returns whether there has been a surprise since `start`. The acceptor may have noticed it first.
+    pub(super) fn surprise(&mut self, start: Instant, now: Instant, is_unwatched: bool) -> bool {
+        if self.on_demand_until.is_some() && is_unwatched {
+            let lasted = self.allowed.map_or(0, |allowed| nanos(now, allowed));
+            let factor = if lasted < self.advance { SOON_FACTOR } else { 1 };
+            self.advance = harm(nanos(now, start)).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
+            self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
+            self.on_demand_until = None;
+            self.allowed = None;
+            self.surprised = Some(now);
+        }
+        matches!(self.surprised, Some(time) if time >= start)
     }
 }
 
@@ -404,13 +409,11 @@ fn a_surprise_ends_calls_on_demand_for_a_time_that_grows_with_its_harm() {
         let (mut pace, mut worker) = allowed(1, 2, now);
         assert!(!takes(&mut pace, &mut worker, now));
         let end = later(now, waited);
-        assert!(pace.surprise(end, 1_000 * waited, true));
+        assert!(pace.surprise(now, end, true));
         assert_eq!(comes_back(&mut pace, &mut worker, end), WATCHERS);
         assert_allowed_from(&mut pace, later(end, time));
     }
-    let (mut pace, _) = allowed(1, 2, now);
-    assert!(pace.surprise(now, u64::MAX, true));
-    assert_allowed_from(&mut pace, later(now, 4_000_000));
+    assert_eq!(harm(u64::MAX), u64::MAX);
 }
 
 #[test]
@@ -418,13 +421,26 @@ fn only_calls_on_demand_that_leave_nobody_waiting_can_surprise() {
     let now = Instant::now();
     // Somebody waits for reports, or no worker rests.
     let (mut pace, mut worker) = allowed(1, 2, now);
-    assert!(!pace.surprise(now, 1_000_000, false));
+    let end = later(now, 199);
+    assert!(!pace.surprise(now, end, false));
     assert!(!takes(&mut pace, &mut worker, now));
-    assert_eq!(comes_back(&mut pace, &mut worker, now), 1);
+    assert_eq!(comes_back(&mut pace, &mut worker, end), 1);
     // The workers call in advance already.
     pace.pause();
-    assert!(!pace.surprise(now, 1_000_000, true));
-    assert!(pace.look(now, true));
+    assert!(!pace.surprise(now, end, true));
+    assert!(pace.look(end, true));
+}
+
+#[test]
+fn a_slow_request_has_a_part_in_every_surprise_since_its_start() {
+    let now = Instant::now();
+    let (mut pace, _) = allowed(1, 2, now);
+    assert!(pace.surprise(now, later(now, 20), true));
+    for (start, has_a_part) in [(0, true), (20, true), (21, false)] {
+        assert_eq!((start, pace.surprise(later(now, start), later(now, 1_000), true)), (start, has_a_part));
+    }
+    // The workers call in advance already, so this does not take longer.
+    assert_allowed_from(&mut pace, later(now, 20 + 400));
 }
 
 #[test]
@@ -479,7 +495,7 @@ fn a_pause_lasts_until_the_acceptor_comes_back() {
     assert!(pace.look(later(now, 2_900), true));
     assert_eq!(comes_back(&mut pace, &mut worker, later(now, 2_910)), 1);
     // Calls on demand have lasted for three milliseconds, although there was a pause.
-    assert!(pace.surprise(later(now, 3_000), 20_000, true));
+    assert!(pace.surprise(later(now, 2_980), later(now, 3_000), true));
     assert_eq!(pace.advance, 400_000);
 }
 
@@ -488,18 +504,27 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
     let mut now = Instant::now();
     let (mut pace, _) = allowed(1, 2, now);
     // For how long calls on demand last, and for how long they are off then.
-    for (lasted, time) in [(0, 400), (399, 1_600), (1_599, 1_600), (1_600, 400), (400, 400)] {
+    for (lasted, time) in [(20, 400), (399, 1_600), (1_599, 1_600), (1_600, 400), (400, 400)] {
+        let start = later(now, lasted - 20);
         now = later(now, lasted);
         // The acceptor has come back in the meantime.
         pace.counted = Some(now);
         assert!(pace.look(now, false));
-        assert!(pace.surprise(now, 20_000, true));
+        assert!(pace.surprise(start, now, true));
         now = later(now, time);
         assert_allowed_from(&mut pace, now);
     }
     // The limit stays the same.
-    assert!(pace.surprise(now, 1_500_000, true));
-    assert_allowed_from(&mut pace, later(now, 4_000_000));
+    pace.advance = 3_000_000;
+    let end = later(now, 1_500);
+    assert!(pace.surprise(now, end, true));
+    assert_allowed_from(&mut pace, later(end, 4_000_000));
+    // The acceptor need not look while they are off.
+    let (mut pace, _) = allowed(1, 2, now);
+    assert!(pace.surprise(later(now, 980), later(now, 1_000), true));
+    assert!(pace.look(later(now, 1_400), false));
+    assert!(pace.surprise(later(now, 1_500), later(now, 1_520), true));
+    assert_eq!(pace.advance, 1_600_000);
     // A time with few reports ends calls on demand too.
     let (mut pace, _) = allowed(1, 2, now);
     pace.advance = 3_000_000;
@@ -507,7 +532,7 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
     assert!(!pace.look(now, false));
     pace.is_busy = true;
     assert!(pace.look(now, false));
-    assert!(pace.surprise(now, 20_000, true));
+    assert!(pace.surprise(now, later(now, 20), true));
     assert_eq!(pace.advance, 1_600_000);
 }
 
