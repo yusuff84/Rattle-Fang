@@ -96,9 +96,8 @@ impl Pace {
     /// A worker has come back. Returns how many may wait for reports now.
     pub(super) fn places(&mut self, worker: &Worker) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
-        let handlers = worker.handlers.map_or(0, |(start, end)| nanos(end, start));
-        if handlers >= SLOW_NANOS {
-            self.call_in_advance(now, handlers);
+        if worker.handlers >= SLOW_NANOS {
+            self.call_in_advance(now, worker.handlers);
             return WATCHERS;
         }
         if now < until { 1 } else { WATCHERS }
@@ -140,8 +139,8 @@ impl Pace {
 pub(super) struct Worker {
     /// When it took its last report.
     pub(super) began: Option<Instant>,
-    /// When the first handler of this step started and when the last one returned.
-    pub(super) handlers: Option<(Instant, Instant)>,
+    /// For how many nanoseconds the handlers of this step have run.
+    pub(super) handlers: u64,
     /// When it was done with the last report. Nobody knows this during a step.
     pub(super) done: Option<Instant>,
     /// On demand, for how many nanoseconds it has found every report almost at once while
@@ -150,12 +149,12 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn new() -> Self { Self { began: None, handlers: None, done: None, busy: 0 } }
+    pub(super) fn new() -> Self { Self { began: None, handlers: 0, done: None, busy: 0 } }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
         self.began = now;
-        self.handlers = None;
+        self.handlers = 0;
         self.done = None;
     }
 
@@ -171,10 +170,9 @@ impl Worker {
     }
 }
 
-/// Add a handler to the ones that have run in the same step.
-pub(crate) fn note(handlers: &mut Option<(Instant, Instant)>, start: Instant, end: Instant) {
-    let first = handlers.map_or(start, |(first, _)| first);
-    *handlers = Some((first, end));
+/// Add the time of a handler to that of the others in the same step.
+pub(crate) fn note(handlers: &mut u64, start: Instant, end: Instant) {
+    *handlers = handlers.saturating_add(nanos(end, start));
 }
 
 /// Zero if `since` is later. Another thread may have read the clock in between.
@@ -260,16 +258,17 @@ fn a_slow_handler_ends_calls_on_demand_for_a_bounded_time() {
         assert_eq!(comes_back(&mut pace, &mut worker, end), WATCHERS);
         assert_allowed_from(&mut pace, later(end, time));
     }
-    // The handlers of one step count together, and only for this step.
+    // The handlers of one step count together, without the time between them, and only for this step.
     let (mut pace, mut worker) = allowed(1, 2, now);
     assert!(!takes(&mut pace, &mut worker, now));
-    worker.ran(now, later(now, 19));
+    worker.ran(now, later(now, 9));
+    worker.ran(later(now, 15), later(now, 25));
     assert_eq!(comes_back(&mut pace, &mut worker, later(now, 30)), 1);
     assert!(!takes(&mut pace, &mut worker, later(now, 40)));
     assert_eq!(comes_back(&mut pace, &mut worker, later(now, 50)), 1);
     assert!(!takes(&mut pace, &mut worker, later(now, 60)));
     worker.ran(later(now, 60), later(now, 70));
-    worker.ran(later(now, 75), later(now, 80));
+    worker.ran(later(now, 75), later(now, 85));
     assert_eq!(comes_back(&mut pace, &mut worker, later(now, 90)), WATCHERS);
     assert_allowed_from(&mut pace, later(now, 90 + 5_120));
 }
