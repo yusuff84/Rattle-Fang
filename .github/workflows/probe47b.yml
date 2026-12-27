@@ -1,0 +1,97 @@
+name: How often the workers look for new connections, without the last build
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: one, sample: 1}
+          - {part: heavy-one, sample: 1}
+          - {part: one, sample: 2}
+          - {part: heavy-one, sample: 2}
+          - {part: one, sample: 3}
+          - {part: heavy-one, sample: 3}
+          - {part: one, sample: 4}
+          - {part: heavy-one, sample: 4}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52162608149 bin-line bin; get 52162608149 echo-line echoes
+          for name in rare many full; do get 52175713281 "bin-$name" bin; get 52175713281 "echo-$name" echoes; done
+          for name in share shend fshare; do get 52181217504 "bin-$name" bin; get 52181217504 "echo-$name" echoes; done
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due line rare many full share shend fshare; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due line rare many full share shend fshare; do test -x "$RUNNER_TEMP/echoes/$name"; done
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          case "${{ matrix.part }}" in heavy-one) rounds=6;; *) rounds=4;; esac
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/probe47.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} $rounds ${{ matrix.sample }}
+  storm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {script: storm47.py, sample: 1, rest: '5 1'}
+          - {script: storm47.py, sample: 2, rest: '5 2'}
+          - {script: storm47.py, sample: 3, rest: '5 3'}
+          - {script: storm47.py, sample: 4, rest: '5 4'}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52162608149 bin-line bin; get 52162608149 echo-line echoes
+          for name in rare many full; do get 52175713281 "bin-$name" bin; get 52175713281 "echo-$name" echoes; done
+          for name in share shend fshare; do get 52181217504 "bin-$name" bin; get 52181217504 "echo-$name" echoes; done
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due line rare many full share shend fshare; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due line rare many full share shend fshare; do test -x "$RUNNER_TEMP/echoes/$name"; done
+      - name: Prepare
+        run: |
+          cc -O2 -Wall -Wextra -Werror -pthread -o "$RUNNER_TEMP/bin/storm" .github/side/storm.c
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/${{ matrix.script }} "$RUNNER_TEMP/bin" ${{ matrix.rest }}
