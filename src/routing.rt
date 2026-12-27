@@ -515,7 +515,7 @@ impl RouterBuilder {
         ensures {
             elim result [
                 Err _ ↦ self.new.table.routes ≡ self.old.table.routes
-              | Ok _ ↦ specs.routing.Mounts prefix.now module.table.routes self.old.table.routes self.new.table.routes
+              | Ok _ ↦ specs.routing.Mounts prefix.now «module».table.routes self.old.table.routes self.new.table.routes
             ]
         }
     {
