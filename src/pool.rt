@@ -16,7 +16,7 @@ use std::io;
 use std::mem;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -230,8 +230,12 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
     /// The listener, if the workers accept connections too, until admission ends.
     arrivals: RwLock<Option<Arc<TcpListener>>>,
-    /// Whether a worker has found no more connections since the acceptor looked for one.
-    has_emptied: AtomicBool,
+    /// Whether the workers accept connections too.
+    is_shared: AtomicBool,
+    /// The number of connections that have left the listen queue.
+    accepted: AtomicUsize,
+    /// Whether requests have come on open connections since new ones were last put in line.
+    has_followups: AtomicBool,
 }
 
 impl<'a> Pool<'a> {
@@ -268,7 +272,9 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
             arrivals: RwLock::new(None),
-            has_emptied: AtomicBool::new(false),
+            is_shared: AtomicBool::new(false),
+            accepted: AtomicUsize::new(0),
+            has_followups: AtomicBool::new(false),
         })
     }
 
@@ -277,6 +283,7 @@ impl<'a> Pool<'a> {
         let mut arrivals = self.arrivals.write().unwrap();
         self.readiness.add_lasting(listener.as_raw_fd(), LISTENER)?;
         *arrivals = Some(listener);
+        self.is_shared.store(true, Ordering::Relaxed);
         Ok(())
     }
 
@@ -296,26 +303,46 @@ impl<'a> Pool<'a> {
                 self.leave_slot(place);
                 None
             }
-            (accepted, _) => {
-                if matches!(accepted, Err(error) if error.kind() == io::ErrorKind::WouldBlock) {
-                    self.has_emptied.store(true, Ordering::Relaxed);
-                }
+            _ => {
                 self.leave_slot(place);
                 return None;
             }
         };
+        self.accepted.fetch_add(1, Ordering::Relaxed);
         // Several arrivals can share a report. The next one gets its own, so any worker can
         // take it while the handler of this one runs.
-        let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER);
+        self.announce(listener);
         arrived
     }
 
-    /// Whether the workers keep up with the new connections: since the last call, one of them has
-    /// found that there are no more.
-    pub(super) fn keeps_up(&self) -> bool { self.has_emptied.swap(false, Ordering::Relaxed) }
+    /// Report the listener again if connections wait. Without a report the acceptor finds them.
+    fn announce(&self, listener: &TcpListener) { let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER); }
 
-    #[cfg(test)]
-    pub(super) fn find_no_arrival(&self) { assert!(self.arrive().is_none()); }
+    /// Put the new connections in line behind what is ready. Otherwise requests that come later on
+    /// open connections would overtake them.
+    fn queue_arrivals(&self) {
+        self.has_followups.store(false, Ordering::Relaxed);
+        for _ in 0..self.count_arrivals().unwrap_or(0) {
+            let Some(lease) = self.arrive() else { return };
+            self.park(lease);
+        }
+    }
+
+    /// The length of the listen queue, if the workers accept and the kernel tells it.
+    fn count_arrivals(&self) -> Option<usize> {
+        let arrivals = self.arrivals.read().unwrap();
+        readiness::count_waiting(arrivals.as_ref()?)
+    }
+
+    /// Whether the workers keep up with the new connections: all that waited when this was last
+    /// true have been accepted. `goal` holds the count of accepted connections for that.
+    pub(super) fn keeps_up(&self, goal: &mut usize) -> bool {
+        let accepted = self.accepted.load(Ordering::Relaxed);
+        if accepted < *goal { return false; }
+        let Some(waiting) = self.count_arrivals() else { return false };
+        *goal = accepted + waiting;
+        true
+    }
 
     /// Select bounded adaptive behavior before starting any worker.
     pub(super) fn enable_adaptive(&mut self, minimum: usize, maximum: usize, cpus: Option<usize>) {
@@ -446,6 +473,7 @@ impl<'a> Pool<'a> {
                 _ => true,
             };
             if !is_over { continue; }
+            if self.has_followups.load(Ordering::Relaxed) { self.queue_arrivals(); }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
             start = Instant::try_now().ok();
@@ -554,6 +582,7 @@ impl<'a> Pool<'a> {
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
+        self.accepted.fetch_add(1, Ordering::Relaxed);
         let mut taken = self.take_slot();
         if taken.is_none() {
             // A worker may hold a slot for a connection that has not come. Once it has given the
@@ -585,7 +614,7 @@ impl<'a> Pool<'a> {
     fn take_slot(&self) -> Option<(usize, Option<Linger>)> {
         let mut room = self.room.lock().unwrap();
         let is_full = room.lingering.len() + room.held >= room.free.len();
-        // The sweep has the one that would have to give way. The acceptor accepts right after it.
+        // The sweep has the one that would have to give way. It announces the new connection afterwards.
         if is_full && room.held != 0 { return None; }
         let index = room.free.pop()?;
         let evicted = if is_full { room.lingering.pop_front() } else { None };
@@ -676,6 +705,7 @@ impl<'a> Pool<'a> {
         if lease.connection.served != 0 {
             let Ok(now) = Instant::try_now() else { return self.finish(lease) };
             lease.connection.since = now;
+            if self.is_shared.load(Ordering::Relaxed) { self.has_followups.store(true, Ordering::Relaxed); }
         }
         self.exchange(lease, input);
     }
@@ -1302,6 +1332,9 @@ impl<'a> Pool<'a> {
         room.held = 0;
         lingering.append(&mut room.lingering);
         room.lingering = lingering;
+        drop(room);
+        // A worker may have left a connection meanwhile, because it found no slot.
+        if let Some(listener) = self.arrivals.read().unwrap().as_ref() { self.announce(listener); }
     }
 }
 

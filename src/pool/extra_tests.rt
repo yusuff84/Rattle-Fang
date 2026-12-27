@@ -407,6 +407,14 @@ pub(super) fn dial(listener: &TcpListener, bytes: &[u8]) -> TcpStream {
     client
 }
 
+/// Wait until this many connections are in the listen queue.
+fn await_arrivals(pool: &Pool<'_>, count: usize) {
+    let start = Instant::now();
+    while pool.count_arrivals() != Some(count) {
+        assert!(start.elapsed() < Duration::from_secs(5), "a connection did not arrive");
+    }
+}
+
 /// No test lasts longer.
 fn long_turn() -> Duration { Duration::from_secs(60) }
 
@@ -622,19 +630,99 @@ fn a_request_that_waits_at_the_end_of_a_turn_comes_before_the_next_connection() 
 }
 
 #[test]
-fn workers_keep_up_if_they_find_no_more_connections() {
+fn workers_keep_up_if_they_accept_what_has_waited_since_the_last_look() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    // Without a free slot no worker looks for the next connection.
-    for (slots, keeps_up) in [(2, false), (3, true)] {
-        let (pool, listener) = sharing(slots, Service::Fixed, &config, &stop);
-        let _clients = [dial(&listener, b""), dial(&listener, b"")];
-        assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(long_turn(), &mut input());
-        assert_eq!(pool.keeps_up(), keeps_up);
-        // That says nothing about later connections.
-        assert!(!pool.keeps_up());
+    let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
+    let mut goal = 0;
+    let _early = [dial(&listener, b""), dial(&listener, b"")];
+    await_arrivals(&pool, 2);
+    // Both have come since the acceptor started.
+    assert!(pool.keeps_up(&mut goal));
+    pool.park(pool.arrive().unwrap());
+    assert!(!pool.keeps_up(&mut goal));
+    let _late = dial(&listener, b"");
+    await_arrivals(&pool, 2);
+    pool.park(pool.arrive().unwrap());
+    // The late one has until the next look.
+    assert!(pool.keeps_up(&mut goal));
+    assert!(!pool.keeps_up(&mut goal));
+    let (stream, peer) = listener.accept().unwrap();
+    pool.admit(stream, Some(peer), Instant::now());
+    for _ in 0..2 { assert!(pool.keeps_up(&mut goal)); }
+}
+
+#[test]
+fn new_connections_wait_in_the_order_of_their_arrival() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    loop {
+        let (pool, listener) = sharing(4, Service::Fixed, &config, &stop);
+        let mut open = [dial(&listener, b""), dial(&listener, b"")];
+        drive(&pool, || waits(&pool, 2));
+        open[0].write_all(FIRST_REQUEST).unwrap();
+        let new = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+        await_arrivals(&pool, 2);
+        pool.queue_arrivals();
+        assert!(waits(&pool, 0));
+        open[1].write_all(FIRST_REQUEST).unwrap();
+        let mut order = Vec::new();
+        while order.len() < 4 {
+            let lease = pool.claim(ready(&pool)).unwrap();
+            order.push(lease.connection.peer.unwrap());
+            pool.release(lease);
+        }
+        let expected = [&open[0], &new[0], &new[1], &open[1]].map(|client| client.local_addr().unwrap());
+        if order.as_slice() == expected.as_slice() { break; }
+        // The kernel can deliver a request after its connection, which then has to wait.
+        assert!(start.elapsed() < Duration::from_secs(5), "a later request came first");
     }
+}
+
+#[test]
+fn new_connections_wait_in_line_only_with_requests_on_open_ones() {
+    const HELD: &[u8] = b"GET /held HTTP/1.0\r\n\r\n";
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let [has_begun, may_end, is_held, is_released] = [(); 4].map(|_| Arc::new(AtomicBool::new(false)));
+    let mut builder = crate::RouterBuilder::new(&[]);
+    let (entered, gate) = (has_begun.clone(), may_end.clone());
+    builder.add_pattern_with_context(b"GET", b"/long", move |_, _| {
+        entered.store(true, Ordering::Release);
+        wait_for_test_flag(&gate);
+        thread::sleep(Duration::from_micros(TURN_MICROS));
+        crate::Response::text("ok")
+    }, &[]).unwrap();
+    let (entered, gate) = (is_held.clone(), is_released.clone());
+    builder.add_pattern_with_context(b"GET", b"/held", move |_, _| {
+        entered.store(true, Ordering::Release);
+        wait_for_test_flag(&gate);
+        crate::Response::text("ok")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let (pool, listener) = sharing(4, Service::Compiled(&router), &config, &stop);
+    let mut left = Vec::new();
+    thread::scope(|scope| {
+        scope.spawn(|| pool.work(0));
+        for is_followup in [true, false] {
+            for flag in [&has_begun, &may_end, &is_held, &is_released] { flag.store(false, Ordering::Release); }
+            let mut client = dial(&listener, if is_followup { KEPT_REQUEST } else { b"" });
+            if is_followup { client.read_exact(&mut vec![0; KEPT_RESPONSE.len()]).unwrap(); }
+            client.write_all(b"GET /long HTTP/1.0\r\n\r\n").unwrap();
+            wait_for_test_flag(&has_begun);
+            let new = [dial(&listener, HELD), dial(&listener, HELD)];
+            await_arrivals(&pool, 2);
+            may_end.store(true, Ordering::Release);
+            wait_for_test_flag(&is_held);
+            left.push(pool.count_arrivals());
+            is_released.store(true, Ordering::Release);
+            for mut client in new { assert_answered(&mut client); }
+        }
+        pool.close();
+    });
+    // The worker serves a connection at once when only new ones wait.
+    assert_eq!(left, [Some(0), Some(1)]);
 }
 
 #[test]
@@ -662,7 +750,10 @@ fn a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor() {
     drive(&pool, || waits(&pool, 0));
     let mut refused = dial(&listener, FIRST_REQUEST);
     assert_eq!(ready(&pool), LISTENER);
+    let mut goal = 0;
+    assert!(pool.keeps_up(&mut goal));
     assert!(pool.arrive().is_none());
+    assert!(!pool.keeps_up(&mut goal));
     let (stream, peer) = listener.accept().unwrap();
     pool.admit(stream, Some(peer), Instant::now());
     assert_unanswered(&mut refused);
@@ -688,6 +779,7 @@ fn workers_keep_the_limit_of_connections_during_a_sweep() {
     let mut second = None;
     pool.keep_answered(|_| {
         first = pool.arrive();
+        assert_eq!(ready(&pool), LISTENER);
         second = pool.arrive();
         true
     });
@@ -699,9 +791,9 @@ fn workers_keep_the_limit_of_connections_during_a_sweep() {
         let room = pool.room.lock().unwrap();
         assert!(room.lingering.len() == 1 && room.free.len() == 1);
     }
-    // It gives way once the acceptor goes on.
-    let (stream, peer) = listener.accept().unwrap();
-    pool.admit(stream, Some(peer), Instant::now());
+    // It gives way after the sweep, and the workers get another report of the new connection.
+    assert_eq!(ready(&pool), LISTENER);
+    pool.park(pool.arrive().unwrap());
     assert!(pool.room.lock().unwrap().lingering.is_empty());
     pool.park(lease);
     for client in &mut clients { assert_served(&pool, client); }
@@ -793,6 +885,6 @@ fn a_worker_leaves_a_failed_listener_to_the_acceptor() {
     assert_eq!(std::os::linux::shutdown(listener.as_raw_fd() as u32, 0), 0);
     assert!(pool.arrive().is_none());
     assert!(pool.is_empty());
-    assert!(!pool.keeps_up());
+    assert!(!pool.keeps_up(&mut 0));
     assert_eq!(listener.accept().unwrap_err().raw_os_error(), Some(22));
 }
