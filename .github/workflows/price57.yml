@@ -1,0 +1,120 @@
+name: The price of a look for new connections
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: every, revision: 230b394ea65625f3c85a99ae25658b9724ad05b5, kind: bin}
+          - {name: every, revision: 230b394ea65625f3c85a99ae25658b9724ad05b5, kind: echo}
+          - {name: timed, revision: 4b1f3b226b1042f084affdc19e3e608d2939da74, kind: bin}
+          - {name: timed, revision: 4b1f3b226b1042f084affdc19e3e608d2939da74, kind: echo}
+          - {name: cheap, revision: 5721672544015aa5df92a78e665df52f9923dfef, kind: bin}
+          - {name: cheap, revision: 5721672544015aa5df92a78e665df52f9923dfef, kind: echo}
+          - {name: hb1, revision: 57182763db704b269be012010ee8dcddaae6a3f4, kind: bin}
+          - {name: hb1, revision: 57182763db704b269be012010ee8dcddaae6a3f4, kind: echo}
+          - {name: hb2, revision: b0dbf5bb3629a99780a82fe80e7a15f1f5351091, kind: bin}
+          - {name: hbcheap, revision: a17168d619613a48194eef419afb304394f79a75, kind: bin}
+          - {name: hbcheap, revision: a17168d619613a48194eef419afb304394f79a75, kind: echo}
+          - {name: hbroad, revision: c26dce3b2a3a469a4658245390835510f1260ba5, kind: echo}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp .github/side/echo_server.rt "$RUNNER_TEMP/"
+          git checkout --detach ${{ matrix.revision }}
+          git log -1 --format='%H %s'; git rev-parse HEAD:src
+          if [ "${{ matrix.kind }}" = echo ]; then cp "$RUNNER_TEMP/echo_server.rt" benchmarks/fang_server.rt; fi
+          cd benchmarks
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/${{ matrix.name }}"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/bin/
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: storm, sample: 1}
+          - {part: storm, sample: 2}
+          - {part: storm, sample: 3}
+          - {part: storm, sample: 4}
+          - {part: storm, sample: 5}
+          - {part: storm, sample: 6}
+          - {part: one, sample: 1}
+          - {part: one, sample: 2}
+          - {part: one, sample: 3}
+          - {part: one, sample: 4}
+          - {part: heavy-one, sample: 1}
+          - {part: heavy-one, sample: 2}
+          - {part: heavy-one, sample: 3}
+          - {part: heavy-one, sample: 4}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52181217504 bin-share bin; get 52181217504 echo-share echoes; get 52184756223 bin-hbroad bin
+          for name in every timed cheap hb1 hb2 hbcheap; do get "$GITHUB_RUN_ID" "bin-$name" bin; done
+          for name in every timed cheap hb1 hbcheap hbroad; do get "$GITHUB_RUN_ID" "echo-$name" echoes; done
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due copy share every timed cheap hbroad hb1 hb2 hbcheap; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due copy share every timed cheap hbroad hb1 hbcheap; do test -x "$RUNNER_TEMP/echoes/$name"; done
+      - name: Measure in a separate network namespace
+        run: |
+          for name in storm price; do cc -O2 -Wall -Wextra -Werror -pthread -o "$RUNNER_TEMP/bin/$name" ".github/side/$name.c"; done
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          inside() {
+            sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+              env "PATH=$PATH" "HOME=$HOME" "$@"
+          }
+          for busy in 0 1 0 1; do inside "$RUNNER_TEMP/bin/price" "$busy"; done
+          case "${{ matrix.part }}" in
+            storm) inside python3 -I .github/side/storm57.py "$RUNNER_TEMP/bin" 5 ${{ matrix.sample }};;
+            heavy-one) inside python3 -I .github/side/probe57.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" heavy-one 6 ${{ matrix.sample }};;
+            one) inside python3 -I .github/side/probe57.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" one 4 ${{ matrix.sample }};;
+          esac
