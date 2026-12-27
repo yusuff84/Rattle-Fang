@@ -25,6 +25,10 @@ class PairTests(unittest.TestCase):
         self.assertEqual(metadata["placements"]["shared"]["client_gomaxprocs"], 4)
         self.assertEqual(metadata["placements"]["split"]["client_gomaxprocs"], 2)
 
+    def test_later_placements_do_not_join_the_comparison(self):
+        with patch("run.placements", return_value=dict(PLACES, single=dict(server=[0], client=[1, 2, 3]))):
+            self.assertEqual(startup.placements([0, 1, 2, 3]), PLACES)
+
     def test_balanced_matrix(self):
         orders = Counter()
         rates = {(place, clients): 12000 + clients for place in PLACES for clients in (16, 64, 1024)}

@@ -30,6 +30,12 @@ REPETITIONS = 6
 STAGGER_MS = 50
 
 
+def placements(cpus):
+    """Return the two placements of the original comparison. The harness has gained others since."""
+    places = run.placements(cpus)
+    return {name: places[name] for name in ("shared", "split")}
+
+
 def pairs(places, rates=None):
     """Balance order within each cell. Rotate cells between passes."""
     cells = []
@@ -191,7 +197,7 @@ def main():
     cpus = sorted(os.sched_getaffinity(0))
     if len(cpus) != 4:
         raise ValueError(f"need four logical CPUs for the 2+2 comparison, got {cpus}")
-    places = run.placements(cpus)
+    places = placements(cpus)
     binaries = {arm: args.bin_dir / revision for arm, revision in REVISIONS.items()}
     binaries["client"] = args.bin_dir / "client"
     binaries["control"] = binaries["base"]
