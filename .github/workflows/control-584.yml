@@ -1,0 +1,70 @@
+name: Issue 584 negative controls
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  control:
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [old-order, wrong-contract]
+    name: Reject ${{ matrix.control }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Restore the old decision before the new one, then run the unit tests
+        if: matrix.control == 'old-order'
+        working-directory: packages/fang-https-openssl
+        run: |
+          set -uo pipefail
+          python3 -I - <<'PY'
+          from pathlib import Path
+          path = Path("src/lib.rt")
+          text = path.read_text()
+          anchor = "        if let Some(outcome) = handshake::refusal("
+          assert text.count(anchor) == 1
+          old = "        if established && !in_time { return Ok(Outcome::HandshakeRejected); }\n"
+          path.write_text(text.replace(anchor, old + anchor))
+          PY
+          git diff
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          bazel build "${flags[@]}" //:https_fixture || exit 1
+          bazel test "${flags[@]}" --test_output=all //:https_unit_test 2>&1 | tee "$RUNNER_TEMP/log"
+          test "${PIPESTATUS[0]}" = 3 || { echo "the unit tests did not fail"; exit 1; }
+          grep -F stop_precedes_rejection_and_expiry_when_the_handshake_ends "$RUNNER_TEMP/log"
+      - name: Let expiry win inside the helper, then check its contract
+        if: matrix.control == 'wrong-contract'
+        working-directory: packages/fang-https-openssl
+        run: |
+          set -uo pipefail
+          python3 -I - <<'PY'
+          from pathlib import Path
+          path = Path("src/handshake.rt")
+          text = path.read_text()
+          assert text.count("    if stopped {") == 1
+          path.write_text(text.replace("    if stopped {", "    if stopped && in_time {"))
+          PY
+          git diff
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:https_fixture 2>&1 | tee "$RUNNER_TEMP/log"
+          test "${PIPESTATUS[0]}" != 0 || { echo "the wrong helper was accepted"; exit 1; }
+          grep -F handshake-refusal "$RUNNER_TEMP/log"
