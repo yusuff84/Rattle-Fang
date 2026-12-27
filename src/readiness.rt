@@ -66,6 +66,9 @@ impl Readiness {
         self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
     }
 
+    /// Register a descriptor that is reported as long as it is readable.
+    pub(super) fn add_level(&self, fd: RawFd, token: u64) -> io::Result<()> { self.register(fd, READABLE, token) }
+
     /// Register a socket whose bytes are of no interest yet. Only a failure reports.
     pub(super) fn add_silent(&self, fd: RawFd, token: u64) -> io::Result<()> { self.register(fd, ONE_SHOT, token) }
 

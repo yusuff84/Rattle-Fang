@@ -24,8 +24,6 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
-/// While no new connections come, the workers look for them only once in so many turns.
-const MOST_TURNS: usize = 8;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
@@ -245,13 +243,14 @@ pub(super) struct Pool<'a> {
 /// less and less often while none do. They share the count, because under full load all of them take
 /// turns. If each one counted its own, new connections could wait for many turns of the others.
 struct Lookout {
-    /// How many turns have ended since the last look, and how many have to.
-    turns: AtomicUsize,
-    pause: AtomicUsize,
+    /// When the next look is due, in nanoseconds since the pool was created.
+    next: AtomicU64,
+    /// Reports the listener while connections wait. No worker waits here.
+    set: Readiness,
 }
 
 impl Lookout {
-    fn new() -> Self { Self { turns: AtomicUsize::new(0), pause: AtomicUsize::new(1) } }
+    fn new() -> io::Result<Self> { Ok(Self { next: AtomicU64::new(0), set: Readiness::new()? }) }
 }
 
 impl<'a> Pool<'a> {
@@ -291,7 +290,7 @@ impl<'a> Pool<'a> {
             is_shared: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             has_followups: AtomicBool::new(false),
-            lookout: Lookout::new(),
+            lookout: Lookout::new()?,
         })
     }
 
@@ -299,6 +298,7 @@ impl<'a> Pool<'a> {
     pub(super) fn share(&self, listener: Arc<TcpListener>) -> io::Result<()> {
         let mut arrivals = self.arrivals.write().unwrap();
         self.readiness.add_lasting(listener.as_raw_fd(), LISTENER)?;
+        self.lookout.set.add_level(listener.as_raw_fd(), LISTENER)?;
         *arrivals = Some(listener);
         self.is_shared.store(true, Ordering::Relaxed);
         Ok(())
@@ -357,12 +357,12 @@ impl<'a> Pool<'a> {
     /// several connections come before a worker takes it, the later ones have none.
     fn end_turn(&self, now: Instant, turn: Duration) {
         if !self.is_shared.load(Ordering::Relaxed) { return; }
-        let turns = self.lookout.turns.fetch_add(1, Ordering::Relaxed) + 1;
-        let pause = self.lookout.pause.load(Ordering::Relaxed);
-        if turns < pause || !self.has_followups.load(Ordering::Relaxed) { return; }
-        self.lookout.turns.store(0, Ordering::Relaxed);
-        let has_found = self.queue_arrivals(now, turn);
-        self.lookout.pause.store(if has_found { 1 } else { MOST_TURNS.min(2 * pause) }, Ordering::Relaxed);
+        let time = now.duration_since(self.epoch).as_nanos() as u64;
+        if time < self.lookout.next.load(Ordering::Relaxed) || !self.has_followups.load(Ordering::Relaxed) { return; }
+        self.lookout.next.store(time + turn.as_nanos() as u64, Ordering::Relaxed);
+        self.has_followups.store(false, Ordering::Relaxed);
+        if !matches!(self.lookout.set.look(), Ok(Some(_))) { return; }
+        let _ = self.queue_arrivals(now, turn);
     }
 
     /// The length of the listen queue, if the workers accept and the kernel tells it.
