@@ -1,0 +1,106 @@
+#![dialect(Rattle)]
+
+//! The routes of a builder. No two of them have the same method and shape.
+
+use super::{Entry, Origin};
+use super::pattern::same_shape;
+use core::marker::Unconditional;
+use std::vec::Vec;
+
+ghost {
+    from Rattle.core.specs.Sequences.Sort use Permᴰ;
+    from Rattle.core.specs.Traits.Cmp use IsSorted;
+    from Rattle.fang.specs.Routing use Answers, allow, by_method, conflicts, unique;
+};
+
+type Registration = (Entry, Origin);
+
+#[derive(Drop)]
+pub(super) struct Table {
+    routes: Vec<Registration>,
+    ghost distinct: { unique routes ≡ true },
+}
+
+impl Table {
+    #[total]
+    pub(super) fn new() -> Self
+        ensures { result.routes ≡ [] }
+    {
+        Self { routes: Vec::new() }
+    }
+
+    #[total]
+    fn conflicts(&self, entry: &Entry) -> bool
+        ensures { result ≡ conflicts self.now.routes entry.now }
+    {
+        for route in &self.routes {
+            if route.0.method.as_slice() == entry.method.as_slice() && same_shape(&route.0.segments, &entry.segments) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Append `route` unless the table has its method and shape.
+    pub(super) fn insert(&mut self, route: Registration) -> bool
+        ensures { result ≡ not (conflicts self.old.routes route.0) }
+        ensures routes { self.new.routes ≡ cond result (self.old.routes ++ [ route ]) self.old.routes }
+    {
+        if self.conflicts(&route.0) { return false; }
+        self.routes.push(route);
+        true
+    }
+
+    /// Append all `routes`, or none of them if one conflicts with the table or an earlier one.
+    pub(super) fn insert_all(&mut self, routes: Vec<Registration>) -> bool
+        ensures { result ≡ unique (self.old.routes ++ routes) }
+        ensures routes { self.new.routes ≡ cond result (self.old.routes ++ routes) self.old.routes }
+    {
+        let before = self.routes.len();
+        for route in routes {
+            if !self.insert(route) {
+                self.routes.truncate(before);
+                return false;
+            }
+        }
+        true
+    }
+
+    #[total]
+    pub(super) fn into_routes(self) -> Vec<Registration>
+        ensures { result ≡ self.routes }
+    {
+        self.routes
+    }
+
+    /// The routes in the order of their methods.
+    pub(super) fn into_sorted(self) -> Vec<Registration>
+        ensures moves { Permᴰ self.routes result }
+        ensures sorted { IsSorted by_method result }
+        ensures distinct { unique result ≡ true }
+    {
+        let mut routes = self.routes;
+        routes.sort_unstable_by(|one, other| one.0.method.as_slice().cmp(other.0.method.as_slice()));
+        routes
+    }
+}
+
+/// The `Allow` value: the method of each entry that `matches`, once for each run of equal methods.
+pub(super) fn allowed_methods<F>(entries: &[Entry], matches: F) -> Vec<u8>
+where
+    F: Fn(&Entry) -> bool + Unconditional + Drop,
+    ensures {
+        (accepts : types.routing-Entry → Bool) → Answers (F-Fn.post matches) accepts → result ≡ allow accepts entries.now
+    }
+{
+    let mut value = Vec::new();
+    let mut last: &[u8] = &[];
+    for entry in entries {
+        if last != entry.method.as_slice() && matches(entry) {
+            if !value.is_empty() { value.extend_from_bytes(b", "); }
+            last = entry.method.as_slice();
+            value.extend_from_bytes(last);
+        }
+    }
+    value
+}

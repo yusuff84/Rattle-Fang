@@ -3,16 +3,19 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 
 pub mod Framing
 pub mod HeadLines
+pub mod Routing
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop
+from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.Routing use by_method_is_total, conflict_is_not_unique, first_of_name, first_part, last_piece,
+    length_of_values, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -123,3 +126,9 @@ suspend-timer-timerfd_settime-requires-clause-bytes_3 _ = refl
 pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
+
+pub ruleset routing-pattern-default_tactic = (auto, byte_copy, first_of_name, first_part, last_piece, length_of_values,
+    marked_is_nonempty, pieces_of_rest, starts_with, values_appended)
+
+pub ruleset routing-table-default_tactic = (auto, append-nil, append_assoc, conflict_is_not_unique, take-append_of_le,
+    take-length, unique_appended)

@@ -1,0 +1,122 @@
+#![dialect(Rattle)]
+
+//! The grammar of route patterns, and which two patterns match the same paths.
+
+use super::RequestError;
+use std::vec::Vec;
+
+ghost { from Rattle.fang.specs.Routing use compiled, parts, pieces, values };
+
+pub(super) const CAPTURE_LIMIT: usize = 16;
+
+// Keep empty literals (including the final one) distinct from an absent segment.
+#[derive(Drop)]
+pub(super) enum Segment {
+    Literal(Vec<u8>),
+    Param(Vec<u8>),
+    Wild(Vec<u8>),
+}
+
+/// How many bytes `text` has before its first slash.
+#[total]
+fn part_length(text: &[u8]) -> usize
+    ensures { result ≤ length text.now }
+    ensures parts { parts text.now ≡ take result text.now ∷ pieces (drop result text.now) }
+{
+    let mut count = 0;
+    for &byte in text {
+        if byte == b'/' { return count; }
+        count += 1;
+    }
+    count
+}
+
+#[total]
+fn is_plain(part: &[u8]) -> bool
+    ensures { result ≡ specs.routing.is_plain part.now }
+{
+    for &byte in part {
+        if byte == b':' || byte == b'*' { return false; }
+    }
+    true
+}
+
+#[total]
+fn is_name(name: &[u8]) -> bool
+    ensures { result ≡ specs.routing.is_name name.now }
+{
+    if name.is_empty() || name[0].is_ascii_digit() { return false; }
+    for &byte in name {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') { return false; }
+    }
+    true
+}
+
+#[total]
+fn has(names: &[&[u8]], name: &[u8]) -> bool
+    ensures { result ≡ specs.routing.has (values names.now) name.now }
+{
+    for &known in names {
+        if known == name { return true; }
+    }
+    false
+}
+
+/// Compile a path whose first `literal` bytes are a literal prefix. Captures are whole parts of the rest.
+#[total]
+pub(super) fn compile(path: &[u8], literal: usize) -> Result<Vec<Segment>, RequestError>
+    ensures {
+        elim result [
+            Err _ ↦ compiled literal path.now ≡ None
+          | Ok segments ↦ compiled literal path.now ≡ Some segments
+        ]
+    }
+{
+    let mut segments = Vec::new();
+    let mut names: Vec<&[u8]> = Vec::new();
+    let mut rest = path;
+    'part: while !rest.is_empty() {
+        let offset = path.len() - rest.len();
+        let text = &rest[1..];
+        let (part, tail) = text.split_at(part_length(text));
+        if offset < literal || is_plain(part) {
+            segments.push(Segment::Literal(part.to_vec()));
+        } else {
+            let marker = part[0];
+            let name = &part[1..];
+            if marker != b':' && marker != b'*' { return Err("embedded route marker"); }
+            if !is_name(name) || has(&names, name) || names.len() == CAPTURE_LIMIT { return Err("invalid route capture"); }
+            if marker == b'*' && !tail.is_empty() { return Err("nonterminal wildcard"); }
+            names.push(name);
+            segments.push(if marker == b'*' { Segment::Wild(name.to_vec()) } else { Segment::Param(name.to_vec()) });
+        }
+        rest = tail;
+    }
+    Ok(segments)
+}
+
+#[total]
+fn is_alike(one: &Segment, other: &Segment) -> bool
+    ensures { result ≡ specs.routing.is_alike one.now other.now }
+{
+    match (one, other) {
+        (Segment::Literal(one), Segment::Literal(other)) => one.as_slice() == other.as_slice(),
+        (Segment::Param(_), Segment::Param(_)) => true,
+        (Segment::Wild(_), Segment::Wild(_)) => true,
+        _ => false,
+    }
+}
+
+/// Whether two patterns match the same paths. The names of captures do not matter.
+#[total]
+pub(super) fn same_shape(mut one: &[Segment], mut other: &[Segment]) -> bool
+    ensures { result ≡ specs.routing.same_shape one.now other.now }
+{
+    'segment: loop {
+        let Some((first, later)) = one.split_first() else { return other.is_empty(); };
+        let Some((second, rest)) = other.split_first() else { return false; };
+        if !is_alike(first, second) { return false; }
+        one = later;
+        other = rest;
+    }
+}
