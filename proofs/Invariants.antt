@@ -3,12 +3,18 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
-    protocol-head_lines-impl-Lines-run-given
+    protocol-head_lines-impl-Lines-run-given, routing-pattern-compile-given, routing-pattern-has-given,
+    routing-pattern-is_name-given, routing-pattern-is_plain-given, routing-pattern-part_length-given,
+    routing-pattern-same_shape-given, routing-table-allowed_methods-given, routing-table-impl-Table-conflicts-given,
+    routing-table-impl-Table-insert_all-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
-from Rattle.fang.types use MAX_STREAM_LIMIT
+from Rattle.fang.specs.Routing use Answers, allow, compiled, compiled_from, conflicts, has, is_plain, is_word, joined_onto, methods,
+    part_length, pieces, same_shape, values
+from Rattle.fang.types use MAX_STREAM_LIMIT, routing-Entry
 from native.List use length, take
-from std.Bool use true
+from std.Bool use Bool, true
+from std.List use ◌++◌
 from std.Path use ◌≡◌
 
 -- Reading the rest from the current size gives what reading the whole field from zero does.
@@ -36,4 +42,65 @@ hpack_context-impl-Table-evict_to = record {
       × (now.self.old.max ≡ now.args.self.old.max)
       × (now.self.old.allowed ≡ now.args.self.old.allowed);
   evict-measure = λ now. now.self.bytes;
+}
+
+-- The bytes before the slash are those that were counted and those that are left to count.
+abbrev pub routing-pattern-part_length {𝓁} : routing-pattern-part_length-given {𝓁, _}
+routing-pattern-part_length = record {
+  loop-byte = λ now.
+      (now.count + part_length now.byte-iterator ≡ part_length now.text.now)
+      × (now.count + length now.byte-iterator ≡ length now.text.now);
+}
+
+abbrev pub routing-pattern-is_plain {𝓁} : routing-pattern-is_plain-given {𝓁, _}
+routing-pattern-is_plain = record { loop-byte = λ now. is_plain now.byte-iterator ≡ is_plain now.part.now }
+
+abbrev pub routing-pattern-is_name {𝓁} : routing-pattern-is_name-given {𝓁, _}
+routing-pattern-is_name = record { loop-byte = λ now. is_word now.byte-iterator ≡ is_word now.name.now }
+
+abbrev pub routing-pattern-has {𝓁} : routing-pattern-has-given {𝓁, _}
+routing-pattern-has = record {
+  loop-known = λ now. has (values now.known-iterator) now.name.now ≡ has (values now.names.now) now.name.now;
+}
+
+-- Compiling the rest after the segments so far gives what compiling the whole path does.
+abbrev pub routing-pattern-compile {𝓁} : routing-pattern-compile-given {𝓁, _}
+routing-pattern-compile = record {
+  part = λ now.
+      (length now.rest.now ≤ length now.path.now)
+      × (compiled_from now.literal (length now.path.now - length now.rest.now) (values now.names) now.segments
+            (pieces now.rest.now)
+          ≡ compiled now.literal now.path.now);
+  part-measure = λ now. length now.rest;
+}
+
+abbrev pub routing-pattern-same_shape {𝓁} : routing-pattern-same_shape-given {𝓁, _}
+routing-pattern-same_shape = record {
+  segment = λ now. same_shape now.one.now now.other.now ≡ same_shape now.args.one.now now.args.other.now;
+  segment-measure = λ now. length now.one;
+}
+
+abbrev pub routing-table-impl-Table-conflicts {𝓁} : routing-table-impl-Table-conflicts-given {𝓁, _}
+routing-table-impl-Table-conflicts = record {
+  loop-route = λ now.
+      conflicts now.route-iterator now.entry.now ≡ conflicts now.self.now.routes now.entry.now;
+}
+
+-- The routes that were there come first, and those that are left complete the longer table.
+abbrev pub routing-table-impl-Table-insert_all {𝓁} : routing-table-impl-Table-insert_all-given {𝓁, _}
+routing-table-impl-Table-insert_all = record {
+  loop-route = λ now.
+      (now.before ≡ length now.args.self.old.routes)
+      × (now.before ≤ length now.self.old.routes)
+      × (take now.before now.self.old.routes ≡ now.args.self.old.routes)
+      × (now.self.old.routes ++ now.route-iterator ≡ now.args.self.old.routes ++ now.args.routes);
+}
+
+-- The methods that are left, after those in the value, complete it.
+abbrev pub routing-table-allowed_methods {𝓁} : (g : _) → routing-table-allowed_methods-given {𝓁, _} g
+routing-table-allowed_methods g = record {
+  loop-entry = λ now.
+      (accepts : routing-Entry → Bool)
+      → Answers (g.F-Fn.post now.args.matches) accepts
+      → joined_onto now.value (methods accepts now.last.now now.entry-iterator) ≡ allow accepts now.entries.now;
 }

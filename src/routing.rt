@@ -1,9 +1,16 @@
+mod pattern;
+mod table;
+#[cfg(test)]
+mod tests;
+
 use crate::cors::{self, Cors};
 use crate::protocol::{self, CompletionFields, PolicyFieldSink, Request, Response, Status};
 use crate::pool::{CompletionAdmission, completion};
 use crate::CompletionSender;
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
+use pattern::{Segment, compile, same_shape};
+use table::{Table, allowed_methods};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -116,8 +123,7 @@ pub(super) fn dispatch(routes: &[Route], middleware: &[Middleware], request: &Re
     not_found()
 }
 
-fn key_limit() -> usize { protocol::LINE_LIMIT - b"  HTTP/1.1\r\n".len() }
-const CAPTURE_LIMIT: usize = 16;
+fn key_limit() -> usize ensures { result ≡ 2036 } { protocol::LINE_LIMIT - b"  HTTP/1.1\r\n".len() }
 const ALLOW_LIMIT: usize = 2048;
 type Capture = (Vec<u8>, usize, usize);
 
@@ -153,7 +159,9 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
     }
 }
 
-fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError> {
+fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError>
+    ensures { elim result [ Err _ ↦ ⊤ | Ok path ↦ path ≡ prefix.now ++ local.now ] }
+{
     if local.len() > key_limit() - prefix.len() || local.contains(&b'?') || !protocol::target(local) {
         return Err("invalid router path");
     }
@@ -189,56 +197,10 @@ impl RouteGroup {
     }
 }
 
-// Keep empty literals (including the final one) distinct from an absent segment.
-enum Segment {
-    Literal(Vec<u8>),
-    Param(Vec<u8>),
-    Wild(Vec<u8>),
-}
-
 impl Segment {
     fn rank(&self) -> u8 {
         match self { Self::Literal(_) => 2, Self::Param(_) => 1, Self::Wild(_) => 0 }
     }
-}
-
-fn compile(path: &[u8], pattern_start: usize) -> Result<Vec<Segment>, RequestError> {
-    let mut segments = Vec::new();
-    let mut names: Vec<&[u8]> = Vec::new();
-    let mut terminal = false;
-    let mut start = 1;
-    for part in path[1..].split(|b| *b == b'/') {
-        if terminal { return Err("nonterminal wildcard"); }
-        if start < pattern_start {
-            segments.push(Segment::Literal(part.to_vec()));
-        } else if part.starts_with(b":") || part.starts_with(b"*") {
-            let name = &part[1..];
-            if name.is_empty() || !(name[0].is_ascii_alphabetic() || name[0] == b'_')
-                || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                || names.contains(&name) || names.len() == CAPTURE_LIMIT {
-                return Err("invalid route capture");
-            }
-            names.push(name);
-            terminal = part[0] == b'*';
-            segments.push(if terminal { Segment::Wild(name.to_vec()) } else { Segment::Param(name.to_vec()) });
-        } else {
-            if part.contains(&b':') || part.contains(&b'*') { return Err("embedded route marker"); }
-            segments.push(Segment::Literal(part.to_vec()));
-        }
-        start += part.len() + 1;
-    }
-    Ok(segments)
-}
-
-fn same_shape(a: &[Segment], b: &[Segment]) -> bool {
-    if a.len() != b.len() { return false; }
-    for i in 0..a.len() {
-        match (&a[i], &b[i]) {
-            (Segment::Literal(x), Segment::Literal(y)) => if x != y { return false; },
-            (x, y) => if x.rank() != y.rank() { return false; },
-        }
-    }
-    true
 }
 
 // Called only for two complete matches of the same path. Equal-rank literals
@@ -261,24 +223,29 @@ struct Entry {
 // What mounting needs beyond the compiled entry. It stays in the builder, so the table that
 // every request scans keeps the same entry layout with or without modules.
 struct Origin {
-    // The full path and the index where its pattern starts; everything before is literal.
+    // The full path and the length of its literal prefix; the pattern is the rest.
     path: Vec<u8>,
-    pattern_start: usize,
+    literal: usize,
     // The callback-error policy of the innermost mounted `Routes` that set one.
     on_error: Option<ErrorPolicy>,
 }
 
-fn compile_entry(method: &[u8], path: Vec<u8>, pattern_start: usize, handler: Handler, middleware: Vec<Step>,
-    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<(Entry, Origin), RequestError> {
+fn compile_entry(method: &[u8], path: Vec<u8>, literal: usize, handler: Handler, middleware: Vec<Step>,
+    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<(Entry, Origin), RequestError>
+    ensures {
+        elim result [
+            Err _ ↦ ⊤
+          | Ok route ↦ (route.0.method ≡ method.now) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
+              × (length path + length method.now ≤ 2036)
+              × (specs.routing.compiled literal path ≡ Some route.0.segments)
+        ]
+    }
+{
     if path.len() > key_limit() || method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
         return Err("invalid route method or key length");
     }
-    let segments = compile(&path, pattern_start)?;
-    Ok((Entry { websocket, method: method.to_vec(), segments, middleware, handler }, Origin { path, pattern_start, on_error }))
-}
-
-fn conflicts(entries: &[(Entry, Origin)], entry: &Entry) -> bool {
-    entries.iter().any(|(e, _)| e.method == entry.method && same_shape(&entry.segments, &e.segments))
+    let segments = compile(&path, literal)?;
+    Ok((Entry { websocket, method: method.to_vec(), segments, middleware, handler }, Origin { path, literal, on_error }))
 }
 
 fn enter(chain: &[Step], request: &Request, values: &mut RequestValues,
@@ -378,7 +345,7 @@ impl Entry {
 
 /// Setup-time builder for opt-in pattern routing.
 pub struct RouterBuilder {
-    entries: Vec<(Entry, Origin)>,
+    table: Table,
     middleware: Vec<Step>,
     global_layers: Vec<ContextLayer>,
     policies: ErrorHandlers,
@@ -395,7 +362,7 @@ impl RouterBuilder {
     pub fn new(middleware: &[Middleware]) -> Self {
         let mut steps = Vec::new();
         append_legacy(&mut steps, middleware);
-        Self { entries: Vec::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
+        Self { table: Table::new(), middleware: steps, global_layers: Vec::new(), policies: ErrorHandlers::default(),
             nosniff: false, referrer_policy: None, cors: None, proxies: None, request_id: false, request_log: None }
     }
 
@@ -519,15 +486,21 @@ impl RouterBuilder {
     }
 
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
-        group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError> {
+        group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new.table.routes ≡ self.old.table.routes
+              | Ok _ ↦ specs.routing.Adds method.now (prefix.now ++ pattern.now) (length prefix.now)
+                  self.old.table.routes self.new.table.routes
+            ]
+        }
+    {
         let path = compose_path(prefix, pattern)?;
         let mut middleware = group.to_vec();
         append_legacy(&mut middleware, local);
         append_layers(&mut middleware, layers);
-        let route = compile_entry(method, path, prefix.len() + 1, handler, middleware, None, websocket)?;
-        if conflicts(&self.entries, &route.0) { return Err("duplicate route shape"); }
-        self.entries.push(route);
-        Ok(())
+        let route = compile_entry(method, path, prefix.len(), handler, middleware, None, websocket)?;
+        if self.table.insert(route) { Ok(()) } else { Err("duplicate route shape") }
     }
 
     /// Add the routes of `module` below a literal `prefix`, or at the root for an empty prefix.
@@ -538,33 +511,31 @@ impl RouterBuilder {
     /// routes, router-wide layers and callback-error policy are used. A conflict with any
     /// route already registered here, or an invalid prefix or key, rejects the whole module
     /// and leaves this builder unchanged.
-    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError> {
+    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError>
+        ensures { elim result [ Err _ ↦ self.new.table.routes ≡ self.old.table.routes | Ok _ ↦ ⊤ ] }
+    {
         if !prefix.is_empty() { compose_path(&[], prefix)?; }
-        let RouterBuilder { entries, global_layers, policies, .. } = module;
+        let RouterBuilder { table, global_layers, policies, .. } = module;
         let mut outer = Vec::new();
         append_layers(&mut outer, layers);
         append_layers(&mut outer, &global_layers);
         let mut mounted: Vec<(Entry, Origin)> = Vec::new();
-        for (entry, origin) in entries {
+        for (entry, origin) in table.into_routes() {
             let Entry { websocket, method, segments: _, middleware, handler } = entry;
-            let Origin { path, pattern_start, on_error } = origin;
+            let Origin { path, literal, on_error } = origin;
             let mut full = prefix.to_vec();
             full.extend_from_slice(&path);
             let mut steps = outer.as_slice().to_vec();
             steps.extend_from_slice(&middleware);
-            let route = compile_entry(&method, full, prefix.len() + pattern_start, handler, steps,
-                on_error.or(policies.on_error), websocket)?;
-            if conflicts(&self.entries, &route.0) || conflicts(&mounted, &route.0) { return Err("duplicate route shape"); }
-            mounted.push(route);
+            mounted.push(compile_entry(&method, full, prefix.len() + literal, handler, steps,
+                on_error.or(policies.on_error), websocket)?);
         }
-        for route in mounted { self.entries.push(route); }
-        Ok(())
+        if self.table.insert_all(mounted) { Ok(()) } else { Err("duplicate route shape") }
     }
 
     /// Reject configurations whose combined distinct method list exceeds 2048 bytes.
     pub fn build(mut self) -> Result<Router, RequestError> {
-        let mut routes = self.entries;
-        routes.sort_unstable_by(|a, b| a.0.method.as_slice().cmp(&b.0.method.as_slice()));
+        let routes = self.table.into_sorted();
         let mut entries = Vec::with_capacity(routes.len());
         let mut route_policies = Vec::with_capacity(routes.len());
         let mut log_patterns = self.request_log.as_ref().map(|_| Vec::with_capacity(routes.len()));
@@ -573,14 +544,8 @@ impl RouterBuilder {
             route_policies.push(origin.on_error);
             if let Some(patterns) = &mut log_patterns { patterns.push(origin.path); }
         }
-        let mut size = 0;
-        for i in 0..entries.len() {
-            let method = &entries[i].method;
-            if i != 0 && *method == entries[i - 1].method { continue; }
-            if i != 0 { size += 2; }
-            size += method.len();
-            if size > ALLOW_LIMIT { return Err("router method list too long"); }
-        }
+        // No response lists more methods than this one would.
+        if allowed_methods(&entries, |_| true).len() > ALLOW_LIMIT { return Err("router method list too long"); }
         append_layers(&mut self.middleware, &self.global_layers);
         let has_readers = entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
@@ -843,15 +808,7 @@ impl Router {
 
     #[inline(never)]
     fn answer_unmatched(&self, request: &Request, response_limit: usize) -> Result<DispatchOutcome, ApplicationError> {
-        let mut allow = Vec::new();
-        let mut last: &[u8] = &[];
-        for entry in &self.entries {
-            if last != entry.method.as_slice() && entry.matches(request.path(), None) {
-                if !allow.is_empty() { allow.extend_from_slice(b", "); }
-                last = entry.method.as_slice();
-                allow.extend_from_slice(last);
-            }
-        }
+        let allow = allowed_methods(&self.entries, |entry| entry.matches(request.path(), None));
         let (stock, policy) = if allow.is_empty() {
             (not_found()?, self.policies.not_found)
         } else {
@@ -874,7 +831,7 @@ fn pattern_grammar_and_conflicts() {
         b"/p:x", b"/na*me", b"/*tail/", b"/*tail/more", b"/?x", b"/%zz"];
     for &path in invalid { assert!(builder.add_pattern(b"GET", path, unused, &[]).is_err()); }
     let mut path = Vec::new();
-    for i in 0..CAPTURE_LIMIT { path.extend_from_slice(b"/:v"); path.push(b'a' + i as u8); }
+    for i in 0..pattern::CAPTURE_LIMIT { path.extend_from_slice(b"/:v"); path.push(b'a' + i as u8); }
     builder.add_pattern(b"GET", &path, unused, &[]).unwrap();
     path.extend_from_slice(b"/:_more1");
     assert!(builder.add_pattern(b"GET", &path, unused, &[]).is_err());

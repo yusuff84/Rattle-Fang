@@ -1,0 +1,211 @@
+-- What a route pattern compiles to, which routes exclude each other, and the methods that `Allow` lists.
+from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_digit
+from Rattle.core.specs.Traits.Cmp use Less, Ordering, is_eq, list_cmp, list_eq, nat_cmp
+from Rattle.fang.types use routing-Entry as Entry, routing-Origin as Origin, routing-pattern-Segment as Segment
+from RattleGenerated.Prelude use None, Option, Some
+from RattleLanguage.Options use any
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub same_bytes : List ℕ → List ℕ → Bool
+same_bytes = list_eq (λ x y. is_eq (nat_cmp x y))
+
+-- ---- The parts of a path
+
+abbrev pub before_parts : ℕ → List (List ℕ) → List (List ℕ)
+before_parts byte [] = (byte ∷ []) ∷ []
+before_parts byte (part ∷ later) = (byte ∷ part) ∷ later
+
+-- What the slashes of a text separate. An empty text is one empty part.
+abbrev pub parts : List ℕ → List (List ℕ)
+parts [] = [] ∷ []
+parts (byte ∷ rest) = cond (eqb byte 47) ([] ∷ parts rest) (before_parts byte (parts rest))
+
+abbrev pub part_length : List ℕ → ℕ
+part_length [] = 0
+part_length (byte ∷ rest) = cond (eqb byte 47) 0 (suc (part_length rest))
+
+-- The parts of a path, which starts with a slash.
+abbrev pub pieces : List ℕ → List (List ℕ)
+pieces [] = []
+pieces (_ ∷ text) = parts text
+
+-- ---- The grammar
+
+abbrev pub is_plain : List ℕ → Bool
+is_plain [] = true
+is_plain (byte ∷ rest) = cond (eqb byte 58 || eqb byte 42) false (is_plain rest)
+
+abbrev pub is_word : List ℕ → Bool
+is_word [] = true
+is_word (byte ∷ rest) = cond (is_ascii_alphanumeric byte || eqb byte 95) (is_word rest) false
+
+-- Letters, digits and underscores, without a digit in front.
+abbrev pub is_name : List ℕ → Bool
+is_name [] = false
+is_name (byte ∷ rest) = not (is_ascii_digit byte) && is_word (byte ∷ rest)
+
+abbrev pub has : List (List ℕ) → List ℕ → Bool
+has [] _ = false
+has (known ∷ later) name = cond (same_bytes known name) true (has later name)
+
+abbrev pub values : List (RefValue (List ℕ)) → List (List ℕ)
+values [] = []
+values (name ∷ later) = name.now ∷ values later
+
+abbrev pub starts : (byte : ℕ) → List ℕ → Bool
+starts _ [] = false
+starts byte (first ∷ _) = eqb first byte
+
+abbrev pub is_last : List (List ℕ) → Bool
+is_last [] = true
+is_last (_ ∷ _) = false
+
+-- A capture has a new valid name, at most 16 captures come together, and nothing follows a wildcard.
+abbrev pub is_capture : (names : List (List ℕ)) → (part : List ℕ) → (later : List (List ℕ)) → Bool
+is_capture names part later =
+    (starts 58 part || (starts 42 part && is_last later))
+    && is_name (drop 1 part) && not (has names (drop 1 part)) && ltb (length names) 16
+
+abbrev pub capture : List ℕ → Segment
+capture part = cond (starts 42 part) (Segment.Wild (drop 1 part)) (Segment.Param (drop 1 part))
+
+-- The segments after `done`, from the part that starts at `offset`. A part that starts in the first `literal`
+-- bytes is literal, whatever it contains.
+abbrev pub compiled_from :
+    (literal offset : ℕ) (names : List (List ℕ)) (done : List Segment) → List (List ℕ) → Option (List Segment)
+compiled_from _ _ _ done [] = Some done
+compiled_from literal offset names done (part ∷ later) =
+    cond (ltb offset literal || is_plain part)
+      (compiled_from literal (offset + suc (length part)) names (done ++ (Segment.Literal part ∷ [])) later)
+      (cond (is_capture names part later)
+        (compiled_from literal (offset + suc (length part)) (names ++ (drop 1 part ∷ [])) (done ++ (capture part ∷ [])) later)
+        None)
+
+abbrev pub compiled : (literal : ℕ) → List ℕ → Option (List Segment)
+compiled literal path = compiled_from literal 0 [] [] (pieces path)
+
+-- ---- What the grammar promises
+
+abbrev pub names_of : List Segment → List (List ℕ)
+names_of [] = []
+names_of (Segment.Literal _ ∷ later) = names_of later
+names_of (Segment.Param name ∷ later) = name ∷ names_of later
+names_of (Segment.Wild name ∷ later) = name ∷ names_of later
+
+abbrev pub all_names : List (List ℕ) → Bool
+all_names [] = true
+all_names (name ∷ later) = is_name name && all_names later
+
+-- No name is the same as a later one.
+abbrev pub all_differ : List (List ℕ) → Bool
+all_differ [] = true
+all_differ (name ∷ later) = not (has later name) && all_differ later
+
+abbrev pub no_wildcard : List Segment → Bool
+no_wildcard [] = true
+no_wildcard (Segment.Wild _ ∷ _) = false
+no_wildcard (_ ∷ later) = no_wildcard later
+
+abbrev pub is_nothing : List Segment → Bool
+is_nothing [] = true
+is_nothing (_ ∷ _) = false
+
+abbrev pub wildcard_ends : List Segment → Bool
+wildcard_ends [] = true
+wildcard_ends (Segment.Wild _ ∷ later) = is_nothing later
+wildcard_ends (_ ∷ later) = wildcard_ends later
+
+abbrev pub literals : List (List ℕ) → List Segment
+literals [] = []
+literals (part ∷ later) = Segment.Literal part ∷ literals later
+
+abbrev pub after : List Segment → Option (List Segment) → Option (List Segment)
+after done None = None
+after done (Some later) = Some (done ++ later)
+
+-- ---- Conflicts
+
+abbrev pub is_alike : Segment → Segment → Bool
+is_alike (Segment.Literal one) (Segment.Literal other) = same_bytes one other
+is_alike (Segment.Param _) (Segment.Param _) = true
+is_alike (Segment.Wild _) (Segment.Wild _) = true
+is_alike _ _ = false
+
+abbrev pub same_shape : List Segment → List Segment → Bool
+same_shape [] [] = true
+same_shape (one ∷ later) (other ∷ rest) = cond (is_alike one other) (same_shape later rest) false
+same_shape _ _ = false
+
+abbrev pub same_route : Entry → Entry → Bool
+same_route one other = same_bytes one.method other.method && same_shape one.segments other.segments
+
+abbrev pub conflicts : List (Entry × Origin) → Entry → Bool
+conflicts [] _ = false
+conflicts (route ∷ later) entry = cond (same_route route.0 entry) true (conflicts later entry)
+
+-- No route has the method and the shape of a later one.
+abbrev pub unique : List (Entry × Origin) → Bool
+unique [] = true
+unique (route ∷ later) = not (conflicts later route.0) && unique later
+
+-- A new route comes last, conflicts with none, and has the segments of its path.
+abbrev pub Adds : (method path : List ℕ) (literal : ℕ) (before after : List (Entry × Origin)) → Type 0
+Adds method path literal before after =
+    (route : Entry × Origin)
+    × (after ≡ before ++ (route ∷ [])) × (conflicts before route.0 ≡ false)
+    × (route.0.method ≡ method) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
+    × (compiled literal path ≡ Some route.0.segments)
+
+-- ---- Allow
+
+abbrev pub by_method : Entry × Origin → Entry × Origin → Ordering
+by_method one other = list_cmp nat_cmp one.0.method other.0.method
+
+-- The predicate computes `accepts`. It is given by its postcondition.
+abbrev pub Answers {ℓ} : (post : RefValue Entry → Bool → Type ℓ) → (accepts : Entry → Bool) → Type ℓ
+Answers post accepts = (entry : RefValue Entry) (answer : Bool) → post entry answer → answer ≡ accepts entry.now
+
+-- The method of each accepted entry, unless it is the last one that was taken.
+abbrev pub methods : (accepts : Entry → Bool) → (last : List ℕ) → List Entry → List (List ℕ)
+methods _ _ [] = []
+methods accepts last (entry ∷ later) =
+    cond (not (same_bytes last entry.method) && accepts entry)
+      (entry.method ∷ methods accepts entry.method later)
+      (methods accepts last later)
+
+abbrev pub separated : List (List ℕ) → List ℕ
+separated [] = []
+separated (method ∷ later) = 44 ∷ 32 ∷ (method ++ separated later)
+
+-- The methods with a comma and a space between them.
+abbrev pub joined : List (List ℕ) → List ℕ
+joined [] = []
+joined (method ∷ later) = method ++ separated later
+
+abbrev pub joined_onto : (value : List ℕ) → List (List ℕ) → List ℕ
+joined_onto value [] = value
+joined_onto value (method ∷ later) =
+    joined_onto (cond (eqb (length value) 0) [] (value ++ (44 ∷ 32 ∷ [])) ++ method) later
+
+abbrev pub allow : (accepts : Entry → Bool) → List Entry → List ℕ
+allow accepts entries = joined_onto [] (methods accepts [] entries)
+
+abbrev pub is_less : Ordering → Bool
+is_less Less = true
+is_less _ = false
+
+-- Each method is greater than the one before it, in the order of their bytes.
+abbrev pub ascend : (last : List ℕ) → List (List ℕ) → Bool
+ascend _ [] = true
+ascend last (method ∷ later) = is_less (list_cmp nat_cmp last method) && ascend method later
+
+-- What the methods and the separators of a list take, with one separator more than it has.
+abbrev pub width : List (List ℕ) → ℕ
+width [] = 0
+width (method ∷ later) = length method + 2 + width later
