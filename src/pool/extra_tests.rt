@@ -838,8 +838,7 @@ fn call_after<F: FnOnce(&Pool<'_>, &mut Worker, Instant)>(is_open: bool, act: F)
             assert!(start.elapsed() < Duration::from_secs(5), "the worker does not rest");
             thread::sleep(Duration::from_millis(1));
         }
-        other.begin(Some(now));
-        pool.leave_watch(&mut other);
+        leave(pool, &mut other, now);
         let (mut client, stream) = requested(&listener);
         pool.admit(stream, None, Instant::now());
         act(pool, &mut worker, now);
@@ -854,8 +853,8 @@ fn call_after<F: FnOnce(&Pool<'_>, &mut Worker, Instant)>(is_open: bool, act: F)
 }
 
 fn leave(pool: &Pool<'_>, worker: &mut Worker, now: Instant) {
+    pool.leave_watch(worker, Some(now));
     worker.begin(Some(now));
-    pool.leave_watch(worker);
 }
 
 #[test]
@@ -863,9 +862,9 @@ fn the_acceptor_calls_a_worker_when_nobody_comes_back() {
     call_after(true, |pool, worker, now| {
         leave(pool, worker, now);
         // A short step needs no other worker.
-        assert_eq!(pool.look_after(pace::later(now, 499)), LOOK_MILLIS);
+        assert_eq!(pool.look_after(pace::later(now, 199)), LOOK_MILLIS);
         assert_eq!(resting(pool), 1);
-        assert_eq!(pool.look_after(pace::later(now, 500)), TICK_MILLIS);
+        assert_eq!(pool.look_after(pace::later(now, 200)), TICK_MILLIS);
         assert_eq!(resting(pool), 0);
     });
 }
@@ -887,27 +886,25 @@ fn constant_arrivals_do_not_keep_the_acceptor_from_the_workers() {
 }
 
 #[test]
-fn a_worker_calls_another_when_it_is_behind_or_after_a_slow_step_or_without_the_acceptor() {
+fn a_worker_calls_another_when_it_is_behind_or_after_a_slow_handler_or_without_the_acceptor() {
     call_after(true, |pool, worker, now| {
         leave(pool, worker, now);
-        worker.end(Some(pace::later(now, 90)));
+        worker.done = Some(pace::later(now, 90));
         assert!(pool.join_watch(worker, false));
         assert_eq!(resting(pool), 1);
         leave(pool, worker, pace::later(now, 100));
         assert_eq!(resting(pool), 0);
     });
-    for (handler, step) in [(20, 20), (0, 200)] {
-        call_after(true, |pool, worker, now| {
-            leave(pool, worker, now);
-            assert_eq!(resting(pool), 1);
-            worker.handlers = Duration::from_micros(handler);
-            worker.end(Some(pace::later(now, step)));
-            assert!(pool.join_watch(worker, false));
-            // This worker has rested, so it is not behind.
-            leave(pool, worker, pace::later(now, 1_000));
-            assert_eq!(resting(pool), 0);
-        });
-    }
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        assert_eq!(resting(pool), 1);
+        worker.ran(now, pace::later(now, 20));
+        worker.done = Some(pace::later(now, 20));
+        assert!(pool.join_watch(worker, false));
+        // This worker has rested, so it is not behind.
+        leave(pool, worker, pace::later(now, 1_000));
+        assert_eq!(resting(pool), 0);
+    });
     call_after(true, |pool, worker, now| {
         leave(pool, worker, pace::later(now, 4_000));
         assert_eq!(resting(pool), 0);
@@ -1006,7 +1003,8 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
             client.write_all(bytes).unwrap();
             assert!(pool.step_in(&mut worker, &mut input()));
         }
-        assert!(worker.handlers >= Duration::from_millis(WORK_MILLIS));
+        let (start, end) = worker.handlers.unwrap();
+        assert!(end.duration_since(start) >= Duration::from_millis(WORK_MILLIS));
     }
 }
 
@@ -1041,6 +1039,7 @@ fn the_time_of_a_handler_includes_neither_the_request_nor_the_response() {
             time
         });
         assert!(pool.step_in(&mut worker, &mut input()));
-        assert!(worker.handlers <= peer.join().unwrap());
+        let (start, end) = worker.handlers.unwrap();
+        assert!(end.duration_since(start) <= peer.join().unwrap());
     });
 }

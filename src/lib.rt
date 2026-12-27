@@ -285,17 +285,16 @@ fn handler_deadline(config: &ServerConfig) -> io::Result<Option<Instant>> {
 fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
-    let mut handlers = Duration::ZERO;
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None, &mut handlers)
+        may_continue, may_dispatch, false, false, None, None, &mut None)
 }
 
-/// `handlers` grows by the time that the handler takes, without that of the request and the response.
+/// `handlers` gets the times of the handler, which include neither the request nor the response.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>, handlers: &mut Duration) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, handlers: &mut Option<(Instant, Instant)>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -344,7 +343,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     let write_start = Instant::try_now().ok()?;
-    *handlers += write_start.duration_since(dispatched);
+    pool::note(handlers, dispatched, write_start);
     match wire {
         Wire::Buffered(wire, next) => {
             let reuse = write_response(stream, &wire, matches!(next, Next::Request),
@@ -357,7 +356,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         Wire::Stream(head, is_head, producer) => {
             stream::send(stream, &head, is_head, producer, config)?;
             // The producer belongs to the handler.
-            *handlers += Instant::try_now().ok()?.duration_since(write_start);
+            pool::note(handlers, dispatched, Instant::try_now().ok()?);
             Some(Next::StagedClose)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
