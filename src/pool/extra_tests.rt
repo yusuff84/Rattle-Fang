@@ -636,6 +636,64 @@ fn a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor() {
 }
 
 #[test]
+fn workers_keep_the_limit_of_connections_during_a_sweep() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(2, Service::Fixed, &config, &stop);
+    let mut answered = dial(&listener, FIRST_REQUEST);
+    assert_served(&pool, &mut answered);
+    drive(&pool, || pool.is_empty());
+    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+    assert_eq!(ready(&pool), LISTENER);
+    let mut first = None;
+    pool.keep_answered(|_| {
+        first = pool.arrive();
+        true
+    });
+    // The answered connection still needs one of the two slots.
+    let lease = first.unwrap();
+    assert!(lease.connection.peer == Some(clients[0].local_addr().unwrap()));
+    {
+        let room = pool.room.lock().unwrap();
+        assert!(room.lingering.len() == 1 && room.free.len() == 1);
+    }
+    // It gives way once the acceptor goes on.
+    let (stream, peer) = listener.accept().unwrap();
+    pool.admit(stream, Some(peer), Instant::now());
+    assert!(pool.room.lock().unwrap().lingering.is_empty());
+    pool.park(lease);
+    for client in &mut clients { assert_served(&pool, client); }
+}
+
+#[test]
+fn a_connection_gets_the_slot_that_a_worker_gives_back() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let mut client = dial(&listener, FIRST_REQUEST);
+    // A worker has the only slot, but the acceptor was faster.
+    let accepting = pool.arrivals.read().unwrap();
+    let place = pool.take_slot().unwrap();
+    let (stream, peer) = listener.accept().unwrap();
+    let mut is_waiting = false;
+    thread::scope(|scope| {
+        let acceptor = scope.spawn(|| pool.admit(stream, Some(peer), Instant::now()));
+        let start = Instant::now();
+        while !is_waiting && !acceptor.is_finished() && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(1));
+            // Nobody else can read once a writer waits.
+            is_waiting = pool.arrivals.try_read().is_err();
+        }
+        pool.leave_slot(place);
+        drop(accepting);
+        acceptor.join().unwrap();
+    });
+    assert!(is_waiting);
+    assert!(waits(&pool, 0));
+    assert_served(&pool, &mut client);
+}
+
+#[test]
 fn a_silent_connection_expires_from_the_time_a_worker_accepts_it() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
