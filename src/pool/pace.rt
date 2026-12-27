@@ -112,8 +112,9 @@ impl Pace {
     #[inline(never)]
     fn places_on_demand(&mut self, worker: &Worker) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
-        if worker.handlers >= SLOW_NANOS {
-            self.call_in_advance(now, worker.handlers);
+        let time = worker.handlers.unwrap_or(0);
+        if time >= SLOW_NANOS {
+            self.call_in_advance(now, time);
             return WATCHERS;
         }
         if now < until { 1 } else { WATCHERS }
@@ -155,8 +156,8 @@ impl Pace {
 pub(super) struct Worker {
     /// When it took its last report.
     pub(super) began: Option<Instant>,
-    /// For how many nanoseconds the handlers of this step have run.
-    pub(super) handlers: u64,
+    /// For how many nanoseconds the handlers of this step have run. None if nobody asks for it.
+    pub(super) handlers: Option<u64>,
     /// When it was done with the last report. Nobody knows this during a step.
     pub(super) done: Option<Instant>,
     /// For how many nanoseconds it has found every report almost at once, while it alone waited
@@ -165,12 +166,15 @@ pub(super) struct Worker {
 }
 
 impl Worker {
-    pub(super) fn new() -> Self { Self { began: None, handlers: 0, done: None, busy: 0 } }
+    /// Only a worker that may call on demand needs the time of its handlers.
+    pub(super) fn new(is_timed: bool) -> Self {
+        Self { began: None, handlers: if is_timed { Some(0) } else { None }, done: None, busy: 0 }
+    }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
         self.began = now;
-        self.handlers = 0;
+        self.handlers = self.handlers.map(|_| 0);
         self.done = None;
     }
 
@@ -187,8 +191,8 @@ impl Worker {
 }
 
 /// Add the time of a handler to that of the others in the same step.
-pub(crate) fn note(handlers: &mut u64, start: Instant, end: Instant) {
-    *handlers = handlers.saturating_add(nanos(end, start));
+pub(crate) fn note(handlers: &mut Option<u64>, start: Instant, end: Instant) {
+    if let Some(time) = handlers { *time = time.saturating_add(nanos(end, start)); }
 }
 
 /// Zero if `since` is later. Another thread may have read the clock in between.
@@ -204,7 +208,7 @@ pub(super) fn later(start: Instant, micros: u64) -> Instant {
 /// A worker that has just taken a report.
 #[cfg(test)]
 pub(super) fn awake() -> Worker {
-    let mut worker = Worker::new();
+    let mut worker = Worker::new(false);
     worker.begin(Some(Instant::now()));
     worker
 }
@@ -227,7 +231,7 @@ fn comes_back(pace: &mut Pace, worker: &mut Worker, now: Instant) -> usize {
 /// Workers that may call on demand from `now` on, and one of them, which waits for reports.
 #[cfg(test)]
 pub(super) fn allowed(cpus: usize, workers: usize, now: Instant) -> (Pace, Worker) {
-    let (mut pace, mut worker) = (Pace::new(cpus, workers).unwrap(), Worker::new());
+    let (mut pace, mut worker) = (Pace::new(cpus, workers).unwrap(), Worker::new(true));
     for _ in 0..BUSY_REPORTS {
         assert!(takes(&mut pace, &mut worker, now));
         assert_eq!(comes_back(&mut pace, &mut worker, now), WATCHERS);

@@ -471,7 +471,7 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-        let mut worker = Worker::new();
+        let mut worker = self.worker();
         let mut end = turn_end();
         while self.step_in(&mut worker, &mut input) {
             if worker.done.is_none() { worker.done = Instant::try_now().ok(); }
@@ -496,9 +496,11 @@ impl<'a> Pool<'a> {
         watch.watchers + watch.resting < spare
     }
 
+    fn worker(&self) -> Worker { Worker::new(self.watch.lock().unwrap().pace.is_some()) }
+
     /// Act on one report like a new worker.
     #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_in(&mut Worker::new(), input) }
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_in(&mut self.worker(), input) }
 
     /// Take one report and act on it. False means that this worker is done.
     fn step_in(&self, worker: &mut Worker, input: &mut Input) -> bool {
@@ -1632,7 +1634,7 @@ fn deferred_source_at_last_live_turn_retires_without_invoking_callback() {
     assert_eq!(token, identity::pack(0, identity::EXHAUSTED - 1, true).unwrap());
     let lease = pool.claim(token).unwrap();
     assert!(pool.claim(token).is_none());
-    pool.resume_deferred(lease, &mut input, &mut Worker::new());
+    pool.resume_deferred(lease, &mut input, &mut pool.worker());
     assert_unanswered(&mut client);
     assert!(!called.load(Ordering::Acquire));
     assert!(pool.claim(socket_token).is_none());
@@ -2113,7 +2115,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(&Worker::new(), false)); }
+        for _ in 0..WATCHERS { assert!(pool.join_watch(&pool.worker(), false)); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);
