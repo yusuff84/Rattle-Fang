@@ -3,12 +3,12 @@
 //! When a worker that takes a report calls another one to wait for the next.
 //!
 //! In advance: it always does if nobody else waits. A report then never waits for a
-//! handler while a worker rests. But if handlers are short, most calls only cost thread
+//! handler while a worker rests. But if handlers are fast, most calls only cost thread
 //! switches, because the worker would have been back in time.
 //!
 //! On demand: one worker takes report after report. It calls another one when it falls
-//! behind and a CPU is free. This needs many short steps. The acceptor allows it for a few
-//! milliseconds at a time, and calls a worker when one stays away.
+//! behind and a CPU is free. This needs many reports and fast handlers. The acceptor allows
+//! it for a few milliseconds at a time, and calls a worker when one stays away.
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
@@ -23,28 +23,35 @@ pub(crate) const LOOK_MILLIS: u64 = 1;
 /// It allows them to do so for this long. If it is late, they call in advance.
 const LEASE_MILLIS: u64 = 4;
 /// It counts the reports of this time, and allows calls on demand if there are enough.
-const COUNT_MILLIS: u64 = 10;
+const COUNT_MICROS: u64 = 10_000;
 const BUSY_REPORTS: u32 = 20;
-/// After a step this long the workers call in advance for `ADVANCE_FACTOR` times as long.
-/// Then at most one request in 256 waits for a long step: if long steps take the share `s`
-/// of the time, the workers call on demand during `1 - 64 * s` of it.
-const LONG_MICROS: u128 = 200;
-const ADVANCE_FACTOR: u64 = 64;
-/// Longer steps count as this one.
-const MAX_LONG_MICROS: u128 = 16_000;
+/// After a handler this slow the workers call in advance for `SLOW_FACTOR` times as long.
+/// So at most one request in 1024 waits for such a handler: if they take the share `s` of
+/// the time, the workers call on demand during `1 - 256 * s` of it.
+const SLOW_MICROS: u64 = 20;
+const SLOW_FACTOR: u64 = 256;
+/// The same for a whole step. The kernel sends the response in this time and may let other
+/// threads run, so many steps with a fast handler are longer than `SLOW_MICROS`.
+const LONG_MICROS: u64 = 200;
+const LONG_FACTOR: u64 = 64;
+/// The workers call in advance for at most this long after one step.
+const MAX_ADVANCE_MICROS: u64 = 1_000_000;
 /// While a worker has been away for this long, the others call in advance.
 const AWAY_MICROS: u64 = 500;
 /// After this time they no longer wait for its return, so a stream does not slow down the server.
-const GONE_MILLIS: u64 = 1_000;
+const GONE_MICROS: u64 = 1_000_000;
 /// A worker that had no rest for this long has more to do than it can.
 const BEHIND_MICROS: u64 = 100;
+/// If no CPU was free for this long either, calls on demand are of no use: the CPUs are
+/// busy anyway, or they are not because handlers wait.
+const STUCK_MICROS: u64 = 1_000;
 
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
     cpus: usize,
     /// The workers call on demand until then.
     on_demand_until: Option<Instant>,
-    /// They have to call in advance until then, because a step was long.
+    /// They have to call in advance until then.
     in_advance_until: Option<Instant>,
     /// Reports that waiting workers have taken since `counted`.
     taken: u32,
@@ -71,16 +78,27 @@ impl Pace {
         self.taken = self.taken.saturating_add(1);
         self.note(worker, worker.began);
         if !is_last { return false; }
-        if !self.is_on_demand(worker.began) { return true; }
-        if !self.is_behind(worker) { return false; }
-        // The called worker needs time to wake up and help.
-        worker.busy_since = worker.began;
+        let (Some(now), Some(since)) = (worker.began, worker.busy_since) else { return true };
+        if !self.is_on_demand(now) { return true; }
+        let busy = micros(now, since);
+        if busy < BEHIND_MICROS { return false; }
+        if self.active.saturating_sub(self.away) < self.cpus {
+            // The called worker needs time to wake up and help.
+            worker.busy_since = Some(now);
+            return true;
+        }
+        if busy < STUCK_MICROS { return false; }
+        self.call_in_advance(now, busy, LONG_FACTOR);
         true
     }
 
     /// A worker comes back.
     pub(super) fn end_step(&mut self, worker: &mut Worker) {
-        if let (Some(began), Some(ended)) = (worker.began, worker.ended) { self.learn(ended, passed(ended, began)); }
+        if let (Some(began), Some(handled), Some(ended)) = (worker.began, worker.handled, worker.ended) {
+            let (handler, step) = (micros(handled, began), micros(ended, began));
+            if handler >= SLOW_MICROS { self.call_in_advance(ended, handler, SLOW_FACTOR); }
+            if step >= LONG_MICROS { self.call_in_advance(ended, step, LONG_FACTOR); }
+        }
         // It may find the next report at once.
         self.note(worker, worker.ended);
     }
@@ -89,7 +107,9 @@ impl Pace {
     pub(super) fn wait(&mut self, worker: &mut Worker) { self.note(worker, None); }
 
     /// How many workers may wait for reports when this one comes back.
-    pub(super) fn places(&self, worker: &Worker) -> usize { if self.is_on_demand(worker.ended) { 1 } else { WATCHERS } }
+    pub(super) fn places(&self, worker: &Worker) -> usize {
+        if worker.ended.map_or(false, |now| self.is_on_demand(now)) { 1 } else { WATCHERS }
+    }
 
     /// The acceptor comes back. Returns whether the workers may call on demand until the
     /// next time. If not, somebody has to wait for reports from now on.
@@ -98,12 +118,12 @@ impl Pace {
         self.away = 0;
         for step in &self.steps {
             let Some(began) = step else { continue };
-            let time = passed(now, *began);
-            if time < Duration::from_micros(AWAY_MICROS) { continue; }
+            let time = micros(now, *began);
+            if time < AWAY_MICROS { continue; }
             self.away += 1;
-            is_away = is_away || time < Duration::from_millis(GONE_MILLIS);
+            is_away = is_away || time < GONE_MICROS;
         }
-        if self.counted.map_or(true, |since| passed(now, since) >= Duration::from_millis(COUNT_MILLIS)) {
+        if self.counted.map_or(true, |since| micros(now, since) >= COUNT_MICROS) {
             self.is_busy = self.taken >= BUSY_REPORTS;
             self.taken = 0;
             self.counted = Some(now);
@@ -113,28 +133,15 @@ impl Pace {
         is_allowed
     }
 
-    fn is_on_demand(&self, now: Option<Instant>) -> bool {
-        match (self.on_demand_until, now) {
-            (Some(until), Some(now)) => now < until,
-            _ => false,
-        }
-    }
+    fn is_on_demand(&self, now: Instant) -> bool { self.on_demand_until.map_or(false, |until| now < until) }
 
-    /// A step has taken this long.
-    fn learn(&mut self, now: Instant, spent: Duration) {
-        let micros = spent.as_micros();
-        if micros < LONG_MICROS { return; }
+    /// End the calls on demand for `factor` times `micros`.
+    fn call_in_advance(&mut self, now: Instant, micros: u64, factor: u64) {
         self.on_demand_until = None;
-        let time = Duration::from_micros(micros.min(MAX_LONG_MICROS) as u64 * ADVANCE_FACTOR);
-        let Some(until) = now.checked_add(time) else { return };
-        // A long step does not end the time after a longer one.
+        let time = micros.saturating_mul(factor).min(MAX_ADVANCE_MICROS);
+        let Some(until) = now.checked_add(Duration::from_micros(time)) else { return };
+        // This does not end an earlier time that lasts longer.
         if self.in_advance_until.map_or(true, |last| last < until) { self.in_advance_until = Some(until); }
-    }
-
-    /// Whether a worker needs help that a free CPU can give.
-    fn is_behind(&self, worker: &Worker) -> bool {
-        let (Some(now), Some(since)) = (worker.began, worker.busy_since) else { return true };
-        passed(now, since) >= Duration::from_micros(BEHIND_MICROS) && self.active.saturating_sub(self.away) < self.cpus
     }
 
     fn note(&mut self, worker: &mut Worker, began: Option<Instant>) {
@@ -156,13 +163,15 @@ pub(super) struct Worker {
     /// Its place in the list of steps.
     place: Option<usize>,
     pub(super) began: Option<Instant>,
+    /// When the last handler of the step was done. Without one, when the step began.
+    pub(super) handled: Option<Instant>,
     ended: Option<Instant>,
     /// Since then the worker has found every report almost at once.
     busy_since: Option<Instant>,
 }
 
 impl Worker {
-    pub(super) fn new() -> Self { Self { place: None, began: None, ended: None, busy_since: None } }
+    pub(super) fn new() -> Self { Self { place: None, began: None, handled: None, ended: None, busy_since: None } }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
@@ -174,6 +183,7 @@ impl Worker {
         };
         if has_rested { self.busy_since = now; }
         self.began = now;
+        self.handled = now;
     }
 
     /// The worker has acted on its report.
@@ -182,6 +192,8 @@ impl Worker {
 
 /// Zero if `since` is later. Another thread may have read the clock in between.
 fn passed(now: Instant, since: Instant) -> Duration { now.checked_duration_since(since).unwrap_or(Duration::ZERO) }
+
+fn micros(now: Instant, since: Instant) -> u64 { passed(now, since).as_micros() as u64 }
 
 #[cfg(test)]
 pub(super) fn later(start: Instant, micros: u64) -> Instant { start.checked_add(Duration::from_micros(micros)).unwrap() }
@@ -246,11 +258,13 @@ fn workers_call_on_demand_only_with_many_reports_and_an_acceptor() {
 }
 
 #[test]
-fn a_long_step_ends_calls_on_demand_for_a_bounded_time() {
+fn a_slow_handler_or_a_long_step_ends_calls_on_demand_for_a_bounded_time() {
     let now = Instant::now();
-    for (step, time) in [(200, 12_800), (16_000, 1_024_000), (60_000_000, 1_024_000)] {
+    for (handler, step, time) in [(20, 20, 5_120), (20, 199, 5_120), (3_906, 3_906, 999_936), (0, 200, 12_800),
+        (51, 200, 13_056), (20, 1_000, 64_000), (0, 15_624, 999_936), (0, 60_000_000, 1_000_000)] {
         let (mut pace, mut worker) = allowed(1, now);
         assert!(!takes(&mut pace, &mut worker, now));
+        worker.handled = Some(later(now, handler));
         let end = later(now, step);
         comes_back(&mut pace, &mut worker, end);
         assert_eq!(pace.places(&worker), WATCHERS);
@@ -262,6 +276,7 @@ fn a_long_step_ends_calls_on_demand_for_a_bounded_time() {
     }
     let (mut pace, mut worker) = allowed(1, now);
     assert!(!takes(&mut pace, &mut worker, now));
+    worker.handled = Some(later(now, 19));
     comes_back(&mut pace, &mut worker, later(now, 199));
     assert_eq!(pace.places(&worker), 1);
     // A long step does not bring the end of the time after a longer one forward.
@@ -321,6 +336,28 @@ fn a_worker_calls_for_help_only_when_it_is_behind_and_a_cpu_is_free() {
         }
         pace.wait(&mut worker);
         assert_eq!(pace.active as u64, away + others);
+    }
+}
+
+#[test]
+fn a_worker_without_rest_and_without_a_free_cpu_ends_calls_on_demand() {
+    let now = Instant::now();
+    for cpus in [1, 2] {
+        let (mut pace, mut worker) = allowed(cpus, now);
+        // Every other CPU has a worker.
+        for _ in 1..cpus {
+            let mut other = Worker::new();
+            other.begin(Some(now));
+            pace.begin_step(&mut other, false);
+        }
+        for step in 0..=50 {
+            let start = later(now, step * 20);
+            assert_eq!(takes(&mut pace, &mut worker, start), step == 50);
+            comes_back(&mut pace, &mut worker, later(start, 15));
+        }
+        assert_eq!(pace.places(&worker), WATCHERS);
+        let until = later(now, 1_000 + 64_000);
+        assert!(pace.in_advance_until == Some(until));
     }
 }
 

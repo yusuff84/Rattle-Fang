@@ -405,9 +405,9 @@ impl<'a> Pool<'a> {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
                     if lease.connection.deferred.is_some() {
-                        if token & DEFERRED_TOKEN != 0 { self.resume_deferred(lease, input); }
+                        if token & DEFERRED_TOKEN != 0 { self.resume_deferred(lease, input, &mut worker.handled); }
                         else { self.release(lease); }
-                    } else { self.serve(lease, input); }
+                    } else { self.serve(lease, input, &mut worker.handled); }
                 }
             }
             Ok(None) => (),
@@ -574,8 +574,9 @@ impl<'a> Pool<'a> {
         self.finish(Lease { index, turn, connection });
     }
 
-    fn serve(&self, mut lease: Lease, input: &mut Input) {
-        if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }
+    /// `handled` tells when the last handler was done. Without one it stays as it is.
+    fn serve(&self, mut lease: Lease, input: &mut Input, handled: &mut Option<Instant>) {
+        if lease.connection.session.is_some() { return self.serve_websocket(lease, input, handled); }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
@@ -596,16 +597,16 @@ impl<'a> Pool<'a> {
             let Ok(now) = Instant::try_now() else { return self.finish(lease) };
             lease.connection.since = now;
         }
-        self.exchange(lease, input);
+        self.exchange(lease, input, handled);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange(&self, lease: Lease, input: &mut Input) {
-        self.exchange_from(lease, input, false);
+    fn exchange(&self, lease: Lease, input: &mut Input, handled: &mut Option<Instant>) {
+        self.exchange_from(lease, input, false, handled);
     }
 
-    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
+    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool, handled: &mut Option<Instant>) {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
@@ -613,7 +614,7 @@ impl<'a> Pool<'a> {
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
-                self.defer_limit != 0, Some(&self.open));
+                self.defer_limit != 0, Some(&self.open), handled);
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
@@ -621,7 +622,7 @@ impl<'a> Pool<'a> {
                 Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
                 Next::Upgrade(head, handler) => {
                     lease.connection.served = served + 1;
-                    return self.upgrade(lease, input, head, handler);
+                    return self.upgrade(lease, input, head, handler, handled);
                 }
                 Next::Deferred(reply) => return self.suspend(lease, input, reply),
             }
@@ -691,7 +692,7 @@ impl<'a> Pool<'a> {
         }
     }
 
-    fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {
+    fn resume_deferred(&self, mut lease: Lease, input: &mut Input, handled: &mut Option<Instant>) {
         let turn = identity::advance(lease.turn);
         // Refuse before consuming the callback or reporting a resumed wait.
         // release removes the still-owned wait and returns its charge once.
@@ -713,6 +714,7 @@ impl<'a> Pool<'a> {
         let Some((wire, reuse, may_close)) = active.finish(now, self.config.response_body_limit, || self.may_continue())
             else { return self.release(lease); };
         let Ok(start) = Instant::try_now() else { return self.release(lease); };
+        *handled = Some(start);
         let Some(reuse) = write_response(&mut lease.connection.stream, &wire, reuse,
             || remaining(start, self.config.write_timeout, self.config.write_timeout))
             else { return self.finish(lease); };
@@ -730,13 +732,13 @@ impl<'a> Pool<'a> {
             lease.connection.since = now;
             self.park(lease);
         } else {
-            self.exchange_from(lease, input, true);
+            self.exchange_from(lease, input, true, handled);
         }
     }
 
     /// Commit the upgrade only after a bounded session slot is reserved. The
     /// active lease remains the sole owner of the socket and unread HTTP bytes.
-    fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler) {
+    fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler, handled: &mut Option<Instant>) {
         let Ok(start) = Instant::try_now() else { return self.finish(lease); };
         let Some(permit) = self.reserve_upgrade() else {
             if let Some(wire) = crate::protocol::application_error(crate::protocol::Version::V11,
@@ -760,17 +762,19 @@ impl<'a> Pool<'a> {
                 return self.release(lease);
             }
         }
-        self.serve_websocket(lease, input);
+        self.serve_websocket(lease, input, handled);
     }
 
-    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {
+    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, handled: &mut Option<Instant>) {
         let connection = &mut lease.connection;
         let Some(session) = &mut connection.session else { return self.release(lease); };
         if !self.may_continue() {
             session.session.abort(&connection.stream, &WebSocketError::Stopped);
             return self.release(lease);
         }
-        match session.session.drive(&connection.stream, &mut input.bytes, self.config) {
+        let outcome = session.session.drive(&connection.stream, &mut input.bytes, self.config);
+        *handled = Instant::try_now().ok();
+        match outcome {
             Ok(SessionOutcome::Park) => self.park(lease),
             Ok(SessionOutcome::Closed) => self.release(lease),
             Err(error) => {
@@ -1298,7 +1302,7 @@ fn deferred_source_at_last_live_turn_retires_without_invoking_callback() {
     assert_eq!(token, identity::pack(0, identity::EXHAUSTED - 1, true).unwrap());
     let lease = pool.claim(token).unwrap();
     assert!(pool.claim(token).is_none());
-    pool.resume_deferred(lease, &mut input);
+    pool.resume_deferred(lease, &mut input, &mut None);
     assert_unanswered(&mut client);
     assert!(!called.load(Ordering::Acquire));
     assert!(pool.claim(socket_token).is_none());
@@ -1502,7 +1506,7 @@ fn a_request_that_arrives_while_a_worker_owns_the_connection_is_reported_again()
     assert_eq!(pool.readiness.look().unwrap(), None);
     pool.park(lease);
     let again = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 });
+    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 }, &mut None);
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -1528,7 +1532,7 @@ fn requests_behind_a_full_buffer_are_served() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     for count in [32, 8] {
         let token = pool.readiness.look().unwrap().unwrap();
-        pool.serve(pool.claim(token).unwrap(), &mut input);
+        pool.serve(pool.claim(token).unwrap(), &mut input, &mut None);
         for _ in 0..count {
             let mut wire = vec![0; KEPT_RESPONSE.len()];
             client.read_exact(&mut wire).unwrap();
@@ -1566,7 +1570,7 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     client.write_all(KEPT_REQUEST).unwrap();
     let token = pool.readiness.wait().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input);
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut None);
     client.write_all(KEPT_REQUEST).unwrap();
     // Closing with an unread response resets the connection behind the request.
     assert!(readiness::is_readable(&client));
@@ -1574,13 +1578,13 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     await_end(&pool);
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input);
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut None);
     // No sweep runs here, so only a report can free the slot.
     let start = Instant::now();
     while !pool.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5), "the slot stayed in use");
         match pool.readiness.look().unwrap() {
-            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); },
+            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input, &mut None); },
             None => thread::sleep(Duration::from_millis(1)),
         }
     }
@@ -1603,14 +1607,14 @@ fn a_close_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input);
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut None);
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
     assert!(!pool.is_empty());
     // One report covered the request and the close, so the close needs another one.
     let token = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input);
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut None);
     assert!(pool.is_empty());
 }
 

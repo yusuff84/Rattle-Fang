@@ -14,7 +14,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        control: [none, no-lease, no-threshold, one-place, no-long-step, every-step, no-cap, shorter-wins, no-away, stream-is-away, keeps-step, never-rests, no-help, no-free-cpu, away-runs, stays-active, ask-again, no-rest, no-call, no-end, no-close, stop-only, busy-acceptor, long-stay]
+        controls:
+          - none stream-is-away no-time-buffered long-stay
+          - no-lease keeps-step no-time-stream
+          - no-threshold never-rests no-time-deferred
+          - one-place no-help no-time-socket
+          - no-slow-handler no-free-cpu time-not-kept
+          - every-handler away-runs time-after-send
+          - no-long-step stays-active no-call
+          - every-step ask-again no-end
+          - no-cap no-rest no-close
+          - shorter-wins never-stuck stop-only
+          - no-away stuck-no-time busy-acceptor
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -30,15 +41,20 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Check that a test rejects the mistake
+      - name: Check that a test rejects each mistake
         env:
-          CONTROL: ${{ matrix.control }}
+          CONTROLS: ${{ matrix.controls }}
         run: |
-          python3 -I .github/side/control5.py "$CONTROL"
-          git diff -- src
-          set +e
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
-          status=$?
-          set -e
-          grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
-          python3 -I .github/side/control5.py "$CONTROL" "$status" "$RUNNER_TEMP/log"
+          failed=0
+          for control in $CONTROLS; do
+            git checkout -q -- src
+            python3 -I .github/side/control6.py "$control"
+            git diff -- src
+            set +e
+            bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+            status=$?
+            set -e
+            grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
+            python3 -I .github/side/control6.py "$control" "$status" "$RUNNER_TEMP/log" || failed=1
+          done
+          exit "$failed"
