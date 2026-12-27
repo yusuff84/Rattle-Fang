@@ -56,6 +56,8 @@ const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 /// A worker that calls on demand and has found so many reports without a rest takes many of them from
 /// the kernel at once.
 const LONG_STREAK: u32 = 8;
+/// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
+const MANY_WAITING: usize = 4;
 
 /// Which worker looks for reports now and then while the workers call on demand.
 #[derive(PartialEq)]
@@ -97,6 +99,8 @@ struct Ready {
 impl Ready {
     fn new() -> Self { Self { reports: [0; MANY_REPORTS], next: 0, end: 0 } }
 
+    fn count(&self) -> usize { self.end - self.next }
+
     fn take(&mut self) -> Option<u64> {
         if self.next == self.end { return None; }
         self.next += 1;
@@ -134,7 +138,7 @@ pub(super) struct Pace {
     /// for reports, even if it only looks for them.
     is_wanted: bool,
     patrol: Patrol,
-    /// Counts the patrols, and the workers that have come back since the last one began.
+    /// Counts the patrols, and the workers that have been active since the last one began and do not rest.
     round: u32,
     active: usize,
 }
@@ -156,6 +160,7 @@ impl Pace {
     fn take(&mut self, worker: &mut OnDemand, watchers: usize, resting: usize) -> Need {
         let now = worker.now;
         if worker.stands_in.is_none() { self.departures = self.departures.wrapping_add(1); }
+        self.activate(worker);
         self.count(now);
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
@@ -165,6 +170,7 @@ impl Pace {
         if has_no_rest || watchers == 0 && !is_on_demand { self.overlaps = self.overlaps.saturating_add(1); }
         if resting == 0 { return Need::Nothing; }
         if !is_on_demand { return in_advance(watchers); }
+        if watchers == 0 && self.active < self.cpus && self.ready.count() >= MANY_WAITING { return Need::Watcher; }
         if self.patrol != Patrol::Nobody { return Need::Nothing; }
         self.patrol = Patrol::Called;
         Need::Patrol
@@ -185,13 +191,17 @@ impl Pace {
         self.next_count = now.saturating_add(COUNT_NANOS);
     }
 
+    /// Count a worker that needs a CPU, once in each round.
+    fn activate(&mut self, worker: &mut OnDemand) {
+        if worker.round == Some(self.round) { return; }
+        worker.round = Some(self.round);
+        self.active += 1;
+    }
+
     /// A worker has come back for a report, or looks for one while it rests.
     fn come_back(&mut self, worker: &mut OnDemand) {
         if worker.only_looks { return; }
-        if worker.round != Some(self.round) {
-            worker.round = Some(self.round);
-            self.active += 1;
-        }
+        self.activate(worker);
         // In advance, each of these connections would have woken another worker.
         self.overlaps = self.overlaps.saturating_add(worker.more);
         worker.more = 0;
@@ -222,6 +232,7 @@ impl Pace {
     fn rest(&mut self, worker: &mut OnDemand, watchers: usize) -> Rest {
         worker.only_looks = false;
         worker.streak = 0;
+        if mem::take(&mut worker.round) == Some(self.round) { self.active = self.active.saturating_sub(1); }
         if self.patrol == Patrol::Resting { return Rest::UntilCall; }
         let is_on_demand = self.is_on_demand(worker.now);
         self.patrol = if is_on_demand { Patrol::Resting } else { Patrol::Nobody };
@@ -369,7 +380,7 @@ pub(super) struct OnDemand {
     /// that worker until the next departure.
     seen: Option<u32>,
     stands_in: Option<u32>,
-    /// The last patrol in which it has come back.
+    /// The last patrol in which it has been active. None while it rests.
     round: Option<u32>,
 }
 
@@ -585,6 +596,8 @@ pub(super) fn busy(cpus: usize, now: u64) -> Pace {
         assert_eq!(comes_back(&mut pace, &mut worker, start), WATCHERS);
     }
     pace.count(now);
+    // The worker of this function is gone.
+    pace.active = 0;
     pace
 }
 
@@ -601,8 +614,8 @@ pub(super) fn always_busy(cpus: usize) -> Pace {
 
 /// The same, but it seems as if a resting worker looked for reports already. So nobody does.
 #[cfg(test)]
-pub(super) fn unpatrolled() -> Pace {
-    let mut pace = always_busy(1);
+pub(super) fn unpatrolled(cpus: usize) -> Pace {
+    let mut pace = always_busy(cpus);
     pace.patrol = Patrol::Resting;
     pace
 }
@@ -819,9 +832,10 @@ fn one_resting_worker_looks_for_reports_while_the_workers_call_on_demand() {
 #[test]
 fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
     let now = START;
-    // The number of CPUs, how many others have come back since it began to rest, and whether it looks.
-    for (cpus, count, is_needed) in [(1, 0, true), (1, 1, false), (2, 1, true), (2, 2, false), (3, 2, true),
-        (3, 3, false)] {
+    // The number of CPUs, how many others have come back since it began to rest, how many of them rest too, and
+    // whether it looks.
+    for (cpus, count, done, is_needed) in [(1, 0, 0, true), (1, 1, 0, false), (1, 1, 1, true), (2, 1, 0, true),
+        (2, 2, 0, false), (2, 2, 1, true), (3, 2, 0, true), (3, 3, 0, false), (3, 3, 1, true)] {
         let (mut pace, mut one) = (busy(cpus, now), worker());
         let mut others = [worker(), worker(), worker()];
         // Those who came back earlier do not count.
@@ -833,11 +847,12 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
             for _ in 0..2 { comes_back(&mut pace, other, after(now, 100)); }
         }
         let end = after(now, 150);
-        assert_eq!((cpus, count, looks(&mut pace, &mut one, end, false)), (cpus, count, is_needed));
+        for other in &mut others[..done] { rests(&mut pace, other, end, 1); }
+        assert_eq!((cpus, count, done, looks(&mut pace, &mut one, end, false)), (cpus, count, done, is_needed));
         // It takes a report that is ready, but does not wait for one. After it has rested again, it may.
-        assert_eq!((cpus, count, pace.places(&mut one)), (cpus, count, 0));
+        assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 0));
         rests(&mut pace, &mut one, end, 1);
-        assert_eq!((cpus, count, pace.places(&mut one)), (cpus, count, 1));
+        assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 1));
     }
     // If the workers call in advance again, or if there is no clock, it may wait too.
     for (time, places) in [(after(now, 9_999), 0), (after(now, 10_000), WATCHERS), (0, WATCHERS)] {
@@ -846,6 +861,52 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         assert!(looks(&mut pace, &mut one, time, false));
         assert_eq!(pace.places(&mut one), places);
     }
+}
+
+#[test]
+fn a_worker_calls_another_if_many_reports_wait_and_a_cpu_may_be_free() {
+    let now = START;
+    // The number of CPUs, how many others have come back since the last patrol began, how many of them rest
+    // again, and how many reports wait.
+    for (cpus, count, done, waiting, is_called) in [(1, 0, 0, 16, false), (2, 0, 0, 3, false), (2, 0, 0, 4, true),
+        (2, 1, 0, 16, false), (2, 1, 1, 4, true), (3, 1, 0, 4, true), (3, 2, 0, 16, false), (3, 2, 1, 4, true)] {
+        let (mut pace, mut one, mut others) = (busy(cpus, now), worker(), [worker(), worker()]);
+        for other in &mut others { comes_back(&mut pace, other, now); }
+        rests(&mut pace, &mut worker(), now, 1);
+        // Each of them counts once.
+        for other in &mut others[..count] {
+            for _ in 0..2 { comes_back(&mut pace, other, now); }
+        }
+        // It can be woken for nothing and rest again.
+        for other in &mut others[..done] {
+            for _ in 0..2 { assert_eq!(rests(&mut pace, other, now, 1), Rest::UntilCall); }
+        }
+        comes_back(&mut pace, &mut one, now);
+        pace.ready.end = waiting;
+        let need = if is_called { Need::Watcher } else { Need::Nothing };
+        assert_eq!((cpus, count, done, waiting, takes(&mut pace, &mut one, now)), (cpus, count, done, waiting, need));
+    }
+    // Nobody rests, or somebody waits already.
+    for (watchers, resting) in [(0, 0), (1, 1)] {
+        let mut pace = busy(2, now);
+        rests(&mut pace, &mut worker(), now, 1);
+        pace.ready.end = 16;
+        let need = takes_beside(&mut pace, &mut worker(), now, watchers, resting);
+        assert_eq!((watchers, resting, need), (watchers, resting, Need::Nothing));
+    }
+}
+
+#[test]
+fn a_worker_that_has_been_called_counts_as_soon_as_it_takes_a_report() {
+    let now = START;
+    let (mut pace, mut one, mut other) = (busy(2, now), worker(), worker());
+    rests(&mut pace, &mut worker(), now, 1);
+    comes_back(&mut pace, &mut one, now);
+    pace.ready.end = 16;
+    assert_eq!(takes(&mut pace, &mut one, now), Need::Watcher);
+    assert_eq!(takes(&mut pace, &mut other, now), Need::Nothing);
+    comes_back(&mut pace, &mut one, after(now, 10));
+    assert_eq!(takes(&mut pace, &mut one, after(now, 10)), Need::Nothing);
 }
 
 #[test]

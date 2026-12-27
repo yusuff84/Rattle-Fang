@@ -1270,6 +1270,35 @@ fn a_worker_that_is_called_finds_a_report_that_has_left_the_kernel() {
 }
 
 #[test]
+fn a_worker_calls_another_one_while_many_reports_wait() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for (count, is_called) in [(4, false), (5, true)] {
+        let mut pool = Pool::new(count, Service::Fixed, &config, &stop, 1).unwrap();
+        on_demand(&mut pool);
+        let pool = &pool;
+        assert!(joins(pool, &mut OnDemand::new(pool.epoch)));
+        thread::scope(|scope| {
+            scope.spawn(|| pool.work(0));
+            wait_until("the rest of the worker", || resting(pool) == 1);
+            {
+                // From now on nobody waits, and two workers can run at the same time.
+                let mut watch = pool.watch.lock().unwrap();
+                watch.watchers = 0;
+                watch.pace = Some(pace::unpatrolled(2));
+            }
+            let mut clients = admit_ready(pool, &listener, count);
+            // This worker takes the first report and does not come back.
+            assert!(matches!(pool.next_report(&mut OnDemand::tireless(pool.epoch)), Ok(Some(_))));
+            if is_called { for client in &mut clients[1..] { assert_answered(client); } }
+            assert_eq!((count, resting(pool)), (count, if is_called { 0 } else { 1 }));
+            pool.close();
+        });
+    }
+}
+
+#[test]
 fn a_new_worker_answers_a_request_whose_report_another_one_has_taken() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
@@ -1356,7 +1385,7 @@ fn only_several_workers_of_a_server_on_few_cpus_may_call_on_demand() {
 /// Let two workers call each other on demand until a surprise. Every kind of request has been fast. No
 /// resting worker looks for reports, so a worker calls the other one only before slow work.
 fn on_demand(pool: &mut Pool<'_>) {
-    pool.watch.lock().unwrap().pace = Some(pace::unpatrolled());
+    pool.watch.lock().unwrap().pace = Some(pace::unpatrolled(1));
     pool.habits = Some(Habits::fast());
 }
 
