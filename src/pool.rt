@@ -381,20 +381,19 @@ impl<'a> Pool<'a> {
     /// A handler has run until now. The next request of its kind may take as long.
     fn learn(&self, run: Run, now: Instant) {
         let Some(habits) = &self.habits else { return };
-        let time = pace::nanos(now, run.start);
-        match (pace::is_slow(time), run.is_covered) {
+        match (pace::is_slow(pace::nanos(now, run.start)), run.is_covered) {
             (false, true) => habits.forget(run.kind),
-            (true, false) => if self.surprise(run.start, now) { habits.remember(run.kind, time); },
+            (true, false) => habits.remember(run.kind, self.surprise(run.start, now)),
             // A slow one stays as it is. The other worker may have delayed it.
             _ => (),
         }
     }
 
-    /// Nobody has expected this time. Returns whether requests may have waited.
-    fn surprise(&self, start: Instant, end: Instant) -> bool {
+    /// Nobody has expected this time. Returns how much of it counts, because requests may have waited.
+    fn surprise(&self, start: Instant, end: Instant) -> u64 {
         let mut watch = self.watch.lock().unwrap();
         let is_unwatched = watch.is_unwatched();
-        let Some(pace) = &mut watch.pace else { return false };
+        let Some(pace) = &mut watch.pace else { return 0 };
         pace.surprise(pace::nanos(start, self.epoch), pace::nanos(end, self.epoch), is_unwatched)
     }
 

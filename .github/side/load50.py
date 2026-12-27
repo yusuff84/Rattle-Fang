@@ -6,13 +6,13 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 BINARIES, REPETITIONS, RUNNER = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "copy", "full", "axum"]
+PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "full", "help", "hbroad", "axum"]
 PLACES["three"] = PLACES["one"][::-1]
 SECONDS = 3
 # The place and the share of the highest rate that the first server has reached there, at 64 connections with 64 requests each.
-RATES = [("split", 0.5), ("split", 0.65), ("split", 0.8), ("split", 0.9), ("three", 0.6), ("three", 0.8)]
+RATES = [("split", 0.5), ("split", 0.8), ("split", 0.9), ("three", 0.6), ("three", 0.8)]
 # The place and the number of connections that always have one request on its way.
-LOOPS = [("split", 4), ("split", 8), ("split", 12), ("split", 16), ("split", 24), ("split", 32), ("three", 8), ("three", 16), ("three", 32)]
+LOOPS = [("split", 4), ("split", 8), ("split", 16), ("split", 32), ("three", 8), ("three", 32)]
 
 
 def sample(name, place, arguments, warm, count):

@@ -221,16 +221,16 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 
 #### Calls on demand
 
-If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy on few CPUs, it therefore lets one worker take report after report. If nobody else waits for reports, this worker calls a resting one only before work that may take long:
+If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy on few CPUs, it therefore lets a worker take report after report. If nobody waits for reports, the worker calls a resting one only before work that may take long:
 
 - **It has to wait for the client:** a part of the request is still missing, the request is longer than 1 KiB, or the socket cannot take the whole response at once.
 - **It runs code of the application that may be slow:** a handler that reads its own request body, a stream producer, the continuation of a deferred response and every step of a WebSocket session may always be slow. Any other handler may be slow if it has been slow for this method and path before.
 
-A handler that takes 10 microseconds or more is slow. For each method and path the server counts how many more slow requests it expects. The count starts at one, and every fast request that comes while it is not zero reduces it. A slow request that was not expected is a surprise if nobody waited for reports meanwhile although a worker rested, because other requests may have waited then. It sets the count to the square of its duration in units of 10 microseconds, for example to 10,000 after 1 ms, and to 65,535 at most. The server has 1,024 counts, so a few paths can share one.
+A handler that takes 10 microseconds or more is slow. For each method and path the server counts how many more slow requests it expects. The count starts at one, and every fast request that comes while it is not zero reduces it. A slow request that was not expected is a surprise if nobody waits for reports at its end although a worker rests, because other requests may have waited then. They have waited only since a worker last took a report, so only this time counts, and less than 10 microseconds is no surprise. The surprise sets the count to the square of this time in units of 10 microseconds, for example to 10,000 after 1 ms, and to 65,535 at most. The server has 1,024 counts, so a few paths can share one.
 
 Meanwhile one of the resting workers looks after the others, every millisecond on one CPU, every 500 microseconds on two and every 333 microseconds on three:
 
-- **Nobody waits for reports:** if this has been so for 200 microseconds, it is a surprise too, and this worker waits for reports from now on.
+- **Nobody waits for reports:** if this has been so for 200 microseconds, it is a surprise too, and this worker waits for reports from now on. A request that has begun before and turns out to be slow then counts with its whole duration.
 - **A worker is late:** the one that waits for reports may have been woken on a CPU where another program runs, although another CPU is free. If fewer workers have come back for reports in this time than there are CPUs, the resting one takes a report that is ready. It goes on with the next ones until the late worker takes one, and another resting worker looks after them.
 
 Workers call each other on demand only while all of these conditions hold. Otherwise they call in advance:
@@ -239,7 +239,7 @@ Workers call each other on demand only while all of these conditions hold. Other
 - **Many calls to save:** at least 20 reports in the last count of about 10 ms came while a worker acted on another one. A worker counts a report if it finds it as soon as it comes back, or if it has to call a resting worker in advance. A new connection that it accepts right after another one is like such a report. Calls before slow work do not count, because they are always necessary.
 - **No recent surprise:** the workers call in advance for 100 microseconds after a surprise of 10 microseconds. This time grows with the square of the duration, to one second after 1 ms and to four seconds at most. It is four times as long if calls on demand have not lasted as long as they were off before.
 
-A worker that has found eight reports in a row almost as soon as it came back takes up to 16 from the kernel at once if nobody else waits for reports. This saves most of these system calls under full load. Every worker that comes back, is called or looks after the others takes the oldest of these reports first, so the order does not change and no report depends on the worker that has taken it from the kernel.
+A worker that has found eight reports in a row almost as soon as it came back takes up to 16 from the kernel at once if nobody else waits for reports. This saves most of these system calls under full load. Every worker that comes back, is called or looks after the others takes the oldest of these reports first, so none of them depends on the worker that has taken them from the kernel. Only a worker that asks the kernel at the same moment can start a newer request before them.
 
 A request can thus wait for a handler or a destructor of the application that is unexpectedly slow although a worker rests, usually for less than 2 ms on one CPU and less than 1 ms on two. The operating system can hold up any of the workers, so this is no strict bound. Requests that arrive together also wait for each other's short steps.
 
