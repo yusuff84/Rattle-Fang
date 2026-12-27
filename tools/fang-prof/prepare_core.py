@@ -247,7 +247,7 @@ DEFERRED_PUBLISH_OLD = (
 )
 DEFERRED_PUBLISH_NEW = (
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
-    "            self.expect(&lease.connection);\n"
+    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);"
 )
 DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
@@ -263,7 +263,7 @@ DEFERRED_COMPLETION_PUBLISH = (
     "                    pending.profile_wait = Some(wait);\n"
     "                }\n"
     "            }\n"
-    "            self.expect(&lease.connection);\n"
+    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);\n"
     "            crate::profile_meter::note_deferred_publication();"
 )
