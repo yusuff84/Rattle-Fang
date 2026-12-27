@@ -206,7 +206,9 @@ fn a_listener_tells_how_many_connections_wait() {
     while clients.len() < 2 {
         clients.push(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
         // The last packet of a handshake can arrive after the client has gone on.
-        while count_waiting(&listener) != Some(clients.len()) { assert!(start.elapsed() < std::time::Duration::from_secs(5)); }
+        while count_waiting(&listener) != Some(clients.len()) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        }
     }
     let _accepted = listener.accept().unwrap();
     assert_eq!(count_waiting(&listener), Some(1));

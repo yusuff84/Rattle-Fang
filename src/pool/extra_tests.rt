@@ -390,7 +390,8 @@ fn an_answered_connection_closes_in_time_while_no_slot_is_due() {
 }
 
 /// A pool whose workers accept from a listener that this thread can reach too.
-fn sharing<'a>(slots: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool) -> (Pool<'a>, Arc<TcpListener>) {
+fn sharing<'a>(slots: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool)
+    -> (Pool<'a>, Arc<TcpListener>) {
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
     listener.set_nonblocking(true).unwrap();
     let mut pool = Pool::new(slots, service, config, stop, 2).unwrap();
