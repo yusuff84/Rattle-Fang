@@ -479,8 +479,6 @@ impl<'a> Pool<'a> {
         if is_paced { self.work_as(&mut OnDemand::new(), spare) } else { self.work_as(&mut InAdvance::new(), spare) }
     }
 
-    // Not inlined, so that a thread has only the frame of its own loop.
-    #[inline(never)]
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut end = turn_end();
