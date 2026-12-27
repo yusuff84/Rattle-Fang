@@ -71,7 +71,7 @@ INJECTIONS = {
     ],
     "src/pool.rt": [
         ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch<W: Worker>(&self, worker: &W, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn join_watch<W: Worker>(&self, worker: &mut W) -> bool {", "WATCH_JOIN", "0"),
         ("fn leave_watch<W: Worker>(&self, worker: &mut W, now: Option<Instant>) {", "WATCH_LEAVE", "0"),
         ("fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {",
          "ADMISSION", "0"),
