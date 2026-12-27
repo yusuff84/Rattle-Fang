@@ -562,19 +562,27 @@ fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: 
 fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
     mut budget: F) -> Option<bool> {
     // A response usually fits the send buffer, so only a full one needs a timeout.
-    let mut offset = match readiness::send(stream, wire) {
+    let sent = match readiness::send(stream, wire) {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
         Err(_) => return None,
     };
+    if sent < wire.len() { write_rest(stream, &wire[sent..], &mut budget)?; }
+    let on_time = budget().is_some();
+    Some(reuse && on_time)
+}
+
+// Not inlined, because nearly every response fits the send buffer.
+#[inline(never)]
+fn write_rest<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], budget: &mut F) -> Option<()> {
+    let mut offset = 0;
     while offset < wire.len() {
         stream.set_write_timeout(Some(budget()?)).ok()?;
         let n = stream.write(&wire[offset..]).ok()?;
         if n == 0 { return None; }
         offset += n;
     }
-    let on_time = budget().is_some();
-    Some(reuse && on_time)
+    Some(())
 }
 
 #[test]
