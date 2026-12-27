@@ -1,0 +1,201 @@
+-- An accepted text is the one that the encoder writes for its value, and each value within the limits is accepted.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fang_postgres.types use Error
+from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, digit, encode, full, symbol
+from RattleGenerated.Prelude use Err, Ok, Result, ⊤
+from native.Bool use eqb
+from native.List use length, length-append, length-eq-zero_iff
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub digit_is_its_symbol : (b d : ℕ) → digit b ≡ Ok d → (symbol d ≡ b) × (d < 64)
+digit_is_its_symbol b d is = grind
+
+pub symbol_is_its_digit : (d : ℕ) → d < 64 → digit (symbol d) ≡ Ok d
+symbol_is_its_digit d small = grind
+
+pub symbol_is_no_padding : (d : ℕ) → d < 64 → symbol d ≡ 61 → ⊥
+symbol_is_no_padding d small is = grind
+
+-- ---- An accepted text's value
+
+pub found : {A B E : Type 0} (step : Result A E) (then : A → Result B E) (last : B)
+    → elim step [ Err reason ↦ Err reason | Ok value ↦ then value ] ≡ Ok last
+    → (value : A) × (step ≡ Ok value) × (then value ≡ Ok last)
+found (Ok value) then last is = (value, refl, is)
+found (Err _) then last is = absurd (grind only is)
+
+pub allowed : {A E : Type 0} (stops : Bool) (reason : E) (after : Result A E) (last : A)
+    → cond stops (Err reason) after ≡ Ok last
+    → (stops ≡ false) × (after ≡ Ok last)
+allowed false reason after last is = (refl, is)
+allowed true reason after last is = absurd (grind only is)
+
+pub passed : {A E : Type 0} (test : Bool) (value last : A) (reason : E)
+    → cond test (Ok value) (Err reason) ≡ Ok last
+    → (test ≡ true) × (value ≡ last)
+passed true value last reason is = (refl, grind only is)
+passed false value last reason is = absurd (grind only is)
+
+pub either : {A : Type 0} (test : Bool) (one other last : A)
+    → cond test one other ≡ last
+    → ((test ≡ true) × (one ≡ last)) ⊎ ((test ≡ false) × (other ≡ last))
+either true one other last is = inl (refl, is)
+either false one other last is = inr (refl, is)
+
+first_digit : (a b : ℕ) → b < 64 → (a * 4 + b / 16) / 4 ≡ a
+first_digit a b small = omega
+
+second_digit : (a b c : ℕ) → b < 64 → c < 64 → (a * 4 + b / 16) % 4 * 16 + (b % 16 * 16 + c / 4) / 16 ≡ b
+second_digit a b c small_b small_c = omega
+
+third_digit : (b c d : ℕ) → c < 64 → d < 64 → (b % 16 * 16 + c / 4) % 16 * 4 + (c % 4 * 64 + d) / 64 ≡ c
+third_digit b c d small_c small_d = omega
+
+fourth_digit : (c d : ℕ) → d < 64 → (c % 4 * 64 + d) % 64 ≡ d
+fourth_digit c d small = omega
+
+second_digit_ends : (a b : ℕ) → b < 64 → b % 16 ≡ 0 → (a * 4 + b / 16) % 4 * 16 ≡ b
+second_digit_ends a b small ends = omega
+
+third_digit_ends : (b c : ℕ) → c < 64 → c % 4 ≡ 0 → (b % 16 * 16 + c / 4) % 16 * 4 ≡ c
+third_digit_ends b c small ends = omega
+
+-- What an accepted text adds to the value is spelled by exactly that text.
+abbrev pub Spelled : (limit : ℕ) (out text value : List ℕ) → Type 0
+Spelled limit out text value =
+    (more : List ℕ) × (value ≡ out ++ more) × (text ≡ encode more) × (length value ≤ limit)
+
+abbrev Later : (limit : ℕ) (rest value : List ℕ) → Type 0
+Later limit rest value =
+    (out : List ℕ) → decode_from limit out rest ≡ Ok value → length out ≤ limit → Spelled limit out rest value
+
+from_third : (limit : ℕ) (out rest value : List ℕ) (a b c s : ℕ)
+    → a < 64 → b < 64 → c < 64
+    → let x = a * 4 + b / 16 in let y = b % 16 * 16 + c / 4 in let two = (out ++ [ x ]) ++ [ y ] in
+      length two ≤ limit
+    → cond (eqb s 61)
+        (cond (eqb (length rest) 0 && eqb (c % 4) 0) (Ok two) (Err Error.AuthenticationFailed))
+        (elim (digit s) [ Err reason ↦ Err reason | Ok d ↦
+            cond (full limit two) (Err Error.Limit) (decode_from limit (two ++ [ c % 4 * 64 + d ]) rest) ])
+      ≡ Ok value
+    → Later limit rest value
+    → Spelled limit out (symbol a ∷ symbol b ∷ symbol c ∷ s ∷ rest) value
+from_third limit out rest value a b c s small_a small_b small_c fits is later =
+    let x = a * 4 + b / 16 in
+    let y = b % 16 * 16 + c / 4 in
+    let two = (out ++ [ x ]) ++ [ y ] in
+    elim (either (eqb s 61) _ _ _ is) [
+      inl (padded, is_two) ↦
+        let (ends, same) = passed _ _ _ _ is_two in
+        (x ∷ y ∷ [],
+          grind only (same, append_assoc out [ x ] [ y ]),
+          grind only (padded, ends, length-eq-zero_iff rest, first_digit a b small_b,
+            second_digit a b c small_b small_c, third_digit_ends b c small_c),
+          grind only (same, fits))
+    | inr (_, goes_on) ↦
+        let (d, is_d, after) = found (digit s) _ _ goes_on in
+        let (room, after) = allowed _ _ _ _ after in
+        let z = c % 4 * 64 + d in
+        let (is_s, small_d) = digit_is_its_symbol s d is_d in
+        let (more, is_value, is_rest, short) =
+          later (two ++ [ z ]) after (grind only (room, fits, length-append two [ z ])) in
+        (x ∷ y ∷ z ∷ more,
+          is_value ∙ grind only (append_assoc),
+          grind only (is_s, is_rest, first_digit a b small_b, second_digit a b c small_b small_c,
+            third_digit b c d small_c small_d, fourth_digit c d small_d),
+          short)
+    ]
+
+from_second : (limit : ℕ) (out rest value : List ℕ) (a b r s : ℕ)
+    → a < 64 → b < 64
+    → let one = out ++ [ a * 4 + b / 16 ] in
+      length one ≤ limit
+    → cond (eqb r 61)
+        (cond (eqb (length rest) 0 && eqb s 61 && eqb (b % 16) 0) (Ok one) (Err Error.AuthenticationFailed))
+        (elim (digit r) [ Err reason ↦ Err reason | Ok c ↦
+            cond (full limit one) (Err Error.Limit)
+            (let two = one ++ [ b % 16 * 16 + c / 4 ] in
+            cond (eqb s 61)
+                (cond (eqb (length rest) 0 && eqb (c % 4) 0) (Ok two) (Err Error.AuthenticationFailed))
+                (elim (digit s) [ Err reason ↦ Err reason | Ok d ↦
+                    cond (full limit two) (Err Error.Limit)
+                        (decode_from limit (two ++ [ c % 4 * 64 + d ]) rest) ])) ])
+      ≡ Ok value
+    → Later limit rest value
+    → Spelled limit out (symbol a ∷ symbol b ∷ r ∷ s ∷ rest) value
+from_second limit out rest value a b r s small_a small_b fits is later =
+    let x = a * 4 + b / 16 in
+    let one = out ++ [ x ] in
+    elim (either (eqb r 61) _ _ _ is) [
+      inl (padded, is_one) ↦
+        let (ends, same) = passed _ _ _ _ is_one in
+        (x ∷ [],
+          grind only same,
+          grind only (padded, ends, length-eq-zero_iff rest, first_digit a b small_b, second_digit_ends a b small_b),
+          grind only (same, fits))
+    | inr (_, goes_on) ↦
+        let (c, is_c, after) = found (digit r) _ _ goes_on in
+        let (room, after) = allowed _ _ _ _ after in
+        let (is_r, small_c) = digit_is_its_symbol r c is_c in
+        let (more, is_value, is_text, short) =
+          from_third limit out rest value a b c s small_a small_b small_c
+            (grind only (room, fits, length-append one [ b % 16 * 16 + c / 4 ])) after later in
+        (more, is_value, grind only (is_r, is_text), short)
+    ]
+
+pub decoded_is_encoded : (limit : ℕ) (out text value : List ℕ)
+    → decode_from limit out text ≡ Ok value
+    → length out ≤ limit
+    → Spelled limit out text value
+decoded_is_encoded limit out [] value is fits =
+    ([], grind only (is, append-nil out), refl, grind only (is, fits))
+decoded_is_encoded limit out (_ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (_ ∷ _ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (_ ∷ _ ∷ _ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (p ∷ q ∷ r ∷ s ∷ rest) value is fits =
+    let (a, is_a, after) = found (digit p) _ _ is in
+    let (b, is_b, after) = found (digit q) _ _ after in
+    let (room, after) = allowed _ _ _ _ after in
+    let (is_p, small_a) = digit_is_its_symbol p a is_a in
+    let (is_q, small_b) = digit_is_its_symbol q b is_b in
+    let (more, is_value, is_text, short) =
+      from_second limit out rest value a b r s small_a small_b
+        (grind only (room, fits, length-append out [ a * 4 + b / 16 ])) after
+        (λ next. decoded_is_encoded limit next rest value) in
+    (more, is_value, grind only (is_p, is_q, is_text), short)
+
+framed : {A E : Type 0} (test : Bool) (after : Result A E) (reason : E) {last : A}
+    → cond test after (Err reason) ≡ Ok last
+    → (test ≡ true) × (after ≡ Ok last)
+framed true after reason is = (refl, is)
+framed false after reason is = absurd (grind only is)
+
+-- The text of a value is unique: any other spelling of it is refused.
+pub accepted_text_is_canonical : (limit : ℕ) (text value : List ℕ)
+    → decode limit text ≡ Ok value
+    → (text ≡ encode value) × (length value ≤ limit)
+accepted_text_is_canonical limit text value is =
+    let (_, after) = allowed _ _ _ _ is in
+    let (_, same) = framed (eqb (length text % 4) 0) _ _ after in
+    let (more, is_value, is_text, short) = decoded_is_encoded limit [] text value same omega in
+    (grind only (is_value, is_text), short)
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+pub encoded_is_decoded : (limit : ℕ) (out value : List ℕ)
+    → Bytes value
+    → length out + length value ≤ limit
+    → decode_from limit out (encode value) ≡ Ok (out ++ value)
+encoded_is_decoded limit out [] bytes fits = grind (append-nil)
+encoded_is_decoded limit out (a ∷ []) bytes fits =
+    grind (symbol_is_its_digit, symbol_is_no_padding, length-append)
+encoded_is_decoded limit out (a ∷ b ∷ []) bytes fits =
+    grind (symbol_is_its_digit, symbol_is_no_padding, length-append, append_assoc)
+encoded_is_decoded limit out (a ∷ b ∷ c ∷ rest) bytes fits =
+    grind (encoded_is_decoded limit (((out ++ [ a ]) ++ [ b ]) ++ [ c ]) rest,
+        symbol_is_its_digit, symbol_is_no_padding, length-append, append_assoc)

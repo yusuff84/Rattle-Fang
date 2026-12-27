@@ -23,6 +23,8 @@ rattle_binary(
     name = "secure_backend_test",
     root = "tests/backend.rt",
     srcs = ["tests/backend.rt"],
+    # The package's goals belong to fang_postgres_secure.
+    proofs = [],
     deps = [":fang_postgres_secure", "@fang_postgres//:fang_postgres", "@rattle//library/std"],
     cc_deps = [],
     axioms = ["fang_tls_openssl::ffi::*"],

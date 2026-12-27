@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
+use Rattle.fang_postgres_secure.crate.given as given
+from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, encode
+from Rattle.fang_postgres_secure.specs.Messages use
+    count_from, escaped, iterations, length_until, nonce_bytes, offered, offered_from, printable
+from Rattle.fang_postgres_secure.types use messages-MAX_ITERATIONS
+from native.List use get_or, length
+from std.List use [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+abbrev pub base64-encode64 {𝓁} : given.base64-encode64-given {𝓁, _}
+base64-encode64 = record {
+  groups = λ now. now.out ++ encode now.rest.now ≡ encode now.bytes.now;
+  groups-measure = λ now. length now.rest;
+}
+
+abbrev pub base64-decode64 {𝓁} : given.base64-decode64-given {𝓁, _}
+base64-decode64 = record {
+  groups = λ now.
+      (decode_from now.limit now.out now.rest.now ≡ decode now.limit now.bytes.now) × (length now.rest.now % 4 ≡ 0);
+  groups-measure = λ now. length now.rest;
+}
+
+abbrev pub messages-printable {𝓁} : given.messages-printable-given {𝓁, _}
+messages-printable = record {
+  loop-byte = λ now. printable now.least now.byte-iterator ≡ printable now.least now.bytes.now;
+}
+
+abbrev pub messages-length_until {𝓁} : given.messages-length_until-given {𝓁, _}
+messages-length_until = record {
+  loop-byte = λ now.
+      (now.count + length_until now.end now.byte-iterator ≡ length_until now.end now.bytes.now)
+      × (now.count + length now.byte-iterator ≡ length now.bytes.now);
+}
+
+abbrev pub messages-nonce_valid {𝓁} : given.messages-nonce_valid-given {𝓁, _}
+messages-nonce_valid = record {
+  loop-byte = λ now. nonce_bytes now.byte-iterator ≡ nonce_bytes now.bytes.now;
+}
+
+abbrev pub messages-first_bare {𝓁} : given.messages-first_bare-given {𝓁, _}
+messages-first_bare = record {
+  loop-byte = λ now. escaped now.out now.byte-iterator ≡ escaped [ 110, 61 ] now.user.now;
+}
+
+abbrev pub messages-iterations {𝓁} : given.messages-iterations-given {𝓁, _}
+messages-iterations = record {
+  loop-byte = λ now.
+      (count_from now.number now.byte-iterator ≡ iterations now.bytes.now)
+      × (now.number ≤ messages-MAX_ITERATIONS);
+}
+
+abbrev pub messages-mechanism_offered {𝓁} : given.messages-mechanism_offered-given {𝓁, _}
+messages-mechanism_offered = record {
+  names = λ now. offered_from now.found [] now.rest.now ≡ offered now.bytes.now;
+  names-measure = λ now. length now.rest;
+}
+
+-- The first `i` bytes are masked, and the others are as they were.
+abbrev pub messages-mask {𝓁} : given.messages-mask-given {𝓁, _}
+messages-mask = record {
+  loop-i = λ now. (j : ℕ)
+      → (j < now.i → get_or now.key.old j 0 ≡ bit_xor (get_or now.args.key.old j 0) (get_or now.signature.now j 0))
+          × (now.i ≤ j → get_or now.key.old j 0 ≡ get_or now.args.key.old j 0);
+}

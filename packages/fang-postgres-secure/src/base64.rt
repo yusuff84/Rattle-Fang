@@ -1,0 +1,91 @@
+#![dialect(Rattle)]
+
+//! Padded RFC 4648 base64 with one accepted spelling for each value.
+
+use fang_postgres::Error;
+
+const MAX_TEXT: usize = 1024;
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[total]
+fn symbol(digit: u8) -> u8
+    requires { digit < 64 }
+    ensures { result ≡ specs.symbol digit }
+{
+    ALPHABET[digit as usize]
+}
+
+#[total]
+pub(crate) fn encode64(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.encode bytes.now }
+{
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    'groups: while let [a, b, c, tail @ ..] = rest {
+        out.extend_from_bytes(&[
+            symbol(*a / 4),
+            symbol(*a % 4 * 16 + *b / 16),
+            symbol(*b % 16 * 4 + *c / 64),
+            symbol(*c % 64),
+        ]);
+        rest = tail;
+    }
+    match rest {
+        [a, b] => out.extend_from_bytes(&[
+            symbol(*a / 4), symbol(*a % 4 * 16 + *b / 16), symbol(*b % 16 * 4), b'=',
+        ]),
+        [a] => out.extend_from_bytes(&[symbol(*a / 4), symbol(*a % 4 * 16), b'=', b'=']),
+        _ => {}
+    }
+    out
+}
+
+#[total]
+fn digit64(symbol: u8) -> Result<u8, Error>
+    ensures { result ≡ specs.digit symbol }
+    ensures { elim result [ Ok digit ↦ digit < 64 | Err _ ↦ ⊤ ] }
+{
+    match symbol {
+        b'A'..=b'Z' => Ok(symbol - b'A'),
+        b'a'..=b'z' => Ok(symbol - b'a' + 26),
+        b'0'..=b'9' => Ok(symbol - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(Error::AuthenticationFailed),
+    }
+}
+
+/// Strict padded RFC 4648 base64 for authentication messages. Reject noncanonical
+/// trailing bits, whitespace, padding before the last group and oversized values.
+#[total]
+pub(crate) fn decode64(bytes: &[u8], limit: usize) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.decode limit bytes.now }
+{
+    if bytes.is_empty() || bytes.len() > MAX_TEXT || bytes.len() % 4 != 0 {
+        return Err(Error::AuthenticationFailed);
+    }
+    let mut out = Vec::new();
+    let mut rest = bytes;
+    'groups: while let [first, second, third, fourth, tail @ ..] = rest {
+        let a = digit64(*first)?;
+        let b = digit64(*second)?;
+        if out.len() == limit { return Err(Error::Limit); }
+        out.push(a * 4 + b / 16);
+        if *third == b'=' {
+            if !tail.is_empty() || *fourth != b'=' || b % 16 != 0 { return Err(Error::AuthenticationFailed); }
+            return Ok(out);
+        }
+        let c = digit64(*third)?;
+        if out.len() == limit { return Err(Error::Limit); }
+        out.push(b % 16 * 16 + c / 4);
+        if *fourth == b'=' {
+            if !tail.is_empty() || c % 4 != 0 { return Err(Error::AuthenticationFailed); }
+            return Ok(out);
+        }
+        let d = digit64(*fourth)?;
+        if out.len() == limit { return Err(Error::Limit); }
+        out.push(c % 4 * 64 + d);
+        rest = tail;
+    }
+    Ok(out)
+}

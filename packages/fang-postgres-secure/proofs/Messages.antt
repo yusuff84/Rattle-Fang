@@ -1,0 +1,198 @@
+-- What the client's messages and an accepted challenge are, byte for byte.
+from Prim.Native.Nat use bit_xor, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.fang_postgres.types use Error
+from Rattle.fang_postgres_secure.crate.proofs.Base64 use accepted_text_is_canonical, allowed, either, found, passed
+from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
+from Rattle.fang_postgres_secure.specs.Messages use
+    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, fresh, iterations, length_until, mechanism, nonce_valid, offered, offered_from, same
+from RattleGenerated.Prelude use Err, Ok, Result, Some
+from native.Bool use eqb
+from native.List use drop, elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length, length-drop, length-eq-zero_iff, set, take, take-append-drop
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+-- "biws" says that there is no channel binding.
+pub no_channel_binding : encode (110 ∷ 44 ∷ 44 ∷ []) ≡ 98 ∷ 105 ∷ 119 ∷ 115 ∷ []
+no_channel_binding = refl
+
+-- ---- The mechanisms
+
+-- What the reader does at the end of a name.
+abbrev pub name_ends : Bool → (name rest : List ℕ) → Result Unit Error
+name_ends found name rest = offered_from found name (0 ∷ rest)
+
+abbrev pub at_its_end : Bool → (name tail : List ℕ) → Result Unit Error
+at_its_end _ _ [] = Err Error.Protocol
+at_its_end found name (_ ∷ rest) = name_ends found name rest
+
+name_is_read : (found : Bool) (name bytes : List ℕ)
+    → offered_from found name bytes
+      ≡ at_its_end found (name ++ take (length_until 0 bytes) bytes) (drop (length_until 0 bytes) bytes)
+name_is_read found name [] = refl
+name_is_read found name (b ∷ rest) = grind (name_is_read found (name ++ [ b ]) rest, append_assoc, append-nil)
+
+pub next_name : (found : Bool) (bytes : List ℕ)
+    → offered_from found [] bytes
+      ≡ at_its_end found (take (length_until 0 bytes) bytes) (drop (length_until 0 bytes) bytes)
+next_name found bytes = name_is_read found [] bytes
+
+abbrev pub listed : List (List ℕ) → List ℕ
+listed [] = 0 ∷ []
+listed (name ∷ rest) = name ++ (0 ∷ listed rest)
+
+abbrev pub ours : List (List ℕ) → ℕ
+ours [] = 0
+ours (name ∷ rest) = cond (same name mechanism) 1 0 + ours rest
+
+names_are_listed : (found : Bool) (name bytes : List ℕ)
+    → offered_from found name bytes ≡ Ok tt
+    → (names : List (List ℕ)) × (name ++ bytes ≡ listed names) × (ours names + cond found 1 0 ≡ 1)
+names_are_listed found name [] is = absurd (grind only is)
+names_are_listed found name (b ∷ rest) is = elim (either (eqb b 0) _ _ _ is) [
+    inr (_, goes_on) ↦
+      let (names, spells, once) = names_are_listed found (name ++ [ b ]) rest goes_on in
+      (names, grind only (spells, append_assoc name [ b ] rest), once)
+  | inl (zero, ends) ↦ elim (either (eqb (length name) 0) _ _ _ ends) [
+        inl (empty, last) ↦
+          ([], grind only (zero, empty, last, length-eq-zero_iff name, length-eq-zero_iff rest), grind only last)
+      | inr (_, full) ↦ elim (either (same name mechanism) _ _ _ full) [
+            inl (is_ours, first) ↦
+              let (new, after) = allowed _ _ _ _ first in
+              let (names, spells, once) = names_are_listed true [] rest after in
+              (name ∷ names, grind only (zero, spells), grind only (is_ours, new, once))
+          | inr (other, after) ↦
+              let (names, spells, once) = names_are_listed found [] rest after in
+              (name ∷ names, grind only (zero, spells), grind only (other, once))
+        ]
+    ]
+  ]
+
+-- An accepted offer is a list of names in which ours stands exactly once.
+pub offered_once : (bytes : List ℕ)
+    → offered bytes ≡ Ok tt
+    → (names : List (List ℕ)) × (bytes ≡ listed names) × (ours names ≡ 1)
+offered_once bytes is =
+    let (_, after) = allowed _ _ _ _ is in
+    let (names, spells, once) = names_are_listed false [] bytes after in
+    (names, spells, grind only once)
+
+-- ---- The user's name
+
+names : List ℕ → List ℕ
+names [] = []
+names (b ∷ rest) = escape b ++ names rest
+
+escaped_adds_names : (out user : List ℕ) → escaped out user ≡ out ++ names user
+unfolding names
+escaped_adds_names out [] = grind (append-nil)
+escaped_adds_names out (b ∷ rest) = grind (escaped_adds_names (out ++ escape b) rest, append_assoc)
+
+names_end_at_a_comma : (one other left right : List ℕ)
+    → names one ++ (44 ∷ left) ≡ names other ++ (44 ∷ right)
+    → (one ≡ other) × (left ≡ right)
+unfolding names
+names_end_at_a_comma [] [] left right same = grind
+names_end_at_a_comma [] (b ∷ other) left right same = absurd (grind only same)
+names_end_at_a_comma (a ∷ one) [] left right same = absurd (grind only same)
+names_end_at_a_comma (a ∷ one) (b ∷ other) left right same =
+    grind (names_end_at_a_comma one other left right)
+
+-- No two pairs of a user and a nonce share a first message, whatever bytes they hold.
+pub first_message_is_injective : (user other nonce later : List ℕ)
+    → first_bare user nonce ≡ first_bare other later
+    → (user ≡ other) × (nonce ≡ later)
+first_message_is_injective user other nonce later same =
+    grind (names_end_at_a_comma user other (114 ∷ 61 ∷ nonce) (114 ∷ 61 ∷ later),
+        escaped_adds_names (110 ∷ 61 ∷ []) user, escaped_adds_names (110 ∷ 61 ∷ []) other, append_assoc)
+
+-- ---- The challenge
+
+begins_with_it : (bytes prefix : List ℕ) → begins bytes prefix ≡ true → bytes ≡ prefix ++ drop (length prefix) bytes
+begins_with_it bytes prefix is =
+    let same = same_if_list_eq (λ x y. is_eq (nat_cmp x y)) prefix (take (length prefix) bytes) is
+        (λ x y equal. grind only equal) in
+    grind only (same, take-append-drop (length prefix) bytes)
+
+attribute_is_its_bytes : (name bytes : List ℕ) (value rest : Slice)
+    → attribute name bytes ≡ Ok (value, rest)
+    → bytes ≡ name ++ (value.now ++ rest.now)
+attribute_is_its_bytes name bytes value rest is =
+    grind (begins_with_it bytes name, take-append-drop (length_until 44 (drop (length name) bytes)) (drop (length name) bytes))
+
+count_is_in_range : (n : ℕ) (text : List ℕ) (count : ℕ)
+    → n ≤ 200000 → count_from n text ≡ Ok count → (4096 ≤ count) × (count ≤ 200000)
+count_is_in_range n [] count small is = grind
+count_is_in_range n (b ∷ rest) count small is = grind (count_is_in_range (n * 10 + (b - 48)) rest count)
+
+pub record Accepted (client bytes : List ℕ) (it : Challenge) : Type 0 where
+  pub count : List ℕ
+  -- One nonce, one salt in its only spelling and one count, with nothing before, between or after.
+  pub spells : bytes ≡ (114 ∷ 61 ∷ it.nonce.now)
+      ++ ((44 ∷ 115 ∷ 61 ∷ encode it.salt) ++ (44 ∷ 105 ∷ 61 ∷ count))
+  pub counts : iterations count ≡ Ok it.iterations
+  pub in_range : (4096 ≤ it.iterations) × (it.iterations ≤ 200000)
+  pub is_nonce : nonce_valid it.nonce.now ≡ true
+  pub more : List ℕ
+  pub goes_on : it.nonce.now ≡ client ++ more
+  pub strictly : 0 < length more
+  pub salted : (8 ≤ length it.salt) × (length it.salt ≤ 64)
+
+from_parts : (client bytes : List ℕ) (nonce salt_text count_text : Slice × Slice) (salt : List ℕ) (it : Challenge)
+    → attribute (114 ∷ 61 ∷ []) bytes ≡ Ok nonce
+    → attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now ≡ Ok salt_text
+    → decode 64 salt_text.0.now ≡ Ok salt
+    → attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now ≡ Ok count_text
+    → iterations count_text.0.now ≡ Ok it.iterations
+    → (nonce.0.now ≡ it.nonce.now) × (salt ≡ it.salt)
+    → (count_text.1.now ≡ []) × (fresh client nonce.0.now salt ≡ true)
+    → Accepted client bytes it
+from_parts client bytes nonce salt_text count_text salt it is_nonce is_salt decoded is_count counted (same, kept) (ends, new) =
+    let canonical = accepted_text_is_canonical 64 salt_text.0.now salt decoded in
+    let continues = begins_with_it nonce.0.now client (grind only new) in
+    record {
+      count = count_text.0.now;
+      spells = grind only (attribute_is_its_bytes (114 ∷ 61 ∷ []) bytes nonce.0 nonce.1 is_nonce,
+        attribute_is_its_bytes (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now salt_text.0 salt_text.1 is_salt,
+        attribute_is_its_bytes (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now count_text.0 count_text.1 is_count,
+        canonical, same, kept, ends, append-nil);
+      counts = counted;
+      in_range = count_is_in_range 0 count_text.0.now it.iterations omega (grind only counted);
+      is_nonce = grind only (new, same);
+      more = drop (length client) nonce.0.now;
+      goes_on = grind only (continues, same);
+      strictly = grind only (new, length-drop);
+      salted = grind only (new, kept, canonical);
+    }
+
+pub accepted_challenge : (client bytes : List ℕ) (it : Challenge)
+    → challenge client bytes ≡ Ok it → Accepted client bytes it
+accepted_challenge client bytes it is =
+    let (_, within) = allowed _ _ _ _ is in
+    let (nonce, is_nonce, after_nonce) = found (attribute (114 ∷ 61 ∷ []) bytes) _ _ within in
+    let (salt_text, is_salt_text, after_salt_text) = found (attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now) _ _ after_nonce in
+    let (salt, is_salt, after_salt) = found (decode 64 salt_text.0.now) _ _ after_salt_text in
+    let (count_text, is_count_text, after_count_text) = found (attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now) _ _ after_salt in
+    let (count, is_count, after_count) = found (iterations count_text.0.now) _ _ after_count_text in
+    let (fits, same) = passed _ _ _ _ after_count in
+    from_parts client bytes nonce salt_text count_text salt it is_nonce is_salt_text is_salt is_count_text
+        (is_count ∙ ap (λ c. Ok c.iterations) same)
+        (ap (λ c. c.nonce.now) same, ap (λ c. c.salt) same)
+        (grind only (fits, length-eq-zero_iff), grind only fits)
+
+-- ---- The proof
+
+-- One more byte is masked.
+pub mask_goes_on : (key signature so_far : List ℕ) (i next a b : ℕ)
+    → next ≡ i + 1
+    → get_elem? so_far i ≡ Some a
+    → get_elem? signature i ≡ Some b
+    → ((j : ℕ) → (j < i → get_or so_far j 0 ≡ bit_xor (get_or key j 0) (get_or signature j 0))
+        × (i ≤ j → get_or so_far j 0 ≡ get_or key j 0))
+    → (j : ℕ) → (j < next → get_or (set so_far i (bit_xor a b)) j 0 ≡ bit_xor (get_or key j 0) (get_or signature j 0))
+        × (next ≤ j → get_or (set so_far i (bit_xor a b)) j 0 ≡ get_or key j 0)
+mask_goes_on key signature so_far i next a b is_next at_key at_signature masked j =
+    grind (masked j, elements, get_elem?-eq-get_or, get_or-eq_default)

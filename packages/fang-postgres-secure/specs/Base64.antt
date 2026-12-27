@@ -1,0 +1,56 @@
+from Rattle.fang_postgres.types use Error
+use Rattle.fang_postgres_secure.types as types
+from RattleGenerated.Prelude use
+    Bool, Err, List, Ok, Result, [], cond, eqb, false, length, ltb, ℕ,
+    ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌||◌, ◌∷◌
+
+-- RFC 4648's alphabet: A-Z, a-z, 0-9, '+' and '/'.
+abbrev pub symbol : ℕ → ℕ
+symbol d =
+    cond (ltb d 26) (d + 65) (cond (ltb d 52) (d + 71) (cond (ltb d 62) (d - 4) (cond (eqb d 62) 43 47)))
+
+abbrev pub digit : ℕ → Result ℕ Error
+digit b =
+    cond (ltb 64 b && ltb b 91) (Ok (b - 65))
+        (cond (ltb 96 b && ltb b 123) (Ok (b - 71))
+            (cond (ltb 47 b && ltb b 58) (Ok (b + 4))
+                (cond (eqb b 43) (Ok 62) (cond (eqb b 47) (Ok 63) (Err Error.AuthenticationFailed)))))
+
+abbrev pub encode : List ℕ → List ℕ
+encode [] = []
+encode (a ∷ []) = symbol (a / 4) ∷ symbol (a % 4 * 16) ∷ 61 ∷ 61 ∷ []
+encode (a ∷ b ∷ []) = symbol (a / 4) ∷ symbol (a % 4 * 16 + b / 16) ∷ symbol (b % 16 * 4) ∷ 61 ∷ []
+encode (a ∷ b ∷ c ∷ rest) =
+    symbol (a / 4) ∷ symbol (a % 4 * 16 + b / 16) ∷ symbol (b % 16 * 4 + c / 64) ∷ symbol (c % 64) ∷ encode rest
+
+abbrev pub refused : Result (List ℕ) Error
+refused = Err Error.AuthenticationFailed
+
+abbrev pub full : ℕ → List ℕ → Bool
+full limit out = eqb (length out) limit
+
+-- One byte needs two digits, a third digit adds another, and a fourth the last. Padding ends the text,
+-- and the digit before it has no bits left over.
+abbrev pub decode_from : ℕ → List ℕ → List ℕ → Result (List ℕ) Error
+decode_from _ out [] = Ok out
+decode_from limit out (first ∷ second ∷ third ∷ fourth ∷ rest) =
+    elim (digit first) [ Err reason ↦ Err reason | Ok a ↦
+    elim (digit second) [ Err reason ↦ Err reason | Ok b ↦
+    cond (full limit out) (Err Error.Limit)
+    (let one = out ++ [ a * 4 + b / 16 ] in
+    cond (eqb third 61)
+        (cond (eqb (length rest) 0 && eqb fourth 61 && eqb (b % 16) 0) (Ok one) refused)
+        (elim (digit third) [ Err reason ↦ Err reason | Ok c ↦
+        cond (full limit one) (Err Error.Limit)
+        (let two = one ++ [ b % 16 * 16 + c / 4 ] in
+        cond (eqb fourth 61)
+            (cond (eqb (length rest) 0 && eqb (c % 4) 0) (Ok two) refused)
+            (elim (digit fourth) [ Err reason ↦ Err reason | Ok d ↦
+            cond (full limit two) (Err Error.Limit)
+                (decode_from limit (two ++ [ c % 4 * 64 + d ]) rest) ])) ])) ] ]
+decode_from _ _ _ = refused
+
+abbrev pub decode : ℕ → List ℕ → Result (List ℕ) Error
+decode limit text =
+    cond (eqb (length text) 0 || ltb types.base64-MAX_TEXT (length text)) refused
+        (cond (eqb (length text % 4) 0) (decode_from limit [] text) refused)
