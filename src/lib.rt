@@ -356,9 +356,9 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
-    let write_start = Instant::try_now().ok()?;
     match wire {
         Wire::Buffered(wire, next) => {
+            let write_start = Instant::try_now().ok()?;
             let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), crew,
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;
             if reuse { return Some(Next::Request); }
@@ -389,9 +389,9 @@ fn respond_on_demand<F: Fn() -> bool>(crew: &pool::Pool<'_>, dispatched: Instant
         Progress::Complete(_, request) => crew.begin(request.method(), request.path(), dispatched),
         _ => None,
     };
-    let wire = response_wire_mode(decision, service, response_body_limit, body, may_reuse, completion)?;
+    let wire = response_wire_mode(decision, service, response_body_limit, body, may_reuse, completion);
     if let Some(run) = run { crew.end(run, Instant::try_now().ok()?); }
-    Some(wire)
+    wire
 }
 
 // Not inlined, so that streaming stays out of the exchange loop of an ordinary request.

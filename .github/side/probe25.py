@@ -1,4 +1,4 @@
-"""Connections with one request each on few CPUs. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
+"""From which rate on calls on demand pay off. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
 import json, socket, statistics, subprocess, sys, threading
 from pathlib import Path
 
@@ -126,10 +126,29 @@ def heavy(place, names, spins, echoes, late):
         process.wait()
 
 
+def sweep(place, names, cells):
+    for repetition in range(REPETITIONS):
+        for number, (clients, batch, rate) in enumerate(cells):
+            for name in g.balanced(names, RUNNER * REPETITIONS + repetition + number):
+                one(name, f"{BINARIES}/{name}", place, place, clients, batch, rate, rate, min(262144, rate * 8), repetition)
+
+
+def rare_at(names, rates):
+    """A slow request now and then among fast ones."""
+    for repetition in range(REPETITIONS):
+        for number, rate in enumerate(rates):
+            for name in g.balanced(names, RUNNER * REPETITIONS + repetition + number):
+                one(name, f"{BINARIES}/{name} --wait-ms=1 --mixed", "split", "split-rare1", 256, 64, rate, rate, rate * 6, repetition, slow_requests(0.3))
+
+
+PLACES["three"] = PLACES["one"][::-1]
+LIMITS = ["t20", "t100", "t250", "t600"]
 PARTS = {
-    "one": lambda: rates("one", ["due", "copy", "flow", "cover", "fresh", "axum"],
-                         [(256, 1, 0.3, 65536), (256, 1, 0.6, 98304), (256, 1, 0.8, 98304), (256, 1, 0, 65536), (64, 1, 0.6, 98304), (1024, 64, 17500, 131072), (64, 64, 0.8, 131072)]),
-    "split": lambda: rates("split", ["due", "copy", "cover", "fresh", "axum"],
-                           [(64, 1, 0.3, 65536), (64, 1, 0.6, 98304), (256, 1, 0.3, 65536), (256, 1, 0.6, 98304), (256, 1, 0.8, 98304), (256, 1, 0, 65536), (64, 64, 0.8, 262144), (1024, 64, 0.65, 262144)]),
+    "split": lambda: sweep("split", ["due", "copy", *LIMITS, "axum"],
+                           [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (64, 64, 70000), (256, 64, 24000), (256, 64, 50000), (1024, 64, 50000)]),
+    "one": lambda: sweep("one", ["due", "copy", "flow", *LIMITS, "axum"],
+                         [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (64, 64, 70000), (256, 1, 16000), (1024, 64, 36000)]),
+    "three": lambda: sweep("three", ["due", "copy", *LIMITS, "axum"], [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (256, 64, 24000)]),
+    "rare": lambda: rare_at(["due", "copy", *LIMITS], [24000, 36000, 50000, 70000]),
 }
 PARTS[PART]()
