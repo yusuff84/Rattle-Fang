@@ -471,8 +471,9 @@ impl<'a> Pool<'a> {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
         while self.step(&mut input) {
-            let is_over = match (start, Instant::try_now()) {
-                (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
+            let now = Instant::try_now().ok();
+            let is_over = match (start, now) {
+                (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
             if !is_over { continue; }
