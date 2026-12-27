@@ -1,0 +1,80 @@
+name: Cost of request fields
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-592
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      BASE: b3321b8946c1f4387b4ba1ea68dca6bb80c7378d
+      HEAD: ec1088ce58f79f5a8cdfc6e4272e2f01ac4d9211
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Build both revisions in the same directory
+        run: |
+          mkdir -p "$RUNNER_TEMP/measure"
+          git worktree add --detach "$RUNNER_TEMP/tree" "$BASE"
+          for name in base head; do
+            revision=$BASE
+            if [[ $name == head ]]; then revision=$HEAD; fi
+            git -C "$RUNNER_TEMP/tree" checkout --quiet --force --detach "$revision"
+            test "$(git -C "$RUNNER_TEMP/tree" rev-parse HEAD)" = "$revision"
+            rm -rf "$RUNNER_TEMP/tree/probe"
+            cp -r probe "$RUNNER_TEMP/tree/probe"
+            (cd "$RUNNER_TEMP/tree/probe" &&
+              bazel --batch build --disk_cache="$HOME/.cache/rattle-proofs" --override_module="rattle=$RATTLE_WORKSPACE" \
+                --sandbox_default_allow_network=false //:input_probe &&
+              install -m 755 bazel-bin/input_probe "$RUNNER_TEMP/measure/$name")
+          done
+          cd "$RUNNER_TEMP/measure"
+          sha256sum base head | tee builds.txt
+          ! cmp -s base head
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+          valgrind --version | tee -a "$RUNNER_TEMP/measure/builds.txt"
+          uname -r >> "$RUNNER_TEMP/measure/builds.txt"
+          lscpu | grep 'Model name' >> "$RUNNER_TEMP/measure/builds.txt"
+      - name: Measure
+        run: |
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          python3 -I probe/measure.py "$RUNNER_TEMP/measure/base" "$RUNNER_TEMP/measure/head" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/measure"
+          cat "$RUNNER_TEMP/measure/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: request-fields
+          path: |
+            ${{ runner.temp }}/measure/result.json
+            ${{ runner.temp }}/measure/summary.md
+            ${{ runner.temp }}/measure/builds.txt
+          if-no-files-found: warn
+          retention-days: 90

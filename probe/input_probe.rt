@@ -1,0 +1,77 @@
+#![dialect(Rust)]
+
+//! A server that calls `Request::query_u64` and `Request::multipart` and answers with what they returned.
+
+use fang::{App, ApplicationError, ConcurrentConfig, MultipartError, MultipartLimits, Request, RequestValues, Response,
+    Server, ServerConfig};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const SMALL: MultipartLimits = MultipartLimits { fields: 1, files: 1, field_bytes: 1024, file_bytes: 65536, total_bytes: 65536 };
+const LARGE: usize = 33554432;
+const UPLOAD: MultipartLimits = MultipartLimits { fields: 0, files: 1, field_bytes: 0, file_bytes: LARGE, total_bytes: LARGE };
+
+fn plain(_: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { Response::text("plain") }
+
+fn number(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    match request.query_u64(b"offset") {
+        Ok(Some(value)) => Response::text(&value.to_string()),
+        Ok(None) => Response::text("absent"),
+        Err(_) => Response::text("refused"),
+    }
+}
+
+// Answer with the length, the first byte and the last byte of the only part.
+fn describe(request: &Request, limits: &MultipartLimits) -> Result<Response, ApplicationError> {
+    let parts = match request.multipart(limits) {
+        Ok(parts) => parts,
+        Err(MultipartError::Limit) => return Response::text("limit"),
+        Err(_) => return Response::text("refused"),
+    };
+    if parts.len() != 1 || parts[0].data.is_empty() { return Response::text("unexpected"); }
+    let data = &parts[0].data;
+    let mut text = data.len().to_string();
+    text.push_str(" ");
+    text.push_str(&data[0].to_string());
+    text.push_str(" ");
+    text.push_str(&data[data.len() - 1].to_string());
+    Response::text(&text)
+}
+
+fn small(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { describe(request, &SMALL) }
+
+fn upload(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> { describe(request, &UPLOAD) }
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/plain", plain)?;
+    app.get(b"/number", number)?;
+    app.post(b"/small", small)?;
+    app.post(b"/upload", upload)?;
+    let router = app.into_router()?;
+    let timeout = Duration::from_secs(120);
+    let mut config = ServerConfig::default();
+    config.request_body_limit = LARGE + 1048576;
+    config.idle_timeout = timeout;
+    config.read_timeout = timeout;
+    config.write_timeout = timeout;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let port = server.local_addr()?.port();
+    let limits = ConcurrentConfig { workers: 1, queue_capacity: 16, drain_timeout: Duration::ZERO };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            // The supervisor closes stdin after all clients disconnect.
+            let mut input = [0u8; 1];
+            let result = io::stdin().read(&mut input);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        served
+    })
+}
