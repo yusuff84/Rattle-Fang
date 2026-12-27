@@ -238,8 +238,6 @@ pub(crate) struct Delay {
 impl Delay {
     fn new() -> Self { Self { nanos: 0, since: None } }
 
-    // Not inlined, because the compiler would put this into the path of every request.
-    #[inline(never)]
     fn end(&mut self, start: Instant, end: Instant) {
         let start = self.since.take().map_or(start, |since| since.min(start));
         self.nanos = self.nanos.saturating_add(nanos(end, start));
