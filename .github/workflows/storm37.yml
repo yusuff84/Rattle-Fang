@@ -1,0 +1,41 @@
+name: One request per connection from two load clients
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and build the client in C
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/bin" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/bin/" && rm -r "$RUNNER_TEMP/get"; }
+          get 52048976762 bin-others; get 52129368120 bin-due; get 52143661584 bin-fair; get 52152286669 bin-stand
+          cc -O2 -Wall -Wextra -Werror -pthread -o "$RUNNER_TEMP/bin/storm" .github/side/storm.c
+          chmod +x "$RUNNER_TEMP"/bin/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
+          sha256sum "$RUNNER_TEMP"/bin/*
+          for name in client storm axum due fair stand; do test -x "$RUNNER_TEMP/bin/$name"; done
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/storm.py "$RUNNER_TEMP/bin" 5 ${{ matrix.sample }}
