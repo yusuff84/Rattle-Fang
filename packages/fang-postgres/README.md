@@ -108,7 +108,7 @@ The candidate supplies [pure grammar and scalar contracts](src/dml.rt) and [term
 
 The [mutex-protected state](src/slots.rt) holds the idle sessions. Its live count is the length of that list plus leases plus outstanding connection attempts. A checkout either takes the last idle session, reserves one of the configured slots (1–32 originally, 1–128 explicitly) or waits. The same checkout deadline covers every wait, connection startup and the decision to grant the lease. The configured operation timeout can shorten the connector budget. The pool does not hold the mutex across connector calls or queries.
 
-A returned session or a freed slot notifies one waiting checkout. In one tested schedule, a waiting checkout takes this notice, its deadline passes before it gets the lock, and it returns `Timeout` without the slot. A second checkout then sleeps beside the free slot or idle session until its own deadline. The tests show this for the observed cases only, and there is no guarantee of order or progress among waiting checkouts. See [#576](https://github.com/hvckfy/Rattle-Fang/issues/576).
+A returned session or a freed slot notifies one waiting checkout. If the deadline of that checkout has passed, it returns `Timeout` and notifies one more when it leaves a slot or idle session available. The tests check this in one schedule. There is no guarantee of order or progress among waiting checkouts, and a new checkout can take the slot first. See [#576](https://github.com/hvckfy/Rattle-Fang/issues/576).
 
 The pool has no idle timeout. An idle session stays open until a checkout takes it or the pool is dropped, and checkouts take the most recently returned session first.
 

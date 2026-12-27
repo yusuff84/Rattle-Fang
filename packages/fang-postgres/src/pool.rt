@@ -84,7 +84,11 @@ impl<T: Transport + Send + 'static> SessionPool<T> {
     fn checkout_until(&self, deadline: &Deadline) -> Result<SessionLease<'_, T>, Error> {
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         let pending = loop {
-            deadline.remaining()?;
+            if let Err(error) = deadline.remaining() {
+                // The notice that woke this waiter may be the only one for a free slot. Pass it on.
+                if state.available() { self.room.notify_one(); }
+                return Err(error);
+            }
             match state.acquire() {
                 Admission::Reuse(conn, held) => return Ok(SessionLease { pool: self, connection: Some(conn), held }),
                 Admission::Connect(pending) => break pending,
@@ -589,7 +593,7 @@ mod checkout_tests {
     // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
     // Under the lock, free the slot as a release does and send its one notice. A is seen to
     // take it while B sleeps on. Keep the lock until the deadline of A has passed, so A times
-    // out. The present pool then leaves B asleep beside the free slot. Return what B gets.
+    // out. The pool must not leave B asleep beside the free slot. Return what B gets.
     // There is one attempt. If the kernel wakes B, or A is late, the test fails as
     // unavailable, which says nothing about the pool.
     fn expire_notified_waiter<F>(pool: &SessionPool<Peer>, free: F) -> Option<Error>
@@ -622,30 +626,28 @@ mod checkout_tests {
             let state = pool.state.lock().unwrap();
             let stranded = state.available() && is_asleep(&ids[1], &pool.room);
             drop(state);
-            assert!(stranded, "the present behavior changed: B does not sleep beside a free slot");
+            assert!(!stranded, "B still sleeps beside a free slot");
             b.join().unwrap()
         })
     }
 
-    // Witness of the present behavior in one observed schedule, not a requirement.
     #[test]
-    fn witness_waiter_sleeps_beside_an_idle_session() {
+    fn expired_waiter_passes_on_an_idle_session() {
         let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
         let mut lease = pool.checkout(TIMEOUT).unwrap();
         let next = expire_notified_waiter(&pool, |state| {
             let conn = lease.connection.take().unwrap();
             assert!(state.recycle(&mut lease.held, conn, true, true, true).is_none());
         });
-        assert_eq!(next, Some(Error::Timeout));
+        assert_eq!(next, None);
     }
 
-    // Witness of the present behavior in one observed schedule, not a requirement.
     #[test]
-    fn witness_waiter_sleeps_beside_a_free_slot() {
+    fn expired_waiter_passes_on_a_free_slot() {
         let pool = SessionPool::with_connector(1, TIMEOUT, |_| session(false, None)).unwrap();
         let mut lease = pool.checkout(TIMEOUT).unwrap();
         drop(lease.connection.take());
         let next = expire_notified_waiter(&pool, |state| assert!(state.retire(&mut lease.held)));
-        assert_eq!(next, Some(Error::Timeout));
+        assert_eq!(next, None);
     }
 }

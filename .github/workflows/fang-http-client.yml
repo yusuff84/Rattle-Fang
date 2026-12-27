@@ -6,6 +6,7 @@ on:
       - 'packages/fang-http-client/**'
       - 'packages/fang-tls-openssl/**'
       - '.github/workflows/fang-http-client.yml'
+      - 'scripts/check-pool-handoff.py'
       - '.bazelversion'
       - 'src/**'
       - 'specs/**'
@@ -18,6 +19,7 @@ on:
       - 'packages/fang-http-client/**'
       - 'packages/fang-tls-openssl/**'
       - '.github/workflows/fang-http-client.yml'
+      - 'scripts/check-pool-handoff.py'
       - '.bazelversion'
       - 'src/**'
       - 'specs/**'
@@ -77,6 +79,8 @@ jobs:
           name: fang-http-client-test-log-${{ github.run_attempt }}
           path: packages/fang-http-client/bazel-testlogs/http_client_test/test.log
           retention-days: 30
+      - name: Reject a pool that keeps the notice of an expired checkout
+        run: python3 -I scripts/check-pool-handoff.py fang-http-client
       - name: Verify native real peer and measure process resources
         run: timeout 60s /usr/bin/time -v packages/fang-http-client/bazel-bin/loopback
       - name: Build independent Fang application consumer with proofs

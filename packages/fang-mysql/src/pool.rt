@@ -29,7 +29,7 @@ impl Pool {
         let deadline = Deadline::new(timeout)?;
         let mut state = self.state.lock().map_err(|_| Error::Closed)?;
         loop {
-            let time = deadline.remaining()?;
+            let time = deadline.remaining().map_err(|error| self.give_up(&state, error))?;
             if let Some(connection) = state.idle.pop() {
                 return Ok(Lease { pool: self, connection: Some(connection) });
             }
@@ -45,6 +45,13 @@ impl Pool {
             let (next, _) = self.available.wait_timeout(state, time).map_err(|_| Error::Closed)?;
             state = next;
         }
+    }
+
+    /// Leave checkout with an error. The notice that woke this waiter may be the
+    /// only one for a free slot, so pass it on.
+    fn give_up(&self, state: &State, error: Error) -> Error {
+        if !state.idle.is_empty() || state.slots < self.capacity { self.available.notify_one(); }
+        error
     }
 
     fn remove(&self) {
@@ -133,7 +140,7 @@ mod handoff_tests {
     // The only slot is taken. A, with the shorter deadline, and B both sleep in checkout.
     // Under the lock, free the slot as a release does and send its one notice. A is seen to
     // take it while B sleeps on. Keep the lock until the deadline of A has passed, so A times
-    // out. The present pool then leaves B asleep beside the free slot. Return what B gets.
+    // out. The pool must not leave B asleep beside the free slot. Return what B gets.
     // There is one attempt. If the kernel wakes B, or A is late, the test fails as
     // unavailable, which says nothing about the pool.
     fn expire_notified_waiter<F>(pool: &Pool, free: F) -> Option<Error>
@@ -166,19 +173,18 @@ mod handoff_tests {
             let state = pool.state.lock().unwrap();
             let stranded = state.slots == 0 && is_asleep(&ids[1], &pool.available);
             drop(state);
-            assert!(stranded, "the present behavior changed: B does not sleep beside a free slot");
+            assert!(!stranded, "B still sleeps beside a free slot");
             b.join().unwrap()
         })
     }
 
     // Covers the slot count only. No session is opened, authenticated or reset.
-    // Witness of the present behavior in one observed schedule, not a requirement.
     #[test]
-    fn witness_waiter_sleeps_beside_a_free_slot() {
+    fn expired_waiter_passes_on_a_free_slot() {
         // Nothing listens on this port, so a waiter that gets the slot fails with Io, not Timeout.
         let config = Config::new("127.0.0.1:1".parse().unwrap(), "db.test", "ca.pem", "u", "d", b"p").unwrap();
         let pool = Pool::new(config, 1, timeout()).unwrap();
         pool.state.lock().unwrap().slots = 1;
-        assert_eq!(expire_notified_waiter(&pool, |state| state.slots -= 1), Some(Error::Timeout));
+        assert_eq!(expire_notified_waiter(&pool, |state| state.slots -= 1), Some(Error::Io));
     }
 }
