@@ -302,16 +302,16 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
     Ok(())
 }
 
-/// Whether the workers accept connections themselves. On the only CPU, an acceptor would have to take turns
-/// with them for each connection.
-fn workers_accept(cpus: Option<usize>) -> bool { cpus == Some(1) }
+/// Whether the workers accept connections themselves. On few CPUs, an acceptor would have to take turns with
+/// them for each connection. If there are fewer workers than CPUs, it has a CPU of its own.
+fn workers_accept(cpus: Option<usize>, workers: usize) -> bool { matches!(cpus, Some(cpus) if cpus <= 3 && workers >= cpus) }
 
 fn concurrent_on(listener: TcpListener, config: &ServerConfig, router: &Router, stop: &AtomicBool,
     limits: ConcurrentConfig, max_requests: usize, completion: Option<CompletionConfig>) -> io::Result<()> {
     let listener = Arc::new(listener);
     // The accept closure owns the descriptor until admit finishes waiting.
     let fd = listener.as_raw_fd();
-    let is_shared = workers_accept(thread::available_parallelism().ok().map(|cpus| cpus.get()));
+    let is_shared = workers_accept(thread::available_parallelism().ok().map(|cpus| cpus.get()), limits.workers);
     let shared = if is_shared { Some(listener.clone()) } else { None };
     let poll = || if is_shared { pause() } else { poll_listener(fd) };
     concurrent_sharing(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion)
@@ -668,9 +668,10 @@ fn constant_arrivals_do_not_postpone_deadlines() {
 }
 
 #[test]
-fn the_workers_accept_only_on_a_single_cpu() {
-    for (cpus, is_shared) in [(None, false), (Some(1), true), (Some(2), false), (Some(64), false)] {
-        assert_eq!((cpus, workers_accept(cpus)), (cpus, is_shared));
+fn the_workers_accept_only_on_few_cpus() {
+    for (cpus, workers, is_shared) in [(None, 4, false), (Some(1), 1, true), (Some(2), 1, false), (Some(2), 2, true),
+        (Some(3), 2, false), (Some(3), 3, true), (Some(4), 64, false)] {
+        assert_eq!((cpus, workers, workers_accept(cpus, workers)), (cpus, workers, is_shared));
     }
 }
 
