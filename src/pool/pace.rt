@@ -352,6 +352,9 @@ impl Habits {
 
     pub(super) fn may_be_slow(&self, kind: usize) -> bool { self.0[kind].load(Ordering::Relaxed) != 0 }
 
+    #[cfg(test)]
+    pub(super) fn count(&self, kind: usize) -> u16 { self.0[kind].load(Ordering::Relaxed) }
+
     /// A request was slow, and nobody expected that.
     pub(super) fn remember(&self, kind: usize, nanos: u64) {
         let count = &self.0[kind];
