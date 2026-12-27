@@ -388,6 +388,7 @@ impl OnDemand {
     #[cfg(test)]
     pub(super) fn tireless(epoch: Instant) -> Self {
         let mut worker = Self::new(epoch);
+        worker.set_clock(Some(Instant::now()));
         worker.streak = LONG_STREAK;
         worker
     }
@@ -584,11 +585,12 @@ pub(super) fn busy(cpus: usize, now: u64) -> Pace {
     pace
 }
 
-/// The same until a surprise, whatever the clock says.
+/// The same until a surprise, whatever the clock says. A new worker has not read it yet, so it still joins
+/// another one that waits.
 #[cfg(test)]
 pub(super) fn always_busy(cpus: usize) -> Pace {
     let mut pace = busy(cpus, START);
-    pace.on_demand_from = 0;
+    pace.on_demand_from = 1;
     pace.next_count = u64::MAX;
     pace
 }
