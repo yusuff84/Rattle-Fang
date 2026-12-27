@@ -6,11 +6,10 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 BINARIES, REPETITIONS, RUNNER = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "copy", "rare", "both", "full", "axum"]
+PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["full", "twin", "broad", "due", "axum"]
 SECONDS = float(sys.argv[5]) if len(sys.argv) > 5 else 4
 # The place, connections, requests per connection and requests per second.
-CELLS = [("split", 64, 64, 24000), ("split", 64, 64, 36000), ("split", 64, 64, 50000), ("split", 256, 64, 24000), ("split", 64, 1, 12000),
-         ("one", 64, 64, 24000), ("one", 64, 64, 50000), ("one", 64, 1, 12000)]
+CELLS = [("split", 64, 64, 36000), ("split", 64, 64, 100000), ("split", 1024, 64, 50000), ("split", 64, 1, 12000), ("split", 64, 1, 24000)]
 
 
 def pulse(name, place, clients, batch, rate):
