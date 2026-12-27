@@ -1270,6 +1270,21 @@ fn a_worker_that_is_called_finds_a_report_that_has_left_the_kernel() {
 }
 
 #[test]
+fn a_new_worker_answers_a_request_whose_report_another_one_has_taken() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 2).unwrap();
+    on_demand(&mut pool);
+    let mut clients = admit_ready(&pool, &listener, 2);
+    // These requests are not the first ones of their connections.
+    for index in 0..2 { pool.slots[index].lock().unwrap().parked.as_mut().unwrap().served = 1; }
+    assert!(matches!(pool.next_report(&mut OnDemand::tireless(pool.epoch)), Ok(Some(_))));
+    assert!(pool.step_as(&mut OnDemand::new(pool.epoch), &mut input()));
+    assert_answered(&mut clients[1]);
+}
+
+#[test]
 fn reports_that_have_left_the_kernel_do_not_outlive_the_pool() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);

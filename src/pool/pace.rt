@@ -431,7 +431,8 @@ impl Worker for OnDemand {
         self.only_looks = false;
         self.seen = None;
     }
-    fn arrival(&self) -> Option<Instant> { self.clock }
+    // A worker that gets its first report from another one has not read the clock yet.
+    fn arrival(&self) -> Option<Instant> { self.clock.or_else(|| Instant::try_now().ok()) }
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(pool, lease, input, false) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn finish(&mut self, now: Option<Instant>) {
