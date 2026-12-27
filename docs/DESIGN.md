@@ -231,7 +231,7 @@ A handler that takes 10 microseconds or more is slow. For each method and path t
 Workers call each other on demand only while all of these conditions hold. Otherwise they call in advance:
 
 - **Few CPUs:** the server may run on at most three. With more CPUs, calls on demand would save little, and requests that arrive together would wait for one worker although another CPU is free. The server reads its CPU affinity once, when it starts.
-- **Many calls to save:** at least 20 reports or new connections in the last count of about 10 ms came while a worker acted on another one. A worker counts a report if it finds it as soon as it comes back, or if it has to call a resting worker in advance. It also counts each connection that it accepts right after another one. Calls before slow work do not count, because they are always necessary.
+- **Many calls to save:** at least 20 reports in the last count of about 10 ms came while a worker acted on another one. A worker counts a report if it finds it as soon as it comes back, or if it has to call a resting worker in advance. Calls before slow work do not count, because they are always necessary.
 - **No recent surprise:** the workers call in advance for 100 microseconds after a surprise of 10 microseconds. This time grows with the square of the duration, to one second after 1 ms and to four seconds at most. It is four times as long if calls on demand have not lasted as long as they were off before. The acceptor notices a surprise too: if nobody has come back for reports for 200 microseconds, it calls a resting worker.
 - **An acceptor that looks after the workers:** it comes back every millisecond and each time allows calls on demand for 4 ms. If it is late, the workers call in advance.
 

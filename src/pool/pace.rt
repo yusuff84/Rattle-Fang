@@ -115,12 +115,8 @@ impl Pace {
     /// A worker makes sure that another one waits for reports. This is no call to save.
     pub(super) fn cover(&mut self) { self.overlaps = self.overlaps.saturating_sub(1); }
 
-    /// A worker has not come back, but it goes on with a connection that arrived during its step. In
-    /// advance the arrival wakes another worker too, so this is also a call to save.
-    pub(super) fn go_on(&mut self, now: Option<Instant>) {
-        if now.is_some() { self.left = now; }
-        self.overlaps = self.overlaps.saturating_add(1);
-    }
+    /// A worker has not come back, but it goes on working.
+    pub(super) fn go_on(&mut self, now: Option<Instant>) { if now.is_some() { self.left = now; } }
 
     /// The acceptor comes back. `is_unwatched` tells whether nobody waits for reports although a
     /// worker rests. Returns whether the workers may call on demand until the next time. If not,
@@ -401,16 +397,6 @@ fn only_reports_that_come_during_a_step_count() {
             let counts = if is_allowed { on_demand } else { in_advance };
             assert_eq!((watchers, rest, is_allowed, pace.overlaps), (watchers, rest, is_allowed, u32::from(counts)));
         }
-    }
-}
-
-#[test]
-fn a_connection_that_arrives_during_a_step_counts_too() {
-    let now = Instant::now();
-    for (count, is_allowed) in [(19, false), (20, true)] {
-        let mut pace = Pace::new(1, 2).unwrap();
-        for _ in 0..count { pace.go_on(Some(now)); }
-        assert_eq!((count, pace.look(now, false)), (count, is_allowed));
     }
 }
 
