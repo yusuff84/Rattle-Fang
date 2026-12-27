@@ -2102,6 +2102,7 @@ FANG_SOURCE_PATHS = [
     "src/hpack_integer.rt",
     "src/hpack_table.rt",
     "src/html.rt",
+    "src/http2_credit.rt",
     "src/http2_fields.rt",
     "src/http2_frame.rt",
     "src/http2_server.rt",
@@ -2130,6 +2131,9 @@ FANG_SOURCE_PATHS = [
     "src/referrer_policy.rt",
     "src/request_log.rt",
     "src/routing.rt",
+    "src/routing/pattern.rt",
+    "src/routing/table.rt",
+    "src/routing/tests.rt",
     "src/server.rt",
     "src/stream.rt",
     "src/stream_tests.rt",
@@ -3028,9 +3032,9 @@ def verify(value, provider, target, ledger, head):
         # proof/spec inventory, without claiming its whole runtime proved.
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
-                           ("Framing.antt", "HeadLines.antt", "Lib.antt"))
+                           ("Framing.antt", "HeadLines.antt", "Lib.antt", "Routing.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
-                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt"))
+                            ("Framing.antt", "HeadLines.antt", "Invariants.antt", "Lib.antt", "Routing.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",
@@ -3811,6 +3815,19 @@ def controls(value, provider, target, ledger, head):
                 reject("detached-extra-permit-source-" + name + "-" + suffix,
                        inputs_change(idx, lambda ids: ids.remove(identifier)),
                        "detached or ambiguous declared input: " + path)
+        # Bind the newly integrated HTTP/2 source through the same actual
+        # independent Fang consumer producers, without admitting unrelated sources.
+        credit_sources = [(path, identifier) for path, identifier in fang_inputs.items()
+                          if path.endswith("src/http2_credit.rt")]
+        require(len(credit_sources) == 1, "missing exact HTTP/2 credit source control")
+        credit_path, credit_id = credit_sources[0]
+        for name in fang_roles:
+            idx = action_index(name)
+            require(unique_input(idx, credit_path) == credit_id,
+                    "inconsistent actual HTTP/2 credit source identity")
+            reject("detached-http2-credit-source-" + name,
+                   inputs_change(idx, lambda ids: ids.remove(credit_id)),
+                   "detached or ambiguous declared input: " + credit_path)
         foreign = baseline["producer_records"]["fang_jose.rti"]["checked_inputs"]
         foreign_sources = [(p, i) for p, i in foreign.items() if p.endswith("src/policy.rt")]
         require(len(foreign_sources) == 1, "missing real extra source control")

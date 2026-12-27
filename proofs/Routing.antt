@@ -1,0 +1,676 @@
+-- The parts of a path, what a compiled pattern looks like, when routes stay distinct, and what `Allow` contains.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.Cmp use list_ties, list_total, nat_total, total_on
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Sequences.Sort use Permᴰ
+from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsAtMost, IsSorted, IsTotalOrder, Less, Ordering, is_eq, list_cmp, nat_cmp
+from Rattle.fang.specs.Routing use after, all_differ, all_names, allow, ascend, before_parts, by_method, capture,
+    compiled, compiled_from, conflicts, has, is_alike, is_capture, is_last, is_less, is_name, is_plain, joined, joined_onto,
+    keys, literals, methods, names_of, no_wildcard, part_length, parts, pieces, same_bytes, same_route, same_shape, separated,
+    starts, unique, values, width, wildcard_ends
+from Rattle.fang.types use routing-Entry as Entry, routing-Origin as Origin, routing-pattern-Segment as Segment
+from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌≢◌
+from RattleOwnership.References use RefValue
+from native.Bool use eqb, leb, ltb
+from native.List use drop, length, length-append, take, take-append-drop
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use ◌↔◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Bytes
+
+pub same_bytes_are_equal : (one other : List ℕ) → (same_bytes one other ≡ true) ↔ (one ≡ other)
+same_bytes_are_equal [] [] = grind
+same_bytes_are_equal [] (_ ∷ _) = grind
+same_bytes_are_equal (_ ∷ _) [] = grind
+same_bytes_are_equal (x ∷ one) (y ∷ other) = grind (same_bytes_are_equal one other)
+
+same_bytes_flip : (one other : List ℕ) → same_bytes one other ≡ same_bytes other one
+same_bytes_flip [] [] = grind
+same_bytes_flip [] (_ ∷ _) = grind
+same_bytes_flip (_ ∷ _) [] = grind
+same_bytes_flip (x ∷ one) (y ∷ other) = grind (same_bytes_flip one other)
+
+-- ---- Parts
+
+pub first_part : (text : List ℕ)
+    → parts text ≡ take (part_length text) text ∷ pieces (drop (part_length text) text)
+first_part [] = grind
+first_part (byte ∷ rest) = grind (first_part rest)
+
+pub pieces_of_rest : (rest : List ℕ) → 0 < length rest → pieces rest ≡ parts (drop 1 rest)
+pieces_of_rest [] some = absurd (omega only some)
+pieces_of_rest (_ ∷ _) _ = refl
+
+some_part_is_not_last : (byte : ℕ) (split : List (List ℕ)) → is_last (before_parts byte split) ≡ false
+some_part_is_not_last _ [] = refl
+some_part_is_not_last _ (_ ∷ _) = refl
+
+text_is_not_last : (text : List ℕ) → is_last (parts text) ≡ false
+text_is_not_last [] = refl
+text_is_not_last (byte ∷ rest) = grind (some_part_is_not_last byte (parts rest))
+
+pub last_piece : (rest : List ℕ) → is_last (pieces rest) ≡ eqb (length rest) 0
+last_piece [] = grind
+last_piece (_ ∷ text) = grind (text_is_not_last text)
+
+pub marked_is_nonempty : (part : List ℕ) → is_plain part ≡ false → 0 < length part
+marked_is_nonempty [] marked = absurd (grind only marked)
+marked_is_nonempty (_ ∷ _) _ = grind
+
+pub starts_with : (byte first : ℕ) (part : List ℕ) → HasAt part 0 first → starts byte part ≡ eqb first byte
+starts_with _ _ [] at = absurd (grind only at)
+starts_with _ _ (_ ∷ _) at = grind only at
+
+pub first_of_name : (name : List ℕ) (first : ℕ) → HasAt name 0 first → name ≡ first ∷ drop 1 name
+first_of_name [] _ at = absurd (grind only at)
+first_of_name (_ ∷ _) _ at = grind only at
+
+pub values_appended : (names : List (RefValue (List ℕ))) (name : RefValue (List ℕ))
+    → values (names ++ (name ∷ [])) ≡ values names ++ (name.now ∷ [])
+values_appended [] _ = refl
+values_appended (first ∷ names) name = ap (λ it. first.now ∷ it) (values_appended names name)
+
+pub length_of_values : (names : List (RefValue (List ℕ))) → length (values names) ≡ length names
+length_of_values [] = refl
+length_of_values (_ ∷ names) = ap suc (length_of_values names)
+
+-- ---- The grammar
+
+names_appended : (done later : List Segment) → names_of (done ++ later) ≡ names_of done ++ names_of later
+names_appended [] _ = refl
+names_appended (Segment.Literal _ ∷ done) later = names_appended done later
+names_appended (Segment.Param name ∷ done) later = ap (λ it. name ∷ it) (names_appended done later)
+names_appended (Segment.Wild name ∷ done) later = ap (λ it. name ∷ it) (names_appended done later)
+
+all_names_appended : (names : List (List ℕ)) (name : List ℕ)
+    → all_names (names ++ (name ∷ [])) ≡ (all_names names && is_name name)
+all_names_appended [] name = grind
+all_names_appended (_ ∷ names) name = grind (all_names_appended names name)
+
+has_appended : (names : List (List ℕ)) (name other : List ℕ)
+    → has (names ++ (name ∷ [])) other ≡ (has names other || same_bytes name other)
+has_appended [] name other = grind
+has_appended (_ ∷ names) name other = grind (has_appended names name other)
+
+all_differ_appended : (names : List (List ℕ)) (name : List ℕ)
+    → all_differ (names ++ (name ∷ [])) ≡ (all_differ names && not (has names name))
+all_differ_appended [] name = grind
+all_differ_appended (first ∷ names) name =
+    grind (all_differ_appended names name, has_appended names name first, same_bytes_flip name first)
+
+literal_appended : (done : List Segment) (part : List ℕ)
+    → no_wildcard (done ++ (Segment.Literal part ∷ [])) ≡ no_wildcard done
+literal_appended [] _ = refl
+literal_appended (Segment.Literal _ ∷ done) part = literal_appended done part
+literal_appended (Segment.Param _ ∷ done) part = literal_appended done part
+literal_appended (Segment.Wild _ ∷ done) part = refl
+
+param_appended : (done : List Segment) (name : List ℕ)
+    → no_wildcard (done ++ (Segment.Param name ∷ [])) ≡ no_wildcard done
+param_appended [] _ = refl
+param_appended (Segment.Literal _ ∷ done) name = param_appended done name
+param_appended (Segment.Param _ ∷ done) name = param_appended done name
+param_appended (Segment.Wild _ ∷ done) name = refl
+
+wildcard_appended : (done : List Segment) (name : List ℕ)
+    → no_wildcard done ≡ true → wildcard_ends (done ++ (Segment.Wild name ∷ [])) ≡ true
+wildcard_appended [] _ _ = refl
+wildcard_appended (Segment.Literal _ ∷ done) name none = wildcard_appended done name none
+wildcard_appended (Segment.Param _ ∷ done) name none = wildcard_appended done name none
+wildcard_appended (Segment.Wild _ ∷ done) name none = absurd (grind only none)
+
+without_wildcard_ends : (done : List Segment) → no_wildcard done ≡ true → wildcard_ends done ≡ true
+without_wildcard_ends [] _ = refl
+without_wildcard_ends (Segment.Literal _ ∷ done) none = without_wildcard_ends done none
+without_wildcard_ends (Segment.Param _ ∷ done) none = without_wildcard_ends done none
+without_wildcard_ends (Segment.Wild _ ∷ done) none = absurd (grind only none)
+
+-- The captures of a pattern: valid distinct names, at most 16 of them, and a wildcard only at the end.
+abbrev pub IsWellFormed : List Segment → Type 0
+IsWellFormed segments =
+    (all_names (names_of segments) ≡ true) × (all_differ (names_of segments) ≡ true)
+    × (length (names_of segments) ≤ 16) × (wildcard_ends segments ≡ true)
+
+subst_formed : {one other : List Segment} → one ≡ other → IsWellFormed one → IsWellFormed other
+subst_formed same = subst IsWellFormed same
+
+not_both : (part : List ℕ) → starts 42 part ≡ true → starts 58 part ≡ true → ⊥
+not_both [] star colon = absurd (grind only star)
+not_both (_ ∷ _) star colon = absurd (grind only (star, colon))
+
+-- What a run over the parts keeps: the names so far are valid, distinct and few, and no wildcard has come.
+abbrev IsOpen : List (List ℕ) → List Segment → Type 0
+IsOpen names done =
+    (names_of done ≡ names) × (all_names names ≡ true) × (all_differ names ≡ true) × (length names ≤ 16)
+    × (no_wildcard done ≡ true)
+
+open_after_literal : (names : List (List ℕ)) (done : List Segment) (part : List ℕ)
+    → IsOpen names done → IsOpen names (done ++ (Segment.Literal part ∷ []))
+open_after_literal names done part (are, valid, differ, few, none) =
+    (names_appended done (Segment.Literal part ∷ []) ∙ append-nil (names_of done) ∙ are, valid, differ, few,
+      literal_appended done part ∙ none)
+
+open_after_param : (names : List (List ℕ)) (done : List Segment) (name : List ℕ)
+    → is_name name ≡ true → has names name ≡ false → length names < 16
+    → IsOpen names done → IsOpen (names ++ (name ∷ [])) (done ++ (Segment.Param name ∷ []))
+open_after_param names done name is_valid is_new room (are, valid, differ, few, none) =
+    (names_appended done (Segment.Param name ∷ []) ∙ ap (λ it. it ++ (name ∷ [])) are,
+      grind only (all_names_appended names name, valid, is_valid),
+      grind only (all_differ_appended names name, differ, is_new),
+      grind only (length-append names (name ∷ []), room),
+      param_appended done name ∙ none)
+
+formed_after_wildcard : (names : List (List ℕ)) (done : List Segment) (name : List ℕ)
+    → is_name name ≡ true → has names name ≡ false → length names < 16
+    → IsOpen names done → IsWellFormed (done ++ (Segment.Wild name ∷ []))
+formed_after_wildcard names done name is_valid is_new room (are, valid, differ, few, none) =
+    let now : names_of (done ++ (Segment.Wild name ∷ [])) ≡ names ++ (name ∷ []) =
+      names_appended done (Segment.Wild name ∷ []) ∙ ap (λ it. it ++ (name ∷ [])) are in
+    (ap all_names now ∙ grind only (all_names_appended names name, valid, is_valid),
+      ap all_differ now ∙ grind only (all_differ_appended names name, differ, is_new),
+      grind only (now, length-append names (name ∷ []), room),
+      wildcard_appended done name none)
+
+formed_from : (literal offset : ℕ) (names : List (List ℕ)) (done : List Segment) (split : List (List ℕ))
+    (segments : List Segment)
+    → IsOpen names done
+    → compiled_from literal offset names done split ≡ Some segments
+    → IsWellFormed segments
+formed_from literal offset names done [] segments (are, valid, differ, few, none) given =
+    let same : done ≡ segments = grind only given in
+    grind only (same, are, valid, differ, few, without_wildcard_ends done none)
+formed_from literal offset names done (part ∷ later) segments kept given =
+    by_literal (ltb offset literal || is_plain part) refl
+      (formed_from literal (offset + suc (length part)) names (done ++ (Segment.Literal part ∷ [])) later segments)
+      (formed_from literal (offset + suc (length part)) (names ++ (drop 1 part ∷ []))
+        (done ++ (Segment.Param (drop 1 part) ∷ [])) later segments)
+  where
+    AfterLiteral : Type 0
+    AfterLiteral =
+        IsOpen names (done ++ (Segment.Literal part ∷ []))
+        → compiled_from literal (offset + suc (length part)) names (done ++ (Segment.Literal part ∷ [])) later ≡ Some segments
+        → IsWellFormed segments
+    AfterParam : Type 0
+    AfterParam =
+        IsOpen (names ++ (drop 1 part ∷ [])) (done ++ (Segment.Param (drop 1 part) ∷ []))
+        → compiled_from literal (offset + suc (length part)) (names ++ (drop 1 part ∷ []))
+            (done ++ (Segment.Param (drop 1 part) ∷ [])) later ≡ Some segments
+        → IsWellFormed segments
+    by_marker : (wild : Bool) → starts 42 part ≡ wild
+        → (ltb offset literal || is_plain part) ≡ false → is_capture names part later ≡ true
+        → AfterParam → IsWellFormed segments
+    by_marker false marker other taken after_param =
+        after_param
+          (open_after_param names done (drop 1 part) (grind only taken) (grind only taken) (grind only taken) kept)
+          (grind only (given, other, taken, marker))
+    by_marker true marker other taken _ = ends later refl
+      where
+        ends : (rest : List (List ℕ)) → later ≡ rest → IsWellFormed segments
+        ends [] is_end =
+            let same : done ++ (Segment.Wild (drop 1 part) ∷ []) ≡ segments =
+              grind only (given, other, taken, marker, is_end) in
+            subst_formed same (formed_after_wildcard names done (drop 1 part) (grind only taken) (grind only taken)
+              (grind only taken) kept)
+        ends (_ ∷ _) goes_on = absurd (not_both part marker (grind only (taken, goes_on)))
+    by_capture : (taken : Bool) → is_capture names part later ≡ taken
+        → (ltb offset literal || is_plain part) ≡ false
+        → AfterParam → IsWellFormed segments
+    by_capture false refused other _ = absurd (grind only (given, refused, other))
+    by_capture true taken other after_param = by_marker (starts 42 part) refl other taken after_param
+    by_literal : (plain : Bool) → (ltb offset literal || is_plain part) ≡ plain
+        → AfterLiteral → AfterParam → IsWellFormed segments
+    by_literal true plain after_literal _ =
+        after_literal (open_after_literal names done part kept) (grind only (given, plain))
+    by_literal false other _ after_param = by_capture (is_capture names part later) refl other after_param
+
+-- Every accepted pattern has valid distinct capture names, at most 16 of them, and a wildcard only at its end.
+pub accepted_is_well_formed : (literal : ℕ) (path : List ℕ) (segments : List Segment)
+    → compiled literal path ≡ Some segments → IsWellFormed segments
+accepted_is_well_formed literal path segments given =
+    formed_from literal 0 [] [] (pieces path) segments (refl, refl, refl, grind, refl) given
+
+-- One step of the compiler, for a literal part and for a capture.
+pub literal_step : (literal offset next : ℕ) (names : List (List ℕ)) (done : List Segment)
+    (part : List ℕ) (later split : List (List ℕ))
+    → split ≡ part ∷ later → next ≡ offset + suc (length part)
+    → (ltb offset literal || is_plain part) ≡ true
+    → compiled_from literal next names (done ++ (Segment.Literal part ∷ [])) later
+      ≡ compiled_from literal offset names done split
+literal_step literal offset next names done part later split is_split is_next plain =
+    grind only (is_split, is_next, plain)
+
+pub capture_step : (literal offset next : ℕ) (names : List (List ℕ)) (done : List Segment)
+    (part : List ℕ) (later split : List (List ℕ))
+    → split ≡ part ∷ later → next ≡ offset + suc (length part)
+    → (ltb offset literal || is_plain part) ≡ false → is_capture names part later ≡ true
+    → compiled_from literal next (names ++ (drop 1 part ∷ [])) (done ++ (capture part ∷ [])) later
+      ≡ compiled_from literal offset names done split
+capture_step literal offset next names done part later split is_split is_next other taken =
+    grind only (is_split, is_next, other, taken)
+
+-- ---- Conflicts
+
+is_alike_flip : (one other : Segment) → is_alike one other ≡ is_alike other one
+is_alike_flip (Segment.Literal one) (Segment.Literal other) = same_bytes_flip one other
+is_alike_flip (Segment.Literal _) (Segment.Param _) = refl
+is_alike_flip (Segment.Literal _) (Segment.Wild _) = refl
+is_alike_flip (Segment.Param _) (Segment.Literal _) = refl
+is_alike_flip (Segment.Param _) (Segment.Param _) = refl
+is_alike_flip (Segment.Param _) (Segment.Wild _) = refl
+is_alike_flip (Segment.Wild _) (Segment.Literal _) = refl
+is_alike_flip (Segment.Wild _) (Segment.Param _) = refl
+is_alike_flip (Segment.Wild _) (Segment.Wild _) = refl
+
+pub same_shape_same_length : (one other : List Segment) → same_shape one other ≡ true → length one ≡ length other
+same_shape_same_length [] [] _ = refl
+same_shape_same_length [] (_ ∷ _) same = absurd (grind only same)
+same_shape_same_length (_ ∷ _) [] same = absurd (grind only same)
+same_shape_same_length (one ∷ later) (other ∷ rest) same = grind (same, same_shape_same_length later rest)
+
+same_shape_flip : (one other : List Segment) → same_shape one other ≡ same_shape other one
+same_shape_flip [] [] = refl
+same_shape_flip [] (_ ∷ _) = refl
+same_shape_flip (_ ∷ _) [] = refl
+same_shape_flip (one ∷ later) (other ∷ rest) = grind only (is_alike_flip one other, same_shape_flip later rest)
+
+same_route_flip : (one other : Entry) → same_route one other ≡ same_route other one
+same_route_flip one other =
+    grind only (same_bytes_flip one.method other.method, same_shape_flip one.segments other.segments)
+
+conflicts_appended : (routes : List (Entry × Origin)) (route : Entry × Origin) (entry : Entry)
+    → conflicts (routes ++ (route ∷ [])) entry ≡ (conflicts routes entry || same_route route.0 entry)
+conflicts_appended [] route entry = grind
+conflicts_appended (_ ∷ routes) route entry = grind (conflicts_appended routes route entry)
+
+pub unique_appended : (routes : List (Entry × Origin)) (route : Entry × Origin)
+    → unique (routes ++ (route ∷ [])) ≡ (unique routes && not (conflicts routes route.0))
+unique_appended [] route = grind
+unique_appended (first ∷ routes) route =
+    grind only (unique_appended routes route, conflicts_appended routes route first.0,
+      same_route_flip route.0 first.0)
+
+conflicts_before : (routes later : List (Entry × Origin)) (entry : Entry)
+    → conflicts (routes ++ later) entry ≡ false → conflicts routes entry ≡ false
+conflicts_before [] later entry _ = refl
+conflicts_before (_ ∷ routes) later entry none = grind (none, conflicts_before routes later entry)
+
+unique_before : (routes later : List (Entry × Origin)) → unique (routes ++ later) ≡ true → unique routes ≡ true
+unique_before [] later _ = refl
+unique_before (first ∷ routes) later all =
+    grind (all, unique_before routes later, conflicts_before routes later first.0)
+
+-- The first routes of a table without a conflict have none either.
+pub unique_taken : (count : ℕ) (routes : List (Entry × Origin)) → unique routes ≡ true → unique (take count routes) ≡ true
+unique_taken count routes all =
+    unique_before (take count routes) (drop count routes) (ap unique (take-append-drop count routes) ∙ all)
+
+pub keys_appended : (routes : List (Entry × Origin)) (route : Entry × Origin)
+    → keys (routes ++ (route ∷ [])) ≡ keys routes ++ ((route.0.method, route.1.path, route.1.literal) ∷ [])
+keys_appended [] route = refl
+keys_appended (first ∷ routes) route =
+    ap (λ later. (first.0.method, first.1.path, first.1.literal) ∷ later) (keys_appended routes route)
+
+conflicts_moved : (one other : List (Entry × Origin)) (entry : Entry)
+    → Permᴰ one other → conflicts one entry ≡ conflicts other entry
+conflicts_moved _ _ entry Permᴰ.nil = refl
+conflicts_moved _ _ entry (Permᴰ.cons {l₁ = one} {l₂ = other} same moved) =
+    grind only (same, conflicts_moved one other entry moved)
+conflicts_moved _ _ entry (Permᴰ.swap first second) = grind only (first, second)
+conflicts_moved _ _ entry (Permᴰ.trans {l₁ = one} {l₂ = middle} {l₃ = other} left right) =
+    conflicts_moved one middle entry left ∙ conflicts_moved middle other entry right
+
+-- The order of the routes does not matter.
+pub unique_moved : (one other : List (Entry × Origin)) → Permᴰ one other → unique one ≡ unique other
+unique_moved _ _ Permᴰ.nil = refl
+unique_moved _ _ (Permᴰ.cons {b = route} {l₁ = one} {l₂ = other} same moved) =
+    grind only (same, unique_moved one other moved, conflicts_moved one other route.0 moved)
+unique_moved _ _ (Permᴰ.swap {a = one} {b = other} first second) =
+    grind only (first, second, same_route_flip one.0 other.0)
+unique_moved _ _ (Permᴰ.trans {l₁ = one} {l₂ = middle} {l₃ = other} left right) =
+    unique_moved one middle left ∙ unique_moved middle other right
+
+pub by_method_is_total : IsTotalOrder by_method
+by_method_is_total = total_on (λ (route : Entry × Origin). route.0.method) (list_total nat_total)
+
+-- ---- Allow
+
+joined_after : (value : List ℕ) (list : List (List ℕ)) → 0 < length value → joined_onto value list ≡ value ++ separated list
+joined_after value [] _ = sym (append-nil value)
+joined_after value (method ∷ later) some =
+    let longer : List ℕ = (value ++ (44 ∷ 32 ∷ [])) ++ method in
+    let step : joined_onto value (method ∷ later) ≡ joined_onto longer later = grind only some in
+    let more : 0 < length longer =
+      grind only (some, length-append (value ++ (44 ∷ 32 ∷ [])) method, length-append value (44 ∷ 32 ∷ [])) in
+    step ∙ joined_after longer later more ∙ append_assoc (value ++ (44 ∷ 32 ∷ [])) method (separated later)
+    ∙ append_assoc value (44 ∷ 32 ∷ []) (method ++ separated later)
+
+-- The entries have methods, as registration requires.
+abbrev pub HaveMethods : List Entry → Type 0
+HaveMethods entries = (i : ℕ) (entry : Entry) → HasAt entries i entry → 0 < length entry.method
+
+abbrev pub first_is_some : List (List ℕ) → Type 0
+first_is_some [] = ⊤
+first_is_some (method ∷ _) = 0 < length method
+
+methods_are_some : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry)
+    → HaveMethods entries → first_is_some (methods accepts last entries)
+methods_are_some accepts last [] _ = tt
+methods_are_some accepts last (entry ∷ later) have =
+    by_taken (not (same_bytes last entry.method) && accepts entry)
+      (methods_are_some accepts last later λ i. have (suc i))
+  where
+    by_taken : (taken : Bool) → first_is_some (methods accepts last later)
+        → first_is_some (cond taken (entry.method ∷ methods accepts entry.method later) (methods accepts last later))
+    by_taken true _ = have 0 entry refl
+    by_taken false rest = rest
+
+joined_from_nothing : (list : List (List ℕ)) → first_is_some list → joined_onto [] list ≡ joined list
+joined_from_nothing [] _ = refl
+joined_from_nothing (method ∷ later) some = joined_after method later some
+
+-- The value is the methods with a comma and a space between them.
+pub allow_is_joined : (accepts : Entry → Bool) (entries : List Entry) → HaveMethods entries
+    → allow accepts entries ≡ joined (methods accepts [] entries)
+allow_is_joined accepts entries have =
+    joined_from_nothing (methods accepts [] entries) (methods_are_some accepts [] entries have)
+
+-- An accepted entry has its method in the list.
+listed_after : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry) (i : ℕ) (entry : Entry)
+    → HasAt entries i entry → accepts entry ≡ true
+    → (same_bytes last entry.method || has (methods accepts last entries) entry.method) ≡ true
+listed_after accepts last [] i entry at accepted = absurd (grind only at)
+listed_after accepts last (first ∷ later) zero entry at accepted =
+    let itself : same_bytes entry.method entry.method ≡ true = (same_bytes_are_equal entry.method entry.method).1 refl in
+    let same : first ≡ entry = grind only at in
+    by_last (same_bytes last entry.method) refl itself same
+  where
+    by_last : (known : Bool) → same_bytes last entry.method ≡ known → same_bytes entry.method entry.method ≡ true
+        → first ≡ entry
+        → (same_bytes last entry.method || has (methods accepts last (first ∷ later)) entry.method) ≡ true
+    by_last true known _ _ = grind only known
+    by_last false other itself same = grind only (other, itself, same, accepted)
+listed_after accepts last (first ∷ later) (suc i) entry at accepted =
+    by_taken (not (same_bytes last first.method) && accepts first) refl
+      (listed_after accepts first.method later i entry at accepted) (listed_after accepts last later i entry at accepted)
+  where
+    by_taken : (taken : Bool) → (not (same_bytes last first.method) && accepts first) ≡ taken
+        → (same_bytes first.method entry.method || has (methods accepts first.method later) entry.method) ≡ true
+        → (same_bytes last entry.method || has (methods accepts last later) entry.method) ≡ true
+        → (same_bytes last entry.method || has (methods accepts last (first ∷ later)) entry.method) ≡ true
+    by_taken true taken rest _ = grind only (taken, rest)
+    by_taken false skipped _ rest = grind only (skipped, rest)
+
+-- A listed method belongs to an accepted entry.
+abbrev Accepted : (accepts : Entry → Bool) → List Entry → List ℕ → Type 0
+Accepted accepts entries method =
+    (i : ℕ) × (entry : Entry) × HasAt entries i entry × (accepts entry ≡ true) × (entry.method ≡ method)
+
+accepted_later : (accepts : Entry → Bool) (first : Entry) (later : List Entry) (method : List ℕ)
+    → Accepted accepts later method → Accepted accepts (first ∷ later) method
+accepted_later accepts first later method (i, entry, at, accepted, same) = (suc i, entry, at, accepted, same)
+
+accepted_from : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry) (method : List ℕ)
+    → has (methods accepts last entries) method ≡ true → Accepted accepts entries method
+accepted_from accepts last [] method listed = absurd (grind only listed)
+accepted_from accepts last (first ∷ later) method listed =
+    by_taken (not (same_bytes last first.method) && accepts first) refl
+      (accepted_from accepts first.method later method) (accepted_from accepts last later method)
+  where
+    AfterFirst : Type 0
+    AfterFirst = has (methods accepts first.method later) method ≡ true → Accepted accepts later method
+    AfterLast : Type 0
+    AfterLast = has (methods accepts last later) method ≡ true → Accepted accepts later method
+    by_first : (same : Bool) → same_bytes first.method method ≡ same
+        → (not (same_bytes last first.method) && accepts first) ≡ true
+        → AfterFirst → Accepted accepts (first ∷ later) method
+    by_first true same taken _ =
+        (0, first, refl, grind only taken, (same_bytes_are_equal first.method method).0 same)
+    by_first false other taken rest =
+        accepted_later accepts first later method (rest (grind only (listed, taken, other)))
+    by_taken : (taken : Bool) → (not (same_bytes last first.method) && accepts first) ≡ taken
+        → AfterFirst → AfterLast → Accepted accepts (first ∷ later) method
+    by_taken true taken rest _ = by_first (same_bytes first.method method) refl taken rest
+    by_taken false skipped _ rest = accepted_later accepts first later method (rest (grind only (listed, skipped)))
+
+nothing_is_listed : (method : List ℕ) → 0 < length method → same_bytes [] method ≡ false
+nothing_is_listed [] some = absurd (omega only some)
+nothing_is_listed (_ ∷ _) _ = refl
+
+-- `Allow` lists a method just if an entry with that method is accepted.
+pub allow_lists_exactly : (accepts : Entry → Bool) (entries : List Entry) (method : List ℕ) → HaveMethods entries
+    → (has (methods accepts [] entries) method ≡ true) ↔ Accepted accepts entries method
+allow_lists_exactly accepts entries method have =
+    (accepted_from accepts [] entries method, listed)
+  where
+    listed : Accepted accepts entries method → has (methods accepts [] entries) method ≡ true
+    listed (i, entry, at, accepted, same) =
+        subst (λ it. has (methods accepts [] entries) it ≡ true) same
+          (grind only (listed_after accepts [] entries i entry at accepted,
+            nothing_is_listed entry.method (have i entry at)))
+
+joined_is_empty : (list : List (List ℕ)) → first_is_some list → joined list ≡ [] → list ≡ []
+joined_is_empty [] _ _ = refl
+joined_is_empty ([] ∷ _) some _ = absurd (omega only some)
+joined_is_empty ((_ ∷ _) ∷ _) _ empty = absurd (grind only empty)
+
+nothing_accepted : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry)
+    → ((i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false)
+    → methods accepts last entries ≡ []
+nothing_accepted _ _ [] _ = refl
+nothing_accepted accepts last (first ∷ later) none =
+    grind only (none 0 first refl, nothing_accepted accepts last later λ i. none (suc i))
+
+-- The value is empty just if no entry is accepted.
+pub allow_is_empty : (accepts : Entry → Bool) (entries : List Entry) → HaveMethods entries
+    → (allow accepts entries ≡ []) ↔ ((i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false)
+allow_is_empty accepts entries have =
+    (none_accepted, λ none. ap (joined_onto []) (nothing_accepted accepts [] entries none))
+  where
+    none_accepted : allow accepts entries ≡ []
+        → (i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false
+    none_accepted empty i entry at = by_answer (accepts entry) refl
+      where
+        nothing : methods accepts [] entries ≡ []
+        nothing = joined_is_empty (methods accepts [] entries) (methods_are_some accepts [] entries have)
+          (sym (allow_is_joined accepts entries have) ∙ empty)
+        by_answer : (answer : Bool) → accepts entry ≡ answer → accepts entry ≡ false
+        by_answer false refused = refused
+        by_answer true accepted =
+            absurd (grind only (nothing, (allow_lists_exactly accepts entries entry.method have).1
+              (i, entry, at, accepted, refl)))
+
+-- ---- The order of the methods
+
+abbrev order : IsTotalOrder (list_cmp nat_cmp)
+order = list_total nat_total
+
+abbrev AllAbove : List ℕ → List Entry → Type 0
+AllAbove last entries = (i : ℕ) (entry : Entry) → HasAt entries i entry → IsAtMost (list_cmp nat_cmp) last entry.method
+
+abbrev by_name : Entry → Entry → Ordering
+by_name one other = list_cmp nat_cmp one.method other.method
+
+same_or_less : (one other : List ℕ) → same_bytes one other ≡ is_eq (list_cmp nat_cmp one other)
+same_or_less = list_ties (λ x y. is_eq (nat_cmp x y)) nat_cmp λ _ _. refl
+
+less_unless : (answer : Ordering) → answer ≢ Greater → is_eq answer ≡ false → is_less answer ≡ true
+less_unless Less _ _ = refl
+less_unless Equal _ other = absurd (grind only other)
+less_unless Greater at_most _ = absurd (at_most refl)
+
+ascend_from : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry)
+    → AllAbove last entries → IsSorted by_name entries → ascend last (methods accepts last entries) ≡ true
+ascend_from accepts last [] _ _ = refl
+ascend_from accepts last (first ∷ later) above sorted =
+    let rest_sorted : IsSorted by_name later =
+      λ i j x y before here there. sorted (suc i) (suc j) x y (omega only before) here there in
+    by_taken (not (same_bytes last first.method) && accepts first) refl
+      (ascend_from accepts first.method later (λ i entry at. sorted 0 (suc i) first entry omega refl at) rest_sorted)
+      (ascend_from accepts last later (λ i. above (suc i)) rest_sorted)
+  where
+    by_taken : (taken : Bool) → (not (same_bytes last first.method) && accepts first) ≡ taken
+        → ascend first.method (methods accepts first.method later) ≡ true
+        → ascend last (methods accepts last later) ≡ true
+        → ascend last (methods accepts last (first ∷ later)) ≡ true
+    by_taken true taken rest _ =
+        let less : is_less (list_cmp nat_cmp last first.method) ≡ true =
+          less_unless (list_cmp nat_cmp last first.method) (above 0 first refl)
+            (sym (same_or_less last first.method) ∙ grind only taken) in
+        grind only (taken, less, rest)
+    by_taken false skipped _ rest = grind only (skipped, rest)
+
+nothing_is_above : (method : List ℕ) → IsAtMost (list_cmp nat_cmp) [] method
+nothing_is_above [] greater = absurd (grind only greater)
+nothing_is_above (_ ∷ _) greater = absurd (grind only greater)
+
+-- In a table that is sorted by method, the methods of `Allow` ascend strictly, so each comes once.
+pub allow_ascends : (accepts : Entry → Bool) (entries : List Entry) → IsSorted by_name entries
+    → ascend [] (methods accepts [] entries) ≡ true
+allow_ascends accepts entries sorted =
+    ascend_from accepts [] entries (λ _ entry _. nothing_is_above entry.method) sorted
+
+-- ---- The size of the value
+
+abbrev credit : (last every : List ℕ) → ℕ
+credit last every = cond (same_bytes last every) 0 (length every + 2)
+
+narrower_from : (accepts : Entry → Bool) (last every : List ℕ) (entries : List Entry)
+    → width (methods accepts last entries) ≤ width (methods (λ _. true) every entries) + credit last every
+narrower_from accepts last every [] = grind
+narrower_from accepts last every (first ∷ later) =
+    by_cases (same_bytes last first.method) (same_bytes every first.method) (accepts first) refl refl refl
+      ((same_bytes_are_equal first.method first.method).1 refl)
+      (narrower_from accepts last every later) (narrower_from accepts last first.method later)
+      (narrower_from accepts first.method every later) (narrower_from accepts first.method first.method later)
+  where
+    Narrower : (one other : List ℕ) → Type 0
+    Narrower one other =
+        width (methods accepts one later) ≤ width (methods (λ _. true) other later) + credit one other
+    by_cases : (is_last is_every taken : Bool)
+        → same_bytes last first.method ≡ is_last → same_bytes every first.method ≡ is_every → accepts first ≡ taken
+        → same_bytes first.method first.method ≡ true
+        → Narrower last every → Narrower last first.method → Narrower first.method every
+        → Narrower first.method first.method
+        → width (methods accepts last (first ∷ later))
+          ≤ width (methods (λ _. true) every (first ∷ later)) + credit last every
+    by_cases true true _ a b _ _ both _ _ _ = grind only (a, b, both)
+    by_cases true false _ a b _ _ _ now _ _ = grind only (a, b, now)
+    by_cases false true true a b c itself _ _ taken _ =
+        grind only (a, b, c, itself, (same_bytes_are_equal every first.method).0 b, taken)
+    by_cases false true false a b c _ both _ _ _ = grind only (a, b, c, both)
+    by_cases false false true a b c itself _ _ _ taken = grind only (a, b, c, itself, taken)
+    by_cases false false false a b c _ _ now _ _ = grind only (a, b, c, now)
+
+separated_width : (list : List (List ℕ)) → length (separated list) ≡ width list
+separated_width [] = refl
+separated_width (method ∷ later) = grind only (length-append method (separated later), separated_width later)
+
+joined_width : (list : List (List ℕ)) → length (joined list) ≡ width list - 2
+joined_width [] = grind
+joined_width (method ∷ later) = grind only (length-append method (separated later), separated_width later)
+
+-- No value is longer than the one that lists every method, which `build` measures.
+pub allow_fits : (accepts : Entry → Bool) (entries : List Entry) → HaveMethods entries
+    → length (allow accepts entries) ≤ length (allow (λ _. true) entries)
+allow_fits accepts entries have =
+    grind only (allow_is_joined accepts entries have, allow_is_joined (λ _. true) entries have,
+      joined_width (methods accepts [] entries), joined_width (methods (λ _. true) [] entries),
+      narrower_from accepts [] [] entries)
+
+-- ---- Composition
+
+after_choice : (before : List Segment) (first second : Bool) (one two : Option (List Segment))
+    → after before (cond first one (cond second two None))
+      ≡ cond first (after before one) (cond second (after before two) None)
+after_choice _ true _ _ _ = refl
+after_choice _ false true _ _ = refl
+after_choice _ false false _ _ = refl
+
+shifted_bound : (before offset literal : ℕ) → ltb (before + offset) (before + literal) ≡ ltb offset literal
+shifted_bound before offset literal = grind
+
+-- Bytes and segments that come before do not change how the rest compiles.
+shifted : (size literal offset : ℕ) (names : List (List ℕ)) (before done : List Segment) (split : List (List ℕ))
+    → compiled_from (size + literal) (size + offset) names (before ++ done) split
+      ≡ after before (compiled_from literal offset names done split)
+shifted size literal offset names before done [] = refl
+shifted size literal offset names before done (part ∷ later) =
+    let next : ℕ = offset + suc (length part) in
+    let place : (size + offset) + suc (length part) ≡ size + next = omega in
+    let plain : compiled_from (size + literal) (size + next) names ((before ++ done) ++ (Segment.Literal part ∷ [])) later
+        ≡ after before (compiled_from literal next names (done ++ (Segment.Literal part ∷ [])) later) =
+      ap (λ it. compiled_from (size + literal) (size + next) names it later)
+        (append_assoc before done (Segment.Literal part ∷ []))
+      ∙ shifted size literal next names before (done ++ (Segment.Literal part ∷ [])) later in
+    let captured : compiled_from (size + literal) (size + next) (names ++ (drop 1 part ∷ []))
+          ((before ++ done) ++ (capture part ∷ [])) later
+        ≡ after before (compiled_from literal next (names ++ (drop 1 part ∷ [])) (done ++ (capture part ∷ [])) later) =
+      ap (λ it. compiled_from (size + literal) (size + next) (names ++ (drop 1 part ∷ [])) it later)
+        (append_assoc before done (capture part ∷ []))
+      ∙ shifted size literal next (names ++ (drop 1 part ∷ [])) before (done ++ (capture part ∷ [])) later in
+    let choice = after_choice before (ltb offset literal || is_plain part) (is_capture names part later)
+      (compiled_from literal next names (done ++ (Segment.Literal part ∷ [])) later)
+      (compiled_from literal next (names ++ (drop 1 part ∷ [])) (done ++ (capture part ∷ [])) later) in
+    grind only (place, shifted_bound size offset literal, plain, captured, choice)
+
+abbrev spanned : List (List ℕ) → ℕ
+spanned [] = 0
+spanned (part ∷ later) = suc (length part) + spanned later
+
+spanned_before : (byte : ℕ) (split : List (List ℕ)) → is_last split ≡ false
+    → spanned (before_parts byte split) ≡ suc (spanned split)
+spanned_before _ [] some = absurd (grind only some)
+spanned_before _ (_ ∷ _) _ = grind
+
+text_is_spanned : (text : List ℕ) → spanned (parts text) ≡ suc (length text)
+text_is_spanned [] = refl
+text_is_spanned (byte ∷ rest) =
+    grind only (text_is_spanned rest, spanned_before byte (parts rest) (text_is_not_last rest))
+
+path_is_spanned : (path : List ℕ) → spanned (pieces path) ≡ length path
+path_is_spanned [] = refl
+path_is_spanned (_ ∷ text) = text_is_spanned text
+
+before_joined : (byte : ℕ) (split later : List (List ℕ)) → is_last split ≡ false
+    → before_parts byte (split ++ later) ≡ before_parts byte split ++ later
+before_joined _ [] _ some = absurd (grind only some)
+before_joined _ (_ ∷ _) _ _ = refl
+
+text_then_path : (text path : List ℕ) → starts 47 path ≡ true → parts (text ++ path) ≡ parts text ++ pieces path
+text_then_path [] [] slash = absurd (grind only slash)
+text_then_path [] (byte ∷ rest) slash = grind only slash
+text_then_path (byte ∷ text) path slash =
+    grind only (text_then_path text path slash, before_joined byte (parts text) (pieces path) (text_is_not_last text))
+
+path_then_path : (prefix path : List ℕ) → starts 47 path ≡ true → pieces (prefix ++ path) ≡ pieces prefix ++ pieces path
+path_then_path [] _ _ = refl
+path_then_path (_ ∷ text) path slash = text_then_path text path slash
+
+-- Parts that start within the literal bytes stay literal.
+prefix_is_literal : (literal offset : ℕ) (done : List Segment) (split later : List (List ℕ))
+    → offset + spanned split ≤ literal
+    → compiled_from literal offset [] done (split ++ later)
+      ≡ compiled_from literal (offset + spanned split) [] (done ++ literals split) later
+prefix_is_literal literal offset done [] later _ =
+    grind only (append-nil done)
+prefix_is_literal literal offset done (part ∷ split) later within =
+    let here : ltb offset literal ≡ true = grind only within in
+    let place : (offset + suc (length part)) + spanned split ≡ offset + spanned (part ∷ split) = omega in
+    let rest = prefix_is_literal literal (offset + suc (length part)) (done ++ (Segment.Literal part ∷ [])) split later
+      (omega only within) in
+    grind only (here, place, rest, append_assoc done (Segment.Literal part ∷ []) (literals split))
+
+-- A pattern below a prefix compiles to the literal parts of the prefix and then what it compiles to alone.
+-- The prefix may contain the markers of captures.
+pub prefix_composes : (literal : ℕ) (prefix path : List ℕ) → starts 47 path ≡ true
+    → compiled (length prefix + literal) (prefix ++ path) ≡ after (literals (pieces prefix)) (compiled literal path)
+prefix_composes literal prefix path slash =
+    let split : compiled (length prefix + literal) (prefix ++ path)
+        ≡ compiled_from (length prefix + literal) 0 [] [] (pieces prefix ++ pieces path) =
+      ap (compiled_from (length prefix + literal) 0 [] []) (path_then_path prefix path slash) in
+    let first = prefix_is_literal (length prefix + literal) 0 [] (pieces prefix) (pieces path)
+      (omega only (path_is_spanned prefix)) in
+    let second = shifted (length prefix) literal 0 [] (literals (pieces prefix)) [] (pieces path) in
+    split ∙ grind only (first, second, path_is_spanned prefix, append-nil (literals (pieces prefix)))
