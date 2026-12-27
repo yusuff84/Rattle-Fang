@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
+/// While no new connections come, a worker looks for them only at the end of so many turns.
+const MOST_TURNS: u32 = 8;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
@@ -37,8 +39,8 @@ pub(super) mod completion;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-pub(super) use pace::Run;
-use pace::{Habits, InAdvance, Need, OnDemand, Pace, Rest, Worker};
+pub(super) use pace::{Crew, InAdvance};
+use pace::{Habits, Need, OnDemand, Pace, Rest, Run, Worker};
 #[cfg(test)]
 use pace::WATCHERS;
 
@@ -193,9 +195,31 @@ struct Watch {
     pace: Option<Pace>,
 }
 
+/// What a worker does that has come back for a report.
+enum Duty {
+    /// Wait for one. The worker has joined the watch.
+    Wait,
+    /// Take one that is ready. Enough others wait.
+    Look,
+    /// Act on this one.
+    Act(u64),
+}
+
 impl Watch {
     /// Whether nobody waits for reports although a worker rests.
     fn is_unwatched(&self) -> bool { self.watchers == 0 && self.resting != 0 }
+
+    /// Take a report that has left the kernel, or join the watch unless it is full.
+    fn join<W: Worker>(&mut self, worker: &mut W, readiness: &Readiness) -> io::Result<Duty> {
+        let found = worker.come_back(&mut self.pace, self.watchers, readiness)?;
+        if let Some(report) = found {
+            worker.stand_in();
+            return Ok(Duty::Act(report));
+        }
+        if self.watchers >= worker.places(&mut self.pace) { return Ok(Duty::Look); }
+        self.watchers += 1;
+        Ok(Duty::Wait)
+    }
 
     /// Let a resting worker wait for reports. If this returns true, the caller has to wake it.
     fn call(&mut self) -> bool {
@@ -257,9 +281,40 @@ pub(super) struct Pool<'a> {
     habits: Option<Habits>,
 }
 
-/// The worker may not come back soon: it waits for a client or runs code of the application. If the
-/// workers call each other on demand, another one has to wait for reports.
-pub(super) fn cover(crew: Option<&Pool<'_>>) { if let Some(pool) = crew { pool.call_cover(); } }
+/// Only the worker loop knows its kind of worker. Elsewhere the pool tells whether its workers may call each
+/// other on demand.
+impl Crew for Pool<'_> {
+    fn cover(&self) { if self.habits.is_some() { self.call_cover(); } }
+
+    fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run> {
+        let habits = self.habits.as_ref()?;
+        let kind = Habits::kind(method, path);
+        let is_covered = habits.may_be_slow(kind);
+        if !is_covered { return Some(Run { kind, start: now, is_covered }); }
+        self.call_cover();
+        // On one CPU the other worker may have run first.
+        Some(Run { kind, start: Instant::try_now().ok()?, is_covered })
+    }
+
+    fn end(&self, run: Option<Run>) -> Option<Instant> {
+        let run = run?;
+        let now = Instant::try_now().ok()?;
+        self.learn(run, now);
+        Some(now)
+    }
+}
+
+/// When a worker looks for new connections to put in line: at the end of each turn while some come, and
+/// less and less often while none do.
+struct Lookout {
+    /// How many turns have ended since the last look, and how many have to.
+    turns: u32,
+    pause: u32,
+}
+
+impl Lookout {
+    fn new() -> Self { Self { turns: 0, pause: 1 } }
+}
 
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
@@ -310,9 +365,6 @@ impl<'a> Pool<'a> {
         self.watch.lock().unwrap().pace = pace;
     }
 
-    /// The pool itself, if its workers may call each other on demand.
-    fn crew(&self) -> Option<&Self> { if self.habits.is_some() { Some(self) } else { None } }
-
     fn call_cover(&self) {
         let mut watch = self.watch.lock().unwrap();
         let is_called = watch.is_unwatched() && watch.call();
@@ -322,31 +374,24 @@ impl<'a> Pool<'a> {
         if is_called { self.call.notify_one(); }
     }
 
-    /// A handler is about to run. If it may be slow, another worker has to wait for reports.
-    pub(super) fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run> {
-        let habits = self.habits.as_ref()?;
-        let kind = Habits::kind(method, path);
-        let is_covered = habits.may_be_slow(kind);
-        if !is_covered { return Some(Run { kind, start: now, is_covered }); }
-        self.call_cover();
-        // On one CPU the other worker may have run first.
-        Some(Run { kind, start: Instant::try_now().ok()?, is_covered })
+    /// A handler has run until now. The next request of its kind may take as long.
+    fn learn(&self, run: Run, now: Instant) {
+        let Some(habits) = &self.habits else { return };
+        let time = pace::nanos(now, run.start);
+        match (pace::is_slow(time), run.is_covered) {
+            (false, true) => habits.forget(run.kind),
+            (true, false) => if self.surprise(run.start, now) { habits.remember(run.kind, time); },
+            // A slow one stays as it is. The other worker may have delayed it.
+            _ => (),
+        }
     }
 
-    /// The handler has run.
-    pub(super) fn end(&self, run: Run, now: Instant) {
-        let Some(habits) = &self.habits else { return };
-        let time = run.time(now);
-        if run.is_covered {
-            // A slow one stays as it is. The other worker may have delayed it.
-            if !pace::is_slow(time) { habits.forget(run.kind); }
-            return;
-        }
-        if !pace::is_slow(time) { return; }
+    /// Nobody has expected this time. Returns whether requests may have waited.
+    fn surprise(&self, start: Instant, end: Instant) -> bool {
         let mut watch = self.watch.lock().unwrap();
         let is_unwatched = watch.is_unwatched();
-        let Some(pace) = &mut watch.pace else { return };
-        if pace.surprise(run.start, now, is_unwatched) { habits.remember(run.kind, time); }
+        let Some(pace) = &mut watch.pace else { return false };
+        pace.surprise(pace::nanos(start, self.epoch), pace::nanos(end, self.epoch), is_unwatched)
     }
 
     /// Let the workers accept connections, so that a new one needs a single thread to wake.
@@ -390,13 +435,31 @@ impl<'a> Pool<'a> {
     fn announce(&self, listener: &TcpListener) { let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER); }
 
     /// Put the new connections in line behind what is ready. Otherwise requests that come later on
-    /// open connections would overtake them.
-    fn queue_arrivals(&self) {
+    /// open connections would overtake them. If this takes longer than a turn, the rest follows
+    /// after the next one. Returns whether there were any.
+    fn queue_arrivals(&self, start: Instant, turn: Duration) -> bool {
         self.has_followups.store(false, Ordering::Relaxed);
-        for _ in 0..self.count_arrivals().unwrap_or(0) {
-            let Some(lease) = self.arrive() else { return };
+        let count = self.count_arrivals().unwrap_or(0);
+        for _ in 0..count {
+            let Some(lease) = self.arrive() else { break };
+            let is_over = lease.connection.since.duration_since(start) >= turn;
             self.park(lease);
+            if is_over {
+                self.has_followups.store(true, Ordering::Relaxed);
+                break;
+            }
         }
+        count != 0
+    }
+
+    /// A turn of this worker has ended. The report of the listener has its own place in line, but if
+    /// several connections come before a worker takes it, the later ones have none.
+    fn end_turn(&self, now: Instant, turn: Duration, lookout: &mut Lookout) {
+        lookout.turns = lookout.turns.saturating_add(1);
+        if lookout.turns < lookout.pause || !self.has_followups.load(Ordering::Relaxed) { return; }
+        let has_found = self.queue_arrivals(now, turn);
+        lookout.turns = 0;
+        lookout.pause = if has_found { 1 } else { MOST_TURNS.min(2 * lookout.pause) };
     }
 
     /// The length of the listen queue, if the workers accept and the kernel tells it.
@@ -537,7 +600,7 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let is_paced = self.watch.lock().unwrap().pace.is_some();
-        if is_paced { self.work_as(&mut OnDemand::new(), spare) } else { self.work_as(&mut InAdvance, spare) }
+        if is_paced { self.work_as(&mut OnDemand::new(self.epoch), spare) } else { self.work_as(&mut InAdvance, spare) }
     }
 
     // Not inlined, so that a thread has only the frame of its own loop.
@@ -545,18 +608,22 @@ impl<'a> Pool<'a> {
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
+        let mut lookout = Lookout::new();
         while self.step_as(worker, &mut input) {
-            let now = Instant::try_now().ok();
-            worker.finish(now);
+            let mut now = Instant::try_now().ok();
             let is_over = match (start, now) {
                 (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
-            if !is_over { continue; }
-            if self.has_followups.load(Ordering::Relaxed) { self.queue_arrivals(); }
-            // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-            if self.is_crowded(spare) { thread::yield_now(); }
-            start = Instant::try_now().ok();
+            if is_over {
+                if let Some(now) = now { self.end_turn(now, Duration::from_micros(TURN_MICROS), &mut lookout); }
+                // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
+                if self.is_crowded(spare) { thread::yield_now(); }
+                now = Instant::try_now().ok();
+                start = now;
+            }
+            // Until now the worker could take no report.
+            worker.finish(now);
         }
     }
 
@@ -587,7 +654,7 @@ impl<'a> Pool<'a> {
                         if token & DEFERRED_TOKEN == 0 { self.cancel(lease); }
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
-                    } else { self.serve(lease, input); }
+                    } else { self.serve_as(worker, lease, input); }
                 } else if token == LISTENER { self.serve_arrivals(worker, Duration::from_micros(TURN_MICROS), input); }
             }
             Ok(None) => (),
@@ -606,7 +673,7 @@ impl<'a> Pool<'a> {
         let start = Instant::try_now();
         let mut next = self.arrive();
         while let Some(lease) = next {
-            self.serve(lease, input);
+            self.serve_as(worker, lease, input);
             match (&start, Instant::try_now()) {
                 (Ok(start), Ok(now)) if now.duration_since(*start) < turn => (),
                 _ => return,
@@ -618,51 +685,57 @@ impl<'a> Pool<'a> {
 
     /// Give up a deferred response. This runs destructors of the application.
     fn cancel(&self, lease: Lease) {
-        cover(self.crew());
+        self.cover();
         self.release(lease);
     }
 
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
     fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {
-        while !self.join_watch(worker) {
+        loop {
+            match self.join_watch(worker)? {
+                Duty::Act(report) => return Ok(Some(report)),
+                Duty::Wait => break,
+                Duty::Look => (),
+            }
             let ready = self.readiness.look()?;
             if ready.is_some() {
-                let now = worker.now();
-                if worker.stand_in() { self.hand_over(self.watch.lock().unwrap(), worker, now); }
-                worker.begin(now);
+                worker.wake();
+                if worker.stand_in() { self.hand_over(self.watch.lock().unwrap(), worker); } else { worker.begin(); }
                 return Ok(ready);
             }
-            match self.rest(worker) {
-                Some(true) => break,
-                Some(false) => return Ok(Some(BELL)),
-                None => (),
+            match self.rest(worker)? {
+                Duty::Act(report) => return Ok(Some(report)),
+                Duty::Wait => break,
+                Duty::Look => (),
             }
         }
         let report = self.readiness.wait();
-        let now = worker.now();
-        self.leave_watch(worker, now);
-        worker.begin(now);
+        worker.wake();
+        self.leave_watch(worker);
         report
     }
 
-    /// Join the watch, or return false at once if it is full.
-    fn join_watch<W: Worker>(&self, worker: &mut W) -> bool {
+    /// Join the watch unless it is full.
+    fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
         let mut watch = self.watch.lock().unwrap();
-        let places = worker.places(&mut watch.pace);
-        if watch.watchers >= places { return false; }
-        watch.watchers += 1;
-        true
+        let duty = watch.join(worker, &self.readiness)?;
+        if let Duty::Act(_) = duty { self.hand_over(watch, worker); }
+        Ok(duty)
     }
 
-    /// Join the watch. While it is full, rest until another worker calls. Returns false if the worker has
-    /// to retire, and nothing if it has to look for reports itself.
-    fn rest<W: Worker>(&self, worker: &mut W) -> Option<bool> {
+    /// Join the watch. While it is full, rest until another worker calls, or until this one has to look for
+    /// reports itself.
+    fn rest<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
         let mut watch = self.watch.lock().unwrap();
-        let places = worker.places(&mut watch.pace);
-        if watch.watchers < places {
-            watch.watchers += 1;
-            return Some(true);
+        let duty = watch.join(worker, &self.readiness)?;
+        match duty {
+            Duty::Look => (),
+            Duty::Wait => return Ok(Duty::Wait),
+            duty => {
+                self.hand_over(watch, worker);
+                return Ok(duty);
+            }
         }
         watch.resting += 1;
         while watch.called == 0 && watch.retiring == 0 {
@@ -682,33 +755,39 @@ impl<'a> Pool<'a> {
             };
             if has_to_look && watch.called == 0 {
                 watch.resting -= 1;
-                return None;
+                return Ok(Duty::Look);
             }
         }
-        if watch.called != 0 {
-            watch.called -= 1;
-            return Some(true);
+        if watch.called == 0 {
+            // This worker has not been called and owns no connection. It takes one
+            // retirement reservation instead of joining the readiness watch.
+            watch.retiring -= 1;
+            watch.resting -= 1;
+            watch.live -= 1;
+            return Ok(Duty::Act(BELL));
         }
-        // This worker has not been called and owns no connection. It takes one
-        // retirement reservation instead of joining the readiness watch.
-        watch.retiring -= 1;
-        watch.resting -= 1;
-        watch.live -= 1;
-        Some(false)
+        // The call has given the worker its place in the watch, but whoever waits there does not see a
+        // report that has left the kernel.
+        watch.called -= 1;
+        let found = worker.answer(&mut watch.pace);
+        let Some(report) = found else { return Ok(Duty::Wait) };
+        watch.watchers -= 1;
+        self.hand_over(watch, worker);
+        Ok(Duty::Act(report))
     }
 
-    fn leave_watch<W: Worker>(&self, worker: &mut W, now: Option<Instant>) {
+    fn leave_watch<W: Worker>(&self, worker: &mut W) {
         let mut watch = self.watch.lock().unwrap();
         watch.watchers -= 1;
-        self.hand_over(watch, worker, now);
+        self.hand_over(watch, worker);
     }
 
-    /// A worker takes a report. If nobody waits for the next one, it calls a resting worker first, so
-    /// that this one never waits for a handler. At the end the workers call each other this way. On demand
-    /// it only makes sure that a resting worker looks for reports now and then.
-    fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W, now: Option<Instant>) {
+    /// A worker takes a report, and its step begins. If nobody waits for the next one, it calls a resting
+    /// worker first, so that this one never waits for a handler. At the end the workers call each other this
+    /// way. On demand it only makes sure that a resting worker looks for reports now and then.
+    fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
         let (watchers, resting) = (watch.watchers, watch.resting);
-        let need = worker.take(&mut watch.pace, now, watchers, resting);
+        let need = worker.take(&mut watch.pace, watchers, resting);
         let is_called = match need {
             Need::Nothing => false,
             Need::Watcher => watch.call(),
@@ -716,6 +795,7 @@ impl<'a> Pool<'a> {
         };
         drop(watch);
         if is_called { self.call.notify_one(); }
+        worker.begin();
     }
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
@@ -822,7 +902,16 @@ impl<'a> Pool<'a> {
         self.finish(Lease { index, turn, connection });
     }
 
-    fn serve(&self, mut lease: Lease, input: &mut Input) {
+    /// Serve a connection like a worker of this pool.
+    #[cfg(test)]
+    fn serve(&self, lease: Lease, input: &mut Input) {
+        if self.habits.is_none() { return self.serve_as(&InAdvance, lease, input); }
+        let mut worker = OnDemand::new(self.epoch);
+        worker.wake();
+        self.serve_as(&worker, lease, input);
+    }
+
+    fn serve_as<W: Worker>(&self, worker: &W, mut lease: Lease, input: &mut Input) {
         if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
@@ -841,20 +930,21 @@ impl<'a> Pool<'a> {
             Err(_) => return self.release(lease),
         };
         if lease.connection.served != 0 {
-            let Ok(now) = Instant::try_now() else { return self.finish(lease) };
+            let Some(now) = worker.arrival() else { return self.finish(lease) };
             lease.connection.since = now;
             if self.is_shared.load(Ordering::Relaxed) { self.has_followups.store(true, Ordering::Relaxed); }
         }
-        self.exchange(lease, input);
+        worker.exchange(self, lease, input);
+    }
+
+    /// Go on with the requests behind the one that waited for its response.
+    fn exchange_from(&self, lease: Lease, input: &mut Input, followup: bool) {
+        self.exchange(self, lease, input, followup);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange(&self, lease: Lease, input: &mut Input) {
-        self.exchange_from(lease, input, false);
-    }
-
-    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
+    fn exchange<C: Crew>(&self, crew: &C, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
@@ -863,7 +953,7 @@ impl<'a> Pool<'a> {
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
-                self.defer_limit != 0, Some(&self.open), completion, self.crew());
+                self.defer_limit != 0, Some(&self.open), completion, crew);
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
@@ -886,7 +976,7 @@ impl<'a> Pool<'a> {
 
     fn reject_deferred(&self, mut lease: Lease, version: crate::protocol::Version, is_head: bool) {
         // The continuation goes afterwards, and its destructor belongs to the application.
-        cover(self.crew());
+        self.cover();
         if let (Ok(start), Some(wire)) = (Instant::try_now(), crate::protocol::application_error(version,
             crate::ApplicationError::ServiceUnavailable, is_head)) {
             if write_response(&mut lease.connection.stream, &wire, false,
@@ -957,7 +1047,7 @@ impl<'a> Pool<'a> {
     }
 
     fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {
-        cover(self.crew());
+        self.cover();
         let turn = identity::advance(lease.turn);
         // Refuse before consuming the callback or reporting a resumed wait.
         // release removes the still-owned wait and returns its charge once.
@@ -1145,7 +1235,7 @@ impl<'a> Pool<'a> {
                 let wire = result.into_wire(pending.reply.version, pending.reply.is_head, reuse);
                 let written = match (wire.as_ref(), Instant::try_now()) {
                     (Some(wire), Ok(start)) if start < pending.reply.owner.deadline && self.may_continue() =>
-                        write_in_time(&mut lease.connection.stream, wire.bytes(), reuse, self.crew(),
+                        write_in_time(&mut lease.connection.stream, wire.bytes(), reuse, self,
                             || remaining(start, self.config.write_timeout, self.config.write_timeout)),
                     _ => None,
                 };
@@ -1178,7 +1268,7 @@ impl<'a> Pool<'a> {
     /// Commit the upgrade only after a bounded session slot is reserved. The
     /// active lease remains the sole owner of the socket and unread HTTP bytes.
     fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler) {
-        cover(self.crew());
+        self.cover();
         if !self.enroll(&mut lease) { return self.release(lease); }
         let Ok(start) = Instant::try_now() else { return self.finish(lease); };
         let Some(permit) = self.reserve_upgrade() else {
@@ -1207,7 +1297,7 @@ impl<'a> Pool<'a> {
     }
 
     fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {
-        cover(self.crew());
+        self.cover();
         let connection = &mut lease.connection;
         let Some(session) = &mut connection.session else { return self.release(lease); };
         if !self.may_continue() {
@@ -1331,10 +1421,25 @@ impl<'a> Pool<'a> {
             &mut [0; 1024], || Instant::try_now().ok());
     }
 
+    /// Give slots to the connections that a stop has left in the listen queue. The workers no longer
+    /// accept, and the acceptor would only have looked for connections later.
+    fn admit_rest(&self) {
+        let shared = self.arrivals.read().unwrap().clone();
+        let Some(listener) = shared else { return };
+        for _ in 0..readiness::count_waiting(&listener).unwrap_or(0) {
+            match (listener.accept(), Instant::try_now()) {
+                (Ok((stream, peer)), Ok(now)) => self.admit(stream, Some(peer), now),
+                (Err(error), _) if retry_accept(&error) => (),
+                _ => return,
+            }
+        }
+    }
+
     /// Release the listener that `accept` owns. No waiting connection starts a
     /// request meanwhile, and none starts at all after a failure.
     pub(super) fn end_admission<F>(&self, accept: F, outcome: io::Result<()>, drain_timeout: Duration)
         -> io::Result<Instant> {
+        if outcome.is_ok() { self.admit_rest(); }
         let mut gate = self.gate.lock().unwrap();
         self.open.store(false, Ordering::Release);
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
@@ -2253,7 +2358,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(&mut InAdvance)); }
+        for _ in 0..WATCHERS { assert!(matches!(pool.join_watch(&mut InAdvance), Ok(Duty::Wait))); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);

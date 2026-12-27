@@ -65,6 +65,9 @@ static void dial(struct worker *w, int poll, struct connection *c) {
     if (epoll_ctl(poll, EPOLL_CTL_ADD, c->wire, &event)) fail("epoll_ctl");
 }
 
+/* Every second connection of a mixed load has one request only. */
+static int kind(const struct worker *w, long number) { return w->mixed && number % 2 ? 1 : w->batch; }
+
 static void *work(void *data) {
     struct worker *w = data;
     if (w->pinned) pin(w->number);
@@ -75,8 +78,7 @@ static void *work(void *data) {
     pthread_barrier_wait(&barrier);
     w->begin = now();
     long started = 0;
-    for (int i = 0; i < w->count; i++) all[i].batch = w->mixed && i % 2 ? 1 : w->batch;
-    for (int i = 0; i < w->count && started < w->total; i++, open++) { started += all[i].batch; dial(w, poll, &all[i]); }
+    for (int i = 0; i < w->count && started < w->total; i++, open++) { all[i].batch = kind(w, i); started += all[i].batch; dial(w, poll, &all[i]); }
     while (open) {
         int ready = epoll_wait(poll, events, 64, 10000);
         if (ready < 0 && errno == EINTR) continue;
@@ -98,7 +100,7 @@ static void *work(void *data) {
             w->answer[w->done++] = time - c->sent;
             if (--c->left) { c->start = now(); ask(c); continue; }
             close(c->wire);
-            if (started < w->total) { started += c->batch; dial(w, poll, c); } else open--;
+            if (started < w->total) { c->batch = kind(w, w->dials); started += c->batch; dial(w, poll, c); } else open--;
         }
     }
     w->end = now();
