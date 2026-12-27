@@ -308,6 +308,7 @@ NATIVE_NAMES = (
     "fang::pool::graceful_release_excludes_first_requests",
     "fang::pool::late_report_does_not_reach_the_next_connection_of_a_slot",
     "fang::pool::lingering_ends_at_the_time_and_byte_limits",
+    "fang::pool::pace::a_busy_time_does_not_end_calls_in_advance_after_a_surprise",
     "fang::pool::pace::a_kind_of_request_may_be_slow_until_enough_of_them_were_fast",
     "fang::pool::pace::a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free",
     "fang::pool::pace::a_slow_request_has_a_part_in_every_surprise_since_its_start",
