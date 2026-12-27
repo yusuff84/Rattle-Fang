@@ -647,11 +647,20 @@ fn constant_arrivals_do_not_keep_the_acceptor_from_the_workers() {
 }
 
 #[test]
-fn a_worker_calls_another_when_it_is_behind_or_the_acceptor_is_late() {
+fn a_worker_calls_another_when_it_is_behind_or_after_a_long_step_or_without_the_acceptor() {
     call_after(true, |pool, worker, now| {
         worker.begin(Some(now));
         worker.end(Some(pace::later(now, 90)));
         leave(pool, worker, pace::later(now, 100));
+        assert_eq!(resting(pool), 0);
+    });
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        assert_eq!(resting(pool), 1);
+        worker.end(Some(pace::later(now, 200)));
+        assert!(pool.join_watch(worker, false));
+        // This worker has rested, so it is not behind.
+        leave(pool, worker, pace::later(now, 1_000));
         assert_eq!(resting(pool), 0);
     });
     call_after(true, |pool, worker, now| {

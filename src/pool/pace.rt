@@ -8,11 +8,10 @@
 //!
 //! On demand: one worker takes report after report. It calls another one when it falls
 //! behind and a CPU is free. This needs many short steps. The acceptor allows it for a few
-//! milliseconds at a time, and looks after the reports when the worker stays away.
+//! milliseconds at a time, and calls a worker when one stays away.
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
-use std::os::linux;
 use std::time::{Duration, Instant};
 
 /// Workers that wait for reports at the same time while they call in advance. Every
@@ -27,19 +26,18 @@ const LEASE_MILLIS: u64 = 4;
 const COUNT_MILLIS: u64 = 10;
 const BUSY_REPORTS: u32 = 20;
 /// After a step this long the workers call in advance for `ADVANCE_FACTOR` times as long.
-/// So others wait for such steps during a small part of the time.
-const LONG_STEP_MICROS: u128 = 50;
-const ADVANCE_FACTOR: u64 = 256;
+/// Then at most one request in 256 waits for a long step: if long steps take the share `s`
+/// of the time, the workers call on demand during `1 - 64 * s` of it.
+const LONG_MICROS: u128 = 200;
+const ADVANCE_FACTOR: u64 = 64;
 /// Longer steps count as this one.
-const MAX_STEP_MICROS: u128 = 4_000;
-/// A worker that stays away for this long probably waits for something.
+const MAX_LONG_MICROS: u128 = 16_000;
+/// While a worker has been away for this long, the others call in advance.
 const AWAY_MICROS: u64 = 500;
+/// After this time they no longer wait for its return, so a stream does not slow down the server.
+const GONE_MILLIS: u64 = 1_000;
 /// A worker that had no rest for this long has more to do than it can.
 const BEHIND_MICROS: u64 = 100;
-/// One in this many steps of a worker is checked for waits.
-const CHECKED_STEP: u32 = 16;
-/// Linux `RUSAGE_THREAD`.
-const THIS_THREAD: u32 = 1;
 
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
@@ -52,8 +50,6 @@ pub(super) struct Pace {
     taken: u32,
     counted: Option<Instant>,
     is_busy: bool,
-    /// When the last waiting worker left without a call.
-    left: Option<Instant>,
     /// When the current step of each worker began.
     steps: Vec<Option<Instant>>,
     /// Workers in a step.
@@ -66,7 +62,7 @@ impl Pace {
     pub(super) fn new(cpus: usize) -> Self {
         Self {
             cpus, on_demand_until: None, in_advance_until: None, taken: 0, counted: None, is_busy: false,
-            left: None, steps: Vec::new(), active: 0, away: 0,
+            steps: Vec::new(), active: 0, away: 0,
         }
     }
 
@@ -74,23 +70,17 @@ impl Pace {
     pub(super) fn begin_step(&mut self, worker: &mut Worker, is_last: bool) -> bool {
         self.taken = self.taken.saturating_add(1);
         self.note(worker, worker.began);
-        self.left = None;
         if !is_last { return false; }
         if !self.is_on_demand(worker.began) { return true; }
-        if self.is_behind(worker) {
-            // The called worker needs time to wake up and help.
-            worker.busy_since = worker.began;
-            return true;
-        }
-        self.left = worker.began;
-        false
+        if !self.is_behind(worker) { return false; }
+        // The called worker needs time to wake up and help.
+        worker.busy_since = worker.began;
+        true
     }
 
     /// A worker comes back.
     pub(super) fn end_step(&mut self, worker: &mut Worker) {
-        if let (Some(began), Some(ended)) = (worker.began, worker.ended) {
-            self.learn(ended, passed(ended, began), worker.has_waited);
-        }
+        if let (Some(began), Some(ended)) = (worker.began, worker.ended) { self.learn(ended, passed(ended, began)); }
         // It may find the next report at once.
         self.note(worker, worker.ended);
     }
@@ -103,19 +93,22 @@ impl Pace {
 
     /// The acceptor comes back. Returns whether the workers may call on demand until the
     /// next time. If not, somebody has to wait for reports from now on.
-    pub(super) fn look(&mut self, now: Instant, is_watched: bool) -> bool {
-        if let (Some(left), false) = (self.left, is_watched) {
-            let away = passed(now, left);
-            if away >= Duration::from_micros(AWAY_MICROS) { self.learn(now, away, true); }
+    pub(super) fn look(&mut self, now: Instant) -> bool {
+        let mut is_away = false;
+        self.away = 0;
+        for step in &self.steps {
+            let Some(began) = step else { continue };
+            let time = passed(now, *began);
+            if time < Duration::from_micros(AWAY_MICROS) { continue; }
+            self.away += 1;
+            is_away = is_away || time < Duration::from_millis(GONE_MILLIS);
         }
-        let limit = Duration::from_micros(AWAY_MICROS);
-        self.away = self.steps.iter().filter(|step| matches!(step, Some(began) if passed(now, *began) >= limit)).count();
         if self.counted.map_or(true, |since| passed(now, since) >= Duration::from_millis(COUNT_MILLIS)) {
             self.is_busy = self.taken >= BUSY_REPORTS;
             self.taken = 0;
             self.counted = Some(now);
         }
-        let is_allowed = self.is_busy && self.in_advance_until.map_or(true, |until| now >= until);
+        let is_allowed = self.is_busy && !is_away && self.in_advance_until.map_or(true, |until| now >= until);
         self.on_demand_until = if is_allowed { now.checked_add(Duration::from_millis(LEASE_MILLIS)) } else { None };
         is_allowed
     }
@@ -127,14 +120,14 @@ impl Pace {
         }
     }
 
-    /// A step has taken this long, or it already goes on for so long.
-    fn learn(&mut self, now: Instant, spent: Duration, has_waited: bool) {
+    /// A step has taken this long.
+    fn learn(&mut self, now: Instant, spent: Duration) {
         let micros = spent.as_micros();
-        if micros < LONG_STEP_MICROS && !has_waited { return; }
+        if micros < LONG_MICROS { return; }
         self.on_demand_until = None;
-        let time = Duration::from_micros(micros.min(MAX_STEP_MICROS) as u64 * ADVANCE_FACTOR);
+        let time = Duration::from_micros(micros.min(MAX_LONG_MICROS) as u64 * ADVANCE_FACTOR);
         let Some(until) = now.checked_add(time) else { return };
-        // A short step does not end the time after a longer one.
+        // A long step does not end the time after a longer one.
         if self.in_advance_until.map_or(true, |last| last < until) { self.in_advance_until = Some(until); }
     }
 
@@ -162,21 +155,14 @@ impl Pace {
 pub(super) struct Worker {
     /// Its place in the list of steps.
     place: Option<usize>,
-    began: Option<Instant>,
+    pub(super) began: Option<Instant>,
     ended: Option<Instant>,
     /// Since then the worker has found every report almost at once.
     busy_since: Option<Instant>,
-    /// Steps before the next checked one.
-    unchecked: u32,
-    /// How often this thread had waited before a checked step.
-    waits: Option<u64>,
-    has_waited: bool,
 }
 
 impl Worker {
-    pub(super) fn new() -> Self {
-        Self { place: None, began: None, ended: None, busy_since: None, unchecked: 0, waits: None, has_waited: false }
-    }
+    pub(super) fn new() -> Self { Self { place: None, began: None, ended: None, busy_since: None } }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
@@ -188,29 +174,14 @@ impl Worker {
         };
         if has_rested { self.busy_since = now; }
         self.began = now;
-        self.waits = if self.unchecked == 0 { waits() } else { None };
-        self.unchecked = if self.unchecked == 0 { CHECKED_STEP - 1 } else { self.unchecked - 1 };
     }
 
     /// The worker has acted on its report.
-    pub(super) fn end(&mut self, now: Option<Instant>) {
-        self.ended = now;
-        self.has_waited = self.waits.is_some() && waits() != self.waits;
-        // The next step will probably wait too.
-        if self.has_waited { self.unchecked = 0; }
-    }
+    pub(super) fn end(&mut self, now: Option<Instant>) { self.ended = now; }
 }
 
 /// Zero if `since` is later. Another thread may have read the clock in between.
 fn passed(now: Instant, since: Instant) -> Duration { now.checked_duration_since(since).unwrap_or(Duration::ZERO) }
-
-/// How often this thread has given up its CPU to wait for something.
-fn waits() -> Option<u64> {
-    let mut usage = [0u8; 144];
-    if linux::getrusage(THIS_THREAD, &mut usage) != 0 { return None; }
-    // Linux x86-64 rusage: two times of 16 bytes, then 14 counters. `ru_nvcsw` is the 13th.
-    Some(u64::from_le_bytes([usage[128], usage[129], usage[130], usage[131], usage[132], usage[133], usage[134], usage[135]]))
-}
 
 #[cfg(test)]
 pub(super) fn later(start: Instant, micros: u64) -> Instant { start.checked_add(Duration::from_micros(micros)).unwrap() }
@@ -224,8 +195,6 @@ fn takes(pace: &mut Pace, worker: &mut Worker, now: Instant) -> bool {
 
 #[cfg(test)]
 fn comes_back(pace: &mut Pace, worker: &mut Worker, now: Instant) {
-    // The steps of these tests have no thread that could wait.
-    worker.waits = None;
     worker.end(Some(now));
     pace.end_step(worker);
 }
@@ -239,7 +208,7 @@ pub(super) fn allowed(cpus: usize, now: Instant) -> (Pace, Worker) {
         comes_back(&mut pace, &mut worker, now);
     }
     pace.wait(&mut worker);
-    assert!(pace.look(now, true));
+    assert!(pace.look(now));
     (pace, worker)
 }
 
@@ -260,105 +229,98 @@ fn workers_call_on_demand_only_with_many_reports_and_an_acceptor() {
     assert_eq!(pace.places(&worker), WATCHERS);
     assert!(takes(&mut pace, &mut worker, later(now, 4_000)));
     comes_back(&mut pace, &mut worker, later(now, 4_010));
+    pace.wait(&mut worker);
     // The count starts again every ten milliseconds.
-    assert!(pace.look(later(now, 9_999), true));
-    assert!(!pace.look(later(now, 10_000), true));
+    assert!(pace.look(later(now, 9_999)));
+    assert!(!pace.look(later(now, 10_000)));
     for reports in [BUSY_REPORTS - 1, BUSY_REPORTS] {
         let now = later(now, 10_000 + 10_000 * u64::from(reports));
-        pace.look(now, true);
+        pace.look(now);
         for _ in 0..reports {
             assert!(takes(&mut pace, &mut worker, now));
             comes_back(&mut pace, &mut worker, now);
         }
-        assert_eq!(pace.look(later(now, 10_000), true), reports == BUSY_REPORTS);
+        pace.wait(&mut worker);
+        assert_eq!(pace.look(later(now, 10_000)), reports == BUSY_REPORTS);
     }
 }
 
 #[test]
 fn a_long_step_ends_calls_on_demand_for_a_bounded_time() {
     let now = Instant::now();
-    let (mut pace, mut worker) = allowed(1, now);
-    assert!(!takes(&mut pace, &mut worker, now));
-    comes_back(&mut pace, &mut worker, later(now, 49));
-    assert_eq!(pace.places(&worker), 1);
-    for (step, time) in [(50, 12_800), (4_000, 1_024_000), (60_000_000, 1_024_000)] {
+    for (step, time) in [(200, 12_800), (16_000, 1_024_000), (60_000_000, 1_024_000)] {
         let (mut pace, mut worker) = allowed(1, now);
         assert!(!takes(&mut pace, &mut worker, now));
         let end = later(now, step);
         comes_back(&mut pace, &mut worker, end);
         assert_eq!(pace.places(&worker), WATCHERS);
+        pace.wait(&mut worker);
         // The server stays busy.
         pace.counted = Some(later(end, time));
-        assert!(!pace.look(later(end, time - 1), true));
-        assert!(pace.look(later(end, time), true));
+        assert!(!pace.look(later(end, time - 1)));
+        assert!(pace.look(later(end, time)));
     }
-    // A shorter step does not bring the end of this time forward.
     let (mut pace, mut worker) = allowed(1, now);
-    for (start, end) in [(0, 1_000), (1_000, 1_050)] {
+    assert!(!takes(&mut pace, &mut worker, now));
+    comes_back(&mut pace, &mut worker, later(now, 199));
+    assert_eq!(pace.places(&worker), 1);
+    // A long step does not bring the end of the time after a longer one forward.
+    for (start, end) in [(3_000, 4_000), (4_000, 4_200)] {
         worker.begin(Some(later(now, start)));
         pace.begin_step(&mut worker, true);
         comes_back(&mut pace, &mut worker, later(now, end));
     }
-    pace.counted = Some(later(now, 257_000));
-    assert!(!pace.look(later(now, 256_999), true));
-    assert!(pace.look(later(now, 257_000), true));
+    pace.wait(&mut worker);
+    pace.counted = Some(later(now, 68_000));
+    assert!(!pace.look(later(now, 67_999)));
+    assert!(pace.look(later(now, 68_000)));
 }
 
 #[test]
-fn the_acceptor_notices_that_nobody_comes_back() {
+fn workers_call_in_advance_while_one_is_away() {
     let now = Instant::now();
-    for (micros, is_watched, is_allowed) in [(499, false, true), (500, false, false), (500, true, true)] {
+    for (micros, is_allowed) in [(499, true), (500, false), (999_999, false), (1_000_000, true)] {
         let (mut pace, mut worker) = allowed(1, now);
-        assert!(!takes(&mut pace, &mut worker, later(now, 100)));
-        assert_eq!(pace.look(later(now, 100 + micros), is_watched), is_allowed);
+        assert!(!takes(&mut pace, &mut worker, now));
+        pace.counted = Some(later(now, micros));
+        assert_eq!(pace.look(later(now, micros)), is_allowed);
     }
-    // A worker that has come back and left again is not away for long.
+    // One that has come back and left again is not away for long.
     let (mut pace, mut worker) = allowed(1, now);
     for start in [100, 550] {
         assert!(!takes(&mut pace, &mut worker, later(now, start)));
         comes_back(&mut pace, &mut worker, later(now, start + 10));
     }
-    assert!(pace.look(later(now, 1_049), false));
-    // One that has called another worker may stay.
-    assert!(takes(&mut pace, &mut worker, later(now, 9_000)));
-    assert!(pace.look(later(now, 9_900), false));
+    assert!(pace.look(later(now, 1_059)));
+    assert!(!pace.look(later(now, 1_060)));
+    pace.wait(&mut worker);
+    assert!(pace.look(later(now, 1_061)));
 }
 
 #[test]
 fn a_worker_calls_for_help_only_when_it_is_behind_and_a_cpu_is_free() {
     let now = Instant::now();
-    for (cpus, others, is_helped) in [(1, 0, false), (2, 0, true), (2, 1, false), (3, 1, true), (3, 2, false)] {
+    // The first ones began their steps long ago. They probably wait and need no CPU.
+    for (cpus, away, others, is_helped) in [(1, 0, 0, false), (2, 0, 0, true), (2, 0, 1, false), (2, 1, 0, true),
+        (2, 2, 1, false), (3, 0, 1, true), (3, 1, 2, false)] {
         let (mut pace, mut worker) = allowed(cpus, now);
-        // Other workers have begun their steps at the same time or a little later.
-        for index in 0..others {
+        for index in 0..away + others {
             let mut other = Worker::new();
-            other.begin(Some(later(now, 90 + index * 20)));
+            // Some begin at the same time as this worker, some a little later.
+            other.begin(Some(if index < away { now } else { later(now, 1_000_090 + index * 20) }));
             pace.begin_step(&mut other, false);
         }
-        for start in [0, 25, 50, 75, 100, 125] {
-            let is_called = takes(&mut pace, &mut worker, later(now, start));
+        let start = 1_000_000;
+        pace.counted = Some(later(now, start));
+        assert!(pace.look(later(now, start)));
+        for time in [0, 20, 40, 60, 80, 100, 120] {
+            let is_called = takes(&mut pace, &mut worker, later(now, start + time));
             // It has asked for help, so it waits before it asks again.
-            assert_eq!((cpus, others, start, is_called), (cpus, others, start, is_helped && start == 100));
-            comes_back(&mut pace, &mut worker, later(now, start + 20));
+            assert_eq!((cpus, away, others, time, is_called), (cpus, away, others, time, is_helped && time == 100));
+            comes_back(&mut pace, &mut worker, later(now, start + time + 15));
         }
-    }
-    // A step that goes on for long does not need its CPU.
-    for (time, is_helped) in [(499, false), (500, true)] {
-        let (mut pace, mut worker) = allowed(2, now);
-        let mut other = Worker::new();
-        other.begin(Some(now));
-        pace.begin_step(&mut other, false);
-        assert!(pace.look(later(now, time), true));
-        for start in [500, 525, 550, 575, 600] {
-            assert_eq!(takes(&mut pace, &mut worker, later(now, start)), is_helped && start == 600);
-            comes_back(&mut pace, &mut worker, later(now, start + 20));
-        }
-        // It comes back and waits.
-        other.waits = None;
-        other.end(Some(later(now, 620)));
-        pace.wait(&mut other);
         pace.wait(&mut worker);
-        assert_eq!(pace.active, 0);
+        assert_eq!(pace.active as u64, away + others);
     }
 }
 
@@ -378,27 +340,4 @@ fn a_worker_rests_when_it_waits_for_half_of_its_last_step() {
     worker.end(None);
     worker.begin(Some(later(now, 60)));
     assert!(worker.busy_since == Some(later(now, 60)));
-}
-
-#[test]
-fn a_step_that_waits_counts_as_long() {
-    let now = Instant::now();
-    let (mut pace, mut worker) = allowed(1, now);
-    worker.unchecked = 0;
-    assert!(!takes(&mut pace, &mut worker, now));
-    std::thread::sleep(Duration::from_millis(1));
-    worker.end(Some(later(now, 10)));
-    assert!(worker.has_waited);
-    pace.end_step(&mut worker);
-    assert_eq!(pace.places(&worker), WATCHERS);
-    // The step took ten microseconds.
-    assert!(!pace.look(later(now, 10 + 2_559), true));
-    assert!(pace.look(later(now, 10 + 2_560), true));
-    // The next step is checked too, and then one in sixteen.
-    for step in 0..=16 {
-        worker.begin(Some(now));
-        assert_eq!(worker.waits.is_some(), step % 16 == 0);
-        worker.end(Some(now));
-        assert!(!worker.has_waited);
-    }
 }

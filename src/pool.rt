@@ -215,10 +215,9 @@ impl<'a> Pool<'a> {
     pub(super) fn look_after(&self, now: Instant) -> u64 {
         if !self.is_paced { return TICK_MILLIS; }
         let mut watch = self.watch.lock().unwrap();
-        let is_watched = watch.watchers != 0;
-        let is_on_demand = watch.pace.as_mut().map_or(false, |pace| pace.look(now, is_watched));
+        let is_on_demand = watch.pace.as_mut().map_or(false, |pace| pace.look(now));
         if is_on_demand { return LOOK_MILLIS; }
-        let is_called = !is_watched && watch.call();
+        let is_called = watch.watchers == 0 && watch.call();
         drop(watch);
         if is_called { self.call.notify_one(); }
         TICK_MILLIS
