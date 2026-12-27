@@ -1278,7 +1278,8 @@ fn a_worker_calls_another_one_while_many_reports_wait() {
         let mut pool = Pool::new(count, Service::Fixed, &config, &stop, 1).unwrap();
         on_demand(&mut pool);
         let pool = &pool;
-        assert!(joins(pool, &mut OnDemand::new(pool.epoch)));
+        // Both places of those that wait are taken, so the next worker rests.
+        for _ in 0..2 { assert!(joins(pool, &mut OnDemand::new(pool.epoch))); }
         thread::scope(|scope| {
             scope.spawn(|| pool.work(0));
             wait_until("the rest of the worker", || resting(pool) == 1);
