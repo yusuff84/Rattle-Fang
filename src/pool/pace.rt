@@ -70,6 +70,14 @@ impl Pace {
     /// Returns whether it has to call another one.
     pub(super) fn leave(&mut self, worker: &mut Worker, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
         self.taken = self.taken.saturating_add(1);
+        if self.on_demand_until.is_some() { return self.leave_on_demand(worker, now, watchers, resting); }
+        worker.busy = 0;
+        watchers == 0
+    }
+
+    // Not inlined, so that calls on demand stay out of the worker loop while they are off.
+    #[inline(never)]
+    fn leave_on_demand(&mut self, worker: &mut Worker, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
         match (self.on_demand_until, now) {
             (Some(until), Some(now)) if now < until => self.is_behind(worker, now, watchers, resting),
             _ => {
@@ -95,6 +103,12 @@ impl Pace {
 
     /// A worker has come back. Returns how many may wait for reports now.
     pub(super) fn places(&mut self, worker: &Worker) -> usize {
+        if self.on_demand_until.is_some() { self.places_on_demand(worker) } else { WATCHERS }
+    }
+
+    // Not inlined for the same reason as `leave_on_demand`.
+    #[inline(never)]
+    fn places_on_demand(&mut self, worker: &Worker) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
         if worker.handlers >= SLOW_NANOS {
             self.call_in_advance(now, worker.handlers);
