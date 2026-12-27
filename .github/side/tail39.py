@@ -142,7 +142,7 @@ def sample(name, clients, batch, total, traced):
             port = line.split()[1]
 
             def run(requests):
-                command = ["taskset", "-c", CLIENT_CPUS, str(BINARIES / "storm"), port, str(clients), str(batch), str(requests), str(len(CLIENT_CPUS.split(",")))]
+                command = ["taskset", "-c", CLIENT_CPUS, str(BINARIES / "storm"), port, str(clients), str(batch), str(requests), str(len(CLIENT_CPUS.split(","))), "0", "1"]
                 return json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
 
             run(clients * batch * 2)

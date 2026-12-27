@@ -15,12 +15,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: 1beeee82ab40fb9d52603659712a247b1d846c0f, cpus: '0-3'}
-          - {revision: 1beeee82ab40fb9d52603659712a247b1d846c0f, cpus: '0'}
-          - {revision: 99e66e6a938b581408713b27645d61b1d1c7cab0, cpus: '0-3'}
-          - {revision: 99e66e6a938b581408713b27645d61b1d1c7cab0, cpus: '0'}
-          - {revision: 99e66e6a938b581408713b27645d61b1d1c7cab0, cpus: '0,1'}
-          - {revision: 99e66e6a938b581408713b27645d61b1d1c7cab0, cpus: '0-2'}
+          - {revision: fc71c8e31d6a03b8d22b1c5b61c74702931c3d5f, cpus: '0-3'}
+          - {revision: fc71c8e31d6a03b8d22b1c5b61c74702931c3d5f, cpus: '0'}
+          - {revision: 41e62db2ca6e9578085265123f7b41edd2a9f6fd, cpus: '0-3'}
+          - {revision: 41e62db2ca6e9578085265123f7b41edd2a9f6fd, cpus: '0'}
+          - {revision: 41e62db2ca6e9578085265123f7b41edd2a9f6fd, cpus: '0,1'}
+          - {revision: 41e62db2ca6e9578085265123f7b41edd2a9f6fd, cpus: '0-2'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:

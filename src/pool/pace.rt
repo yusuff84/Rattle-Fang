@@ -12,6 +12,7 @@
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
+use std::mem;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 
@@ -91,6 +92,9 @@ pub(super) struct Pace {
     taken: Option<Instant>,
     /// How many reports the workers that waited for them have taken.
     departures: u32,
+    /// Somebody has begun slow work and found nobody to call. The next worker that comes back has to wait
+    /// for reports, even if it only looks for them.
+    is_wanted: bool,
     patrol: Patrol,
     /// Counts the patrols, and the workers that have come back since the last one began.
     round: u32,
@@ -103,7 +107,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, overlaps: 0, counted: None, busy_since: None, in_advance_until: None, advance: 0, surprised: None,
-            taken: None, departures: 0, patrol: Patrol::Nobody, round: 0, active: 0,
+            taken: None, departures: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -127,8 +131,12 @@ impl Pace {
         Need::Patrol
     }
 
-    /// A worker makes sure that another one waits for reports. This is no call to save.
-    pub(super) fn cover(&mut self) { self.overlaps = self.overlaps.saturating_sub(1); }
+    /// A worker makes sure that another one waits for reports. This is no call to save. `is_unwatched`
+    /// tells that nobody waits, because it could not call anybody.
+    pub(super) fn cover(&mut self, is_unwatched: bool) {
+        self.overlaps = self.overlaps.saturating_sub(1);
+        self.is_wanted = is_unwatched;
+    }
 
     fn count(&mut self, now: Instant) {
         if self.counted.map_or(false, |since| nanos(now, since) < COUNT_NANOS) { return; }
@@ -140,7 +148,8 @@ impl Pace {
 
     /// A worker has come back, or looks for reports while it rests. Returns how many may wait for them now.
     fn places(&mut self, worker: &mut OnDemand) -> usize {
-        if worker.only_looks { return 0; }
+        let is_wanted = mem::take(&mut self.is_wanted);
+        if worker.only_looks { return if is_wanted { 1 } else { 0 }; }
         if worker.round != Some(self.round) {
             worker.round = Some(self.round);
             self.active += 1;
@@ -345,7 +354,10 @@ impl Habits {
 
     /// A request was slow, and nobody expected that.
     pub(super) fn remember(&self, kind: usize, nanos: u64) {
-        self.0[kind].store(harm(nanos).min(u64::from(u16::MAX)) as u16, Ordering::Relaxed);
+        let count = &self.0[kind];
+        let times = harm(nanos).min(u64::from(u16::MAX)) as u16;
+        // Another one of this kind may just have been slower.
+        count.store(times.max(count.load(Ordering::Relaxed)), Ordering::Relaxed);
     }
 
     /// A request was fast although it might have been slow.
@@ -456,12 +468,12 @@ fn workers_call_on_demand_only_with_many_overlaps() {
         (MANY_OVERLAPS, 1, false), (MANY_OVERLAPS + 1, 1, true)] {
         let (mut pace, mut worker) = (Pace::new(1, 2).unwrap(), OnDemand::new());
         // There is nothing to take from the count yet.
-        pace.cover();
+        pace.cover(false);
         for _ in 0..overlaps { assert_eq!(takes(&mut pace, &mut worker, now), Need::Watcher); }
-        for _ in 0..covers { pace.cover(); }
+        for _ in 0..covers { pace.cover(false); }
         assert_eq!(takes(&mut pace, &mut worker, later(now, 9_999)), Need::Watcher);
         // The last report has come during a step too.
-        pace.cover();
+        pace.cover(false);
         let need = if is_on_demand { Need::Patrol } else { Need::Watcher };
         assert_eq!((overlaps, covers, takes(&mut pace, &mut worker, later(now, 10_000))), (overlaps, covers, need));
     }
@@ -758,7 +770,8 @@ fn a_kind_of_request_may_be_slow_until_enough_of_them_were_fast() {
     assert_eq!(expected(), 1);
     for (micros, count) in [(10, 1), (19, 1), (20, 4), (100, 100), (2_559, 65_025), (2_560, 65_535),
         (60_000_000, 65_535)] {
-        habits.remember(kind, 1_000 * micros);
+        // A faster one that ends at the same time does not change it.
+        for time in [micros, 10] { habits.remember(kind, 1_000 * time); }
         assert_eq!((micros, expected()), (micros, count));
     }
     // Every other kind is still unknown.
