@@ -25,7 +25,7 @@ jobs:
           - one-place old-absence no-time-buffered long-stay
           - no-slow-handler old-report no-time-stream never-allowed
           - every-handler late-report no-time-deferred allowed-everywhere
-          - no-cap no-help no-time-socket
+          - no-cap no-help no-time-socket wrong-loop
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control13.py "$RUNNER_TEMP/control.py"
-          git checkout --detach 33822421fe0f4a0e26b323b5731db0740e53c372
+          git checkout --detach e0a760fc31fefef4de480db9ebb4d86382a3f173
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:

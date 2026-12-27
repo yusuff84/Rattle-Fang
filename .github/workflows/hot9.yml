@@ -15,8 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: accept, revision: 5411089c18f0e7c438da933014360aa741b2800a }
-          - { name: both, revision: 33822421fe0f4a0e26b323b5731db0740e53c372 }
+          - { name: both, revision: e0a760fc31fefef4de480db9ebb4d86382a3f173 }
+          - { name: rest, revision: 07089c71ea2983e5ff27b33f627995ed3f97e905 }
+          - { name: plain, revision: 67fcca02d1e237491a94c9abde812fe209e85893 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}

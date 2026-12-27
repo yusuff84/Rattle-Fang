@@ -25,7 +25,7 @@ CONTROLS = {
     "every-handler": (PACE, [("if time >= SLOW_NANOS {", "if time >= SLOW_NANOS - 1_000 {")], SLOW),
     "no-cap": (PACE, [(".min(MAX_ADVANCE_NANOS)", ".min(MAX_ADVANCE_NANOS * 1_000)")], SLOW),
     "last-handler": (PACE, [("*time = time.saturating_add(nanos(end, start));", "*time = nanos(end, start);")], SLOW),
-    "handler-stays": (PACE, [("        self.handlers = self.handlers.map(|_| 0);\n", "")], SLOW),
+    "handler-stays": (PACE, [("        self.handlers = Some(0);\n", "")], SLOW),
     "no-doubling": (PACE, [(AGAIN, "let again = lasted * 0;")], SOON),
     "always-doubling": (PACE, [(AGAIN, "let again = self.advance.saturating_mul(2).max(lasted * 0);")], SOON),
     "no-away": (PACE, [("if away >= AWAY_NANOS {", "if away >= AWAY_NANOS * 1_000_000 {")], AWAY),
@@ -42,11 +42,11 @@ CONTROLS = {
     "no-rest": (PACE, [("saturating_add(step).saturating_add(rest) } else { 0 }", "saturating_add(step).saturating_add(rest) } else { self.busy }")], BEHIND),
     "short-rest": (PACE, [("if rest.saturating_mul(2) < step {", "if rest < step {")], BEHIND),
     "beside-another": (PACE, [("        if watchers != 0 { return false; }\n", "        if watchers != 0 { worker.busy = busy; return false; }\n")], BEHIND),
-    "never-timed": (POOL, [("Worker::new(self.watch.lock().unwrap().pace.is_some())", "Worker::new(false)")], TIME),
+    "never-timed": (PACE, [("        self.handlers = Some(0);\n", "        self.handlers = None;\n")], TIME),
     "no-time-buffered": (LIB, [(NOTE, "")], TIME),
     "no-time-stream": (LIB, [("            pool::note(handlers, write_start, Instant::try_now().ok()?);\n", "")], TIME),
-    "no-time-deferred": (POOL, [("        worker.ran(now, start);\n", "")], TIME),
-    "no-time-socket": (POOL, [("            worker.ran(start, now);\n", "")], TIME),
+    "no-time-deferred": (POOL, [("        note(handlers, now, start);\n", "")], TIME),
+    "no-time-socket": (POOL, [("            if let Ok(now) = Instant::try_now() { note(handlers, start, now); }\n", "            let _ = start;\n")], TIME),
     "time-of-request": (LIB, [(NOTE, "    pool::note(handlers, start, write_start);\n")], ONLY),
     "time-of-response": (LIB, [("            if reuse { return Some(Next::Request); }\n", "            pool::note(handlers, write_start, Instant::try_now().ok()?);\n            if reuse { return Some(Next::Request); }\n")], ONLY),
     "no-call": (POOL, [("LOOK_MILLIS; }\n        let is_called = watchers == 0 && watch.call();", "LOOK_MILLIS; }\n        let is_called = false;")], CALLS),
@@ -56,10 +56,11 @@ CONTROLS = {
     "busy-acceptor": (SERVER, [("        if is_due(looked, now, LOOK_MILLIS) {\n", "        if false && is_due(looked, now, LOOK_MILLIS) {\n")], "constant_arrivals_do_not_keep"),
     "long-stay": (SERVER, [("let millis = pool.look_after(Instant::try_now()?).min(left);", "let _ = pool.look_after(Instant::try_now()?); let millis = left;")], "the_acceptor_comes_back_early"),
     "never-allowed": (SERVER, [("            pool.call_on_demand(cpus.get(), limits.workers);\n", "")], WIRED),
+    "wrong-loop": (POOL, [("if is_paced { self.work_as(&mut OnDemand::new(), spare) }", "if is_paced && spare == usize::MAX { self.work_as(&mut OnDemand::new(), spare) }")], WIRED),
     "allowed-everywhere": (SERVER, [("            pool.call_on_demand(cpus.get(), limits.workers);\n", "            pool.call_on_demand(1, limits.workers);\n")], WIRED),
 }
 # On which CPUs the tests of a control run.
-CPUS = {"never-allowed": "0,1"}
+CPUS = {"never-allowed": "0,1", "wrong-loop": "0,1"}
 if __name__ == "__main__":
     name, *result = sys.argv[1:]
     if name == "cpus":
