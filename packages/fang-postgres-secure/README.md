@@ -20,7 +20,7 @@ Secure callers can also use the native package's [scoped typed session operation
 
 ## What is proved
 
-The contracts are on the production functions, and the build checks them on every compile. The [theorems](proofs) then say what the contracts mean.
+The contracts are on the production functions, and the build checks them on every compile. The [theorems](proofs/Lib.antt) then say what the contracts mean.
 
 | Property | Contract | Theorem |
 | --- | --- | --- |
@@ -34,6 +34,7 @@ The contracts are on the production functions, and the build checks them on ever
 These are assumed or only tested:
 
 - PBKDF2, HMAC, SHA-256, the random bytes, the constant-time comparison, cleansing and TLS are foreign code. The proofs know nothing of their results. So they do not show that the keys are derived as RFC 5802 requires, or that the comparison's `true` means equal signatures. The RFC 7677 example and the wrong-signature test cover both.
+- How `server_first` joins these parts is tested, not proved: which bytes go into each signature, and that the reply has the masked key. Its contract says only that the challenge was accepted and that the reply repeats its nonce. The RFC 7677 example covers the rest.
 - The TLS startup in [`src/lib.rt`](src/lib.rt) has no contract: that only SSLRequest is sent in plaintext, that `S` and verified TLS come before credentials, and the shared deadline. The PostgreSQL service tests cover it.
 - No cryptographic, timing or erasure theorem is claimed.
 
