@@ -201,6 +201,14 @@ pub(super) fn later(start: Instant, micros: u64) -> Instant {
     start.checked_add(Duration::from_micros(micros)).unwrap()
 }
 
+/// A worker that has just taken a report.
+#[cfg(test)]
+pub(super) fn awake() -> Worker {
+    let mut worker = Worker::new();
+    worker.begin(Some(Instant::now()));
+    worker
+}
+
 /// The only worker that waits for reports takes one. Returns whether it calls another one.
 #[cfg(test)]
 fn takes(pace: &mut Pace, worker: &mut Worker, now: Instant) -> bool {

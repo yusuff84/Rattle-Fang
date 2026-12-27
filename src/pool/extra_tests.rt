@@ -416,7 +416,7 @@ fn drive<F: FnMut() -> bool>(pool: &Pool<'_>, mut is_done: F) {
         let Some(token) = pool.readiness.look().unwrap() else { continue };
         let lease = if token == LISTENER { pool.arrive() } else { pool.claim(token) };
         let Some(lease) = lease else { continue };
-        let worker = &mut Worker::new();
+        let worker = &mut pace::awake();
         if token & DEFERRED_TOKEN != 0 { pool.resume_deferred(lease, &mut input, worker); } else { pool.serve(lease, &mut input, worker); }
     }
 }
@@ -431,7 +431,7 @@ pub(super) fn serve_arrival(pool: &Pool<'_>) {
     while !readiness::has_bytes(&lease.connection.stream) {
         assert!(start.elapsed() < Duration::from_secs(5), "the request did not arrive");
     }
-    pool.serve(lease, &mut input(), &mut Worker::new());
+    pool.serve(lease, &mut input(), &mut pace::awake());
 }
 
 fn assert_answered(client: &mut TcpStream) {
@@ -482,7 +482,7 @@ fn a_worker_serves_the_first_new_connection_and_the_others_wait_for_their_turn()
     for client in [&early, &clients[1]] {
         let lease = pool.claim(ready(&pool)).unwrap();
         assert!(lease.connection.peer == Some(client.local_addr().unwrap()));
-        pool.serve(lease, &mut input(), &mut Worker::new());
+        pool.serve(lease, &mut input(), &mut pace::awake());
     }
     assert!(pool.is_empty());
     assert_answered(&mut early);
@@ -576,7 +576,7 @@ fn a_connection_can_suspend_or_upgrade_before_it_has_waited() {
     }
     assert_eq!(pool.readiness.look().unwrap(), None);
     let session = pool.claim(token).unwrap();
-    pool.serve(session, &mut input(), &mut Worker::new());
+    pool.serve(session, &mut input(), &mut pace::awake());
     let mut echo = [0; 14];
     client.read_exact(&mut echo).unwrap();
     assert_eq!(&echo, b"\x81\x05Hello\x81\x05Hello");

@@ -710,7 +710,7 @@ impl<'a> Pool<'a> {
         };
         if lease.connection.served != 0 {
             // The request had arrived when the worker took the report.
-            let Some(now) = worker.began.or_else(|| Instant::try_now().ok()) else { return self.finish(lease) };
+            let Some(now) = worker.began else { return self.finish(lease) };
             lease.connection.since = now;
         }
         self.exchange(lease, input, worker);
@@ -1836,7 +1836,7 @@ fn a_request_that_arrives_while_a_worker_owns_the_connection_is_reported_again()
     assert_eq!(pool.readiness.look().unwrap(), None);
     pool.park(lease);
     let again = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 }, &mut Worker::new());
+    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 }, &mut pace::awake());
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -1862,7 +1862,7 @@ fn requests_behind_a_full_buffer_are_served() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     for count in [32, 8] {
         let token = pool.readiness.look().unwrap().unwrap();
-        pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+        pool.serve(pool.claim(token).unwrap(), &mut input, &mut pace::awake());
         for _ in 0..count {
             let mut wire = vec![0; KEPT_RESPONSE.len()];
             client.read_exact(&mut wire).unwrap();
@@ -1900,7 +1900,7 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     client.write_all(KEPT_REQUEST).unwrap();
     let token = pool.readiness.wait().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut pace::awake());
     client.write_all(KEPT_REQUEST).unwrap();
     // Closing with an unread response resets the connection behind the request.
     assert!(readiness::is_readable(&client));
@@ -1908,13 +1908,13 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     await_end(&pool);
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut pace::awake());
     // No sweep runs here, so only a report can free the slot.
     let start = Instant::now();
     while !pool.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5), "the slot stayed in use");
         match pool.readiness.look().unwrap() {
-            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input, &mut Worker::new()); },
+            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input, &mut pace::awake()); },
             None => thread::sleep(Duration::from_millis(1)),
         }
     }
@@ -1937,14 +1937,14 @@ fn a_close_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut pace::awake());
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
     assert!(!pool.is_empty());
     // One report covered the request and the close, so the close needs another one.
     let token = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input, &mut pace::awake());
     assert!(pool.is_empty());
 }
 
