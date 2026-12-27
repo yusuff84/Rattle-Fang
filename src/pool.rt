@@ -817,7 +817,8 @@ impl<'a> Pool<'a> {
     }
 
     /// Give a new connection its slot.
-    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {
+    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>,
+        now: Instant) -> Lease {
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let mut slot = self.slots[index].lock().unwrap();
