@@ -22,7 +22,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TICK_MILLIS: u64 = 10;
-/// A worker that was busy this long lets other workers run before its next report.
+/// A worker that was busy this long lets other workers run before its next request.
 const TURN_MICROS: u64 = 100;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
@@ -209,6 +209,21 @@ impl Watch {
     }
 }
 
+/// How long a worker may go on before it lets others run.
+struct Turn {
+    /// The workers beyond the number of CPUs.
+    spare: usize,
+    /// Nobody knows this without a clock. Then every turn is over at once.
+    end: Option<Instant>,
+}
+
+impl Turn {
+    fn new(spare: usize) -> Self {
+        let end = Instant::try_now().ok().and_then(|now| now.checked_add(Duration::from_micros(TURN_MICROS)));
+        Self { spare, end }
+    }
+}
+
 struct AdaptiveWorkers {
     minimum: usize,
     maximum: usize,
@@ -256,9 +271,6 @@ pub(super) struct Pool<'a> {
 /// The worker may not come back soon: it waits for a client or runs code of the application. If the
 /// workers call each other on demand, another one has to wait for reports.
 pub(super) fn cover(crew: Option<&Pool<'_>>) { if let Some(pool) = crew { pool.call_cover(); } }
-
-/// When a turn that starts now is over. Nobody knows this without a clock.
-fn turn_end() -> Option<Instant> { Instant::try_now().ok()?.checked_add(Duration::from_micros(TURN_MICROS)) }
 
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
@@ -538,19 +550,24 @@ impl<'a> Pool<'a> {
     #[inline(never)]
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-        let mut end = turn_end();
-        while self.step_as(worker, &mut input) {
+        let mut turn = Turn::new(spare);
+        while self.step_as(worker, &mut turn, &mut input) {
             let now = Instant::try_now().ok();
             worker.finish(now);
-            let is_over = match (end, now) {
-                (Some(end), Some(now)) => now >= end,
-                _ => true,
-            };
-            if !is_over { continue; }
-            // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-            if self.is_crowded(spare) { thread::yield_now(); }
-            end = turn_end();
+            self.give_way(&mut turn, now);
         }
+    }
+
+    /// Between two requests, let other workers run if this one has had its turn.
+    fn give_way(&self, turn: &mut Turn, now: Option<Instant>) {
+        let is_over = match (turn.end, now) {
+            (Some(end), Some(now)) => now >= end,
+            _ => true,
+        };
+        if !is_over { return; }
+        // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
+        if self.is_crowded(turn.spare) { thread::yield_now(); }
+        *turn = Turn::new(turn.spare);
     }
 
     /// Whether more workers are busy than there are CPUs.
@@ -563,12 +580,12 @@ impl<'a> Pool<'a> {
         watch.watchers + watch.resting < spare
     }
 
-    /// Act on one report like a worker that calls in advance.
+    /// Act on one report like a worker that calls in advance and has a CPU of its own.
     #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(&mut InAdvance, input) }
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(&mut InAdvance, &mut Turn::new(0), input) }
 
     /// Take one report and act on it. False means that this worker is done.
-    fn step_as<W: Worker>(&self, worker: &mut W, input: &mut Input) -> bool {
+    fn step_as<W: Worker>(&self, worker: &mut W, turn: &mut Turn, input: &mut Input) -> bool {
         match self.next_report(worker) {
             Ok(Some(BELL)) => return false,
             Ok(Some(token)) => {
@@ -581,7 +598,7 @@ impl<'a> Pool<'a> {
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
                     } else { self.serve(lease, input); }
-                } else if token == LISTENER { self.serve_arrivals(worker, input); }
+                } else if token == LISTENER { self.serve_arrivals(worker, turn, input); }
             }
             Ok(None) => (),
             Err(error) => {
@@ -594,12 +611,13 @@ impl<'a> Pool<'a> {
 
     /// Accept the connections that have arrived and serve each one at once. Its first request has
     /// usually arrived too, and has waited for this turn. In a slot it would wait for another one.
-    fn serve_arrivals<W: Worker>(&self, worker: &mut W, input: &mut Input) {
+    fn serve_arrivals<W: Worker>(&self, worker: &mut W, turn: &mut Turn, input: &mut Input) {
         for number in 0..ARRIVALS {
             let arrived = self.arrive();
             let Some(lease) = arrived else { return };
             if number != 0 { self.go_on(worker, lease.connection.since); }
             self.serve(lease, input);
+            self.give_way(turn, Instant::try_now().ok());
         }
     }
 

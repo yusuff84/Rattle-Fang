@@ -269,6 +269,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::a_silent_connection_expires_from_the_time_a_worker_accepts_it",
     "fang::pool::extra_tests::a_worker_calls_another_before_slow_work_only_if_nobody_waits",
     "fang::pool::extra_tests::a_worker_calls_another_when_it_is_behind_or_without_the_acceptor",
+    "fang::pool::extra_tests::a_worker_ends_its_turn_between_new_connections",
     "fang::pool::extra_tests::a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor",
     "fang::pool::extra_tests::a_worker_leaves_a_failed_listener_to_the_acceptor",
     "fang::pool::extra_tests::a_worker_serves_a_bounded_number_of_new_connections_in_a_row",
