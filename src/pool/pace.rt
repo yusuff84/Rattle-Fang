@@ -37,10 +37,10 @@ const SLOW_NANOS: u64 = 20_000;
 /// kernel lets other threads run.
 const AWAY_NANOS: u64 = 200_000;
 /// After such a time the workers call in advance for this many times as long, so less than
-/// 1/256 of the time passes like this.
-const ADVANCE_FACTOR: u64 = 256;
+/// 1/1,024 of the time passes like this.
+const ADVANCE_FACTOR: u64 = 1_024;
 /// They do so for at most this long. The limit matters only after more than 3.9 ms.
-const MAX_ADVANCE_NANOS: u64 = 1_000_000_000;
+const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 /// A worker that had no rest for this long has more to do than it can.
 const BEHIND_NANOS: u64 = 100_000;
 
