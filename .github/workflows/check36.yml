@@ -1,4 +1,4 @@
-name: Direct check of resting workers that look for late reports
+name: Direct check of the simplified rules
 on:
   push:
     branches: [chore/425-sweep]
@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: aed29170835383ffc36aac9373c4870505e9f237, cpus: '0-3'}
-          - {revision: aed29170835383ffc36aac9373c4870505e9f237, cpus: '0'}
-          - {revision: aed29170835383ffc36aac9373c4870505e9f237, cpus: '0,1'}
-          - {revision: aed29170835383ffc36aac9373c4870505e9f237, cpus: '0-2'}
+          - {revision: 0d402f028078cb8b7df50576e1e4f592a4a0fe5f, cpus: '0-3'}
+          - {revision: 0d402f028078cb8b7df50576e1e4f592a4a0fe5f, cpus: '0'}
+          - {revision: 0d402f028078cb8b7df50576e1e4f592a4a0fe5f, cpus: '0,1'}
+          - {revision: 0d402f028078cb8b7df50576e1e4f592a4a0fe5f, cpus: '0-2'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:

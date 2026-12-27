@@ -195,7 +195,7 @@ struct Watch {
 
 impl Watch {
     /// Whether nobody waits for reports although a worker rests.
-    fn is_unwatched(&self) -> bool { self.watchers == 0 && self.resting > self.retiring }
+    fn is_unwatched(&self) -> bool { self.watchers == 0 && self.resting != 0 }
 
     /// Let a resting worker wait for reports. If this returns true, the caller has to wake it.
     fn call(&mut self) -> bool {
@@ -651,7 +651,7 @@ impl<'a> Pool<'a> {
                 }
                 Rest::Not => true,
             };
-            if has_to_look && watch.called == 0 && watch.retiring == 0 {
+            if has_to_look && watch.called == 0 {
                 watch.resting -= 1;
                 return None;
             }
@@ -678,7 +678,7 @@ impl<'a> Pool<'a> {
     /// that this one never waits for a handler. At the end the workers call each other this way. On demand
     /// it only makes sure that a resting worker looks for reports now and then.
     fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W, now: Option<Instant>) {
-        let (watchers, resting) = (watch.watchers, watch.resting.saturating_sub(watch.retiring));
+        let (watchers, resting) = (watch.watchers, watch.resting);
         let need = worker.take(&mut watch.pace, now, watchers, resting);
         let is_called = match need {
             Need::Nothing => false,
