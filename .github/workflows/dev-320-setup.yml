@@ -1,0 +1,96 @@
+name: Dev 320 log (temporary)
+on:
+  push:
+    branches: ['control/320-setup']
+permissions:
+  contents: read
+concurrency:
+  group: dev-320-setup
+  cancel-in-progress: true
+jobs:
+  goals:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: |
+            ~/.cache/rattle-dev-disk
+            ~/.cache/rattle-dev-state
+          key: dev-320-log-${{ github.run_id }}
+          restore-keys: dev-320-log-
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-dev-disk" >> ~/.bazelrc
+      - name: Same tests on the old lookup, then instructions by function
+        run: |
+          set -x
+          exec > >(tee "$RUNNER_TEMP/dev.log") 2>&1
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind > /dev/null
+          gcc -O1 -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          for revision in 8be5517cb354cc48b6c3661a908f4cca938c8801 2aead67c815c1339101a65e940f8b84b60155925; do
+            git worktree add -q "$RUNNER_TEMP/$revision" "$revision"
+            cd "$RUNNER_TEMP/$revision/benchmarks"
+            cat > request_log/server.rt <<'RT'
+          #![dialect(Rust)]
+
+          use fang::{App, Response, Routes};
+          use std::io::{self, Read};
+
+          fn path(index: usize, extra: usize) -> Vec<u8> {
+              let mut path = b"/api/v1/".to_vec();
+              for divisor in [100, 10, 1] { path.push(b'0' + (index / divisor % 10) as u8); }
+              path.extend_from_slice(b"/:id");
+              for _ in 0..extra { path.extend_from_slice(b"/x"); }
+              path
+          }
+
+          fn main() -> io::Result<()> {
+              let mut choice = [0u8; 1];
+              io::stdin().read(&mut choice)?;
+              let mut app = App::new();
+              let mut routes = Routes::new();
+              let count = if choice[0] == b'0' { 0 } else { 200 };
+              for index in 0..count {
+                  let path = path(index, if choice[0] == b'2' { index % 4 } else { 0 });
+                  if choice[0] == b'3' && index >= 100 { routes.get(&path, |_, _| Response::text("x"))?; }
+                  else { app.get(&path, |_, _| Response::text("x"))?; }
+              }
+              if choice[0] == b'3' { app.mount(b"/m", &[], routes)?; }
+              let router = app.into_router()?;
+              drop(router);
+              Ok(())
+          }
+          RT
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //request_log:server 2>&1 | tail -40
+            install -m 755 bazel-bin/request_log/server "$RUNNER_TEMP/server-$revision"
+            cd "$GITHUB_WORKSPACE"
+          done
+          for scenario in 0 1 2 3; do
+            for revision in 8be5517cb354cc48b6c3661a908f4cca938c8801 2aead67c815c1339101a65e940f8b84b60155925; do
+              for repetition in 1 2 3; do
+                printf %s "$scenario" | valgrind --tool=callgrind --callgrind-out-file="$RUNNER_TEMP/p" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/server-$revision" setup > /dev/null 2>&1
+                echo "SETUP $scenario ${revision:0:8} $(grep '^summary\|^totals' "$RUNNER_TEMP/p" | tail -1)"
+              done
+            done
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: dev-log
+          path: ${{ runner.temp }}/dev.log
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: always()
+        with:
+          path: |
+            ~/.cache/rattle-dev-disk
+            ~/.cache/rattle-dev-state
+          key: dev-320-log-${{ github.run_id }}
