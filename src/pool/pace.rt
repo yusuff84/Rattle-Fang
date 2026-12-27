@@ -165,13 +165,15 @@ pub(super) struct Worker {
     pub(super) began: Option<Instant>,
     /// When the last handler of the step was done. Without one, when the step began.
     pub(super) handled: Option<Instant>,
+    /// When it put a connection back into its slot. The step is over then.
+    pub(super) parked: Option<Instant>,
     ended: Option<Instant>,
     /// Since then the worker has found every report almost at once.
     busy_since: Option<Instant>,
 }
 
 impl Worker {
-    pub(super) fn new() -> Self { Self { place: None, began: None, handled: None, ended: None, busy_since: None } }
+    pub(super) fn new() -> Self { Self { place: None, began: None, handled: None, parked: None, ended: None, busy_since: None } }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
