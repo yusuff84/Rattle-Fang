@@ -749,15 +749,14 @@ fn a_worker_looks_for_new_connections_less_often_while_none_come() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
-    let mut lookout = Lookout::new();
     // After how many turns with requests on open connections it looks. Without them the report of the listener
     // is enough, but these turns count too.
-    let mut turns = |others| {
-        for _ in 0..others { pool.end_turn(Instant::now(), long_turn(), &mut lookout); }
+    let turns = |others| {
+        for _ in 0..others { pool.end_turn(Instant::now(), long_turn()); }
         pool.has_followups.store(true, Ordering::Relaxed);
         let mut count = 0;
         while pool.has_followups.load(Ordering::Relaxed) {
-            pool.end_turn(Instant::now(), long_turn(), &mut lookout);
+            pool.end_turn(Instant::now(), long_turn());
             count += 1;
         }
         count
