@@ -294,8 +294,8 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
         may_continue, may_dispatch, false, false, None, None, &mut None)
 }
 
-/// `handlers` counts the time of the handler if somebody asks for it. This time includes neither the request nor
-/// the response.
+/// `handlers` counts the time of the handler if somebody asks for it. This includes the time to read or send a body
+/// only if the handler does so itself.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,

@@ -253,6 +253,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::a_blocked_handler_does_not_delay_the_next_connection",
     "fang::pool::extra_tests::a_connection_can_suspend_or_upgrade_before_it_has_waited",
     "fang::pool::extra_tests::a_connection_can_wait_for_the_first_time_after_its_first_request",
+    "fang::pool::extra_tests::a_connection_gets_the_slot_that_a_worker_gives_back",
     "fang::pool::extra_tests::a_connection_that_parks_during_a_sweep_keeps_its_time",
     "fang::pool::extra_tests::a_report_without_a_connection_changes_nothing",
     "fang::pool::extra_tests::a_silent_connection_expires_from_the_time_a_worker_accepts_it",
@@ -275,6 +276,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::the_time_of_a_handler_counts_for_every_kind_of_response",
     "fang::pool::extra_tests::the_time_of_a_handler_includes_neither_the_request_nor_the_response",
     "fang::pool::extra_tests::workers_accept_and_answer_without_an_acceptor",
+    "fang::pool::extra_tests::workers_keep_the_limit_of_connections_during_a_sweep",
     "fang::pool::fatal_release_excludes_first_requests",
     "fang::pool::finishing_a_last_turn_does_not_store_a_linger_in_reusable_room",
     "fang::pool::graceful_release_excludes_first_requests",
@@ -370,6 +372,7 @@ NATIVE_NAMES = (
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
     "fang::server::a_busy_server_runs_the_handler_that_another_one_waits_for",
+    "fang::server::a_shared_listener_serves_connections_that_the_acceptor_never_gets",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",
     "fang::server::completion_route_actual_wire_precedence_and_one_worker_progress",
@@ -389,6 +392,7 @@ NATIVE_NAMES = (
     "fang::server::spurious_poll_wake_backs_off_before_polling_again",
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
+    "fang::server::the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
@@ -976,6 +980,7 @@ FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt", "src/pool/due_policy.rt",
+                     "src/pool/pace.rt",
                      "src/routing.rt", "src/cors.rt", "src/server.rt")
 
 

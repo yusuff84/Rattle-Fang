@@ -173,7 +173,10 @@ struct Room {
     free: Vec<usize>,
     /// Permanently retired slots count as empty, but cannot admit a new socket.
     exhausted: usize,
+    /// The oldest come first.
     lingering: VecDeque<Linger>,
+    /// Older ones that the sweep has taken out to look at them.
+    held: usize,
 }
 
 /// Workers without a connection. A few of them wait for reports and the others rest.
@@ -268,7 +271,7 @@ impl<'a> Pool<'a> {
             due: AtomicU64::new(u64::MAX),
             idle_millis: config.idle_timeout.as_millis() as u64,
             read_millis: config.read_timeout.as_millis() as u64,
-            room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new() }),
+            room: Mutex::new(Room { free, exhausted: 0, lingering: VecDeque::new(), held: 0 }),
             failure: Mutex::new(None),
             service,
             config,
@@ -597,7 +600,13 @@ impl<'a> Pool<'a> {
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
-        let taken = self.take_slot();
+        let mut taken = self.take_slot();
+        if taken.is_none() {
+            // A worker may hold a slot for a connection that has not come. It gives the slot
+            // back before it gives up the listener.
+            drop(self.arrivals.write().unwrap());
+            taken = self.take_slot();
+        }
         let Some(place) = taken else { return };
         let lease = self.occupy(place, stream, peer, now);
         self.park(lease);
@@ -621,8 +630,11 @@ impl<'a> Pool<'a> {
     /// A free slot, and the answered connection that gives way to its new owner.
     fn take_slot(&self) -> Option<(usize, Option<Linger>)> {
         let mut room = self.room.lock().unwrap();
+        let is_full = room.lingering.len() + room.held >= room.free.len();
+        // The sweep has the one that would have to give way. The acceptor accepts right after it.
+        if is_full && room.held != 0 { return None; }
         let index = room.free.pop()?;
-        let evicted = if room.lingering.len() > room.free.len() { room.lingering.pop_front() } else { None };
+        let evicted = if is_full { room.lingering.pop_front() } else { None };
         Some((index, evicted))
     }
 
@@ -1336,10 +1348,20 @@ impl<'a> Pool<'a> {
     /// Let go of answered connections whose peer closed or used up its time.
     fn reap(&self, now: Instant) {
         let budget = close_budget(self.config);
-        let mut lingering = mem::take(&mut self.room.lock().unwrap().lingering);
-        lingering.retain_mut(|linger| linger.discard() && now.duration_since(linger.since) < budget);
+        self.keep_answered(|linger| linger.discard() && now.duration_since(linger.since) < budget);
+    }
+
+    /// Look at every answered connection without the lock, and let go of all but those to keep.
+    fn keep_answered<F: FnMut(&mut Linger) -> bool>(&self, keep: F) {
+        let mut lingering = {
+            let mut room = self.room.lock().unwrap();
+            room.held = room.lingering.len();
+            mem::take(&mut room.lingering)
+        };
+        lingering.retain_mut(keep);
         // The oldest stay in front of those that workers answered meanwhile.
         let mut room = self.room.lock().unwrap();
+        room.held = 0;
         lingering.append(&mut room.lingering);
         room.lingering = lingering;
     }
