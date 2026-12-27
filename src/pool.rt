@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
-/// While no new connections come, a worker looks for them only at the end of so many turns.
-const MOST_TURNS: u32 = 8;
+/// While no new connections come, the workers look for them only once in so many turns.
+const MOST_TURNS: usize = 8;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
@@ -278,6 +278,7 @@ pub(super) struct Pool<'a> {
     accepted: AtomicUsize,
     /// Whether requests have come on open connections since new ones were last put in line.
     has_followups: AtomicBool,
+    lookout: Lookout,
     /// Only for workers that may call each other on demand.
     habits: Option<Habits>,
 }
@@ -305,16 +306,17 @@ impl Crew for Pool<'_> {
     }
 }
 
-/// When a worker looks for new connections to put in line: at the end of each turn while some come, and
-/// less and less often while none do.
+/// When the workers look for new connections to put in line: at the end of each turn while some come, and
+/// less and less often while none do. They share the count, because under full load all of them take
+/// turns. If each one counted its own, new connections could wait for many turns of the others.
 struct Lookout {
     /// How many turns have ended since the last look, and how many have to.
-    turns: u32,
-    pause: u32,
+    turns: AtomicUsize,
+    pause: AtomicUsize,
 }
 
 impl Lookout {
-    fn new() -> Self { Self { turns: 0, pause: 1 } }
+    fn new() -> Self { Self { turns: AtomicUsize::new(0), pause: AtomicUsize::new(1) } }
 }
 
 impl<'a> Pool<'a> {
@@ -354,6 +356,7 @@ impl<'a> Pool<'a> {
             is_shared: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             has_followups: AtomicBool::new(false),
+            lookout: Lookout::new(),
             habits: None,
         })
     }
@@ -453,14 +456,17 @@ impl<'a> Pool<'a> {
         count != 0
     }
 
-    /// A turn of this worker has ended. The report of the listener has its own place in line, but if
+    /// A turn of a worker has ended. The report of the listener has its own place in line, but if
     /// several connections come before a worker takes it, the later ones have none.
-    fn end_turn(&self, now: Instant, turn: Duration, lookout: &mut Lookout) {
-        lookout.turns = lookout.turns.saturating_add(1);
-        if lookout.turns < lookout.pause || !self.has_followups.load(Ordering::Relaxed) { return; }
+    fn end_turn(&self, now: Instant, turn: Duration) {
+        if !self.is_shared.load(Ordering::Relaxed) { return; }
+        let turns = self.lookout.turns.load(Ordering::Relaxed).saturating_add(1);
+        let pause = self.lookout.pause.load(Ordering::Relaxed);
+        let is_time = turns >= pause && self.has_followups.load(Ordering::Relaxed);
+        self.lookout.turns.store(if is_time { 0 } else { turns }, Ordering::Relaxed);
+        if !is_time { return; }
         let has_found = self.queue_arrivals(now, turn);
-        lookout.turns = 0;
-        lookout.pause = if has_found { 1 } else { MOST_TURNS.min(2 * lookout.pause) };
+        self.lookout.pause.store(if has_found { 1 } else { MOST_TURNS.min(2 * pause) }, Ordering::Relaxed);
     }
 
     /// The length of the listen queue, if the workers accept and the kernel tells it.
@@ -609,7 +615,6 @@ impl<'a> Pool<'a> {
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
-        let mut lookout = Lookout::new();
         while self.step_as(worker, &mut input) {
             let mut now = Instant::try_now().ok();
             let is_over = match (start, now) {
@@ -617,7 +622,7 @@ impl<'a> Pool<'a> {
                 _ => true,
             };
             if is_over {
-                if let Some(now) = now { self.end_turn(now, Duration::from_micros(TURN_MICROS), &mut lookout); }
+                if let Some(now) = now { self.end_turn(now, Duration::from_micros(TURN_MICROS)); }
                 // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
                 if self.is_crowded(spare) { thread::yield_now(); }
                 now = Instant::try_now().ok();
@@ -1384,6 +1389,8 @@ impl<'a> Pool<'a> {
     /// Ignore every later report about the connection that leaves this slot.
     /// At exhaustion there is no successor: the slot never returns to free.
     fn retire(&self, index: usize, turn: u32) -> bool {
+        // Its client may connect again at once.
+        if self.is_shared.load(Ordering::Relaxed) { self.lookout.pause.store(1, Ordering::Relaxed); }
         let mut slot = self.slots[index].lock().unwrap();
         slot.turn = identity::advance(turn);
         slot.missed = false;
