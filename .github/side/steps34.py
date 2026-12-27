@@ -8,7 +8,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import gap_common as g
 
-SERVERS = ("due", "t600", "t20", "axum")
+SERVERS = ("due", "t20", "dep", "solo", "axum")
 CELLS = ((24000, False), (36000, False), (24000, True))
 
 
