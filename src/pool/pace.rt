@@ -7,9 +7,9 @@
 //! switches, because the worker would have been back in time.
 //!
 //! On demand: one worker takes report after report. It calls another one when it falls
-//! behind and a CPU is free. This needs few CPUs, many reports, and handlers and clients that
-//! hardly delay a worker. The acceptor allows it for a few milliseconds at a time, and ends it
-//! when nobody comes back.
+//! behind and a CPU is free. This needs few CPUs, many reports that come during a step, and
+//! handlers and clients that hardly delay a worker. The acceptor allows it for a few
+//! milliseconds at a time, and ends it when nobody comes back.
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
@@ -77,15 +77,13 @@ impl Pace {
     /// A worker leaves the watch with a report. Returns whether it has to call another one.
     fn leave(&mut self, worker: &mut OnDemand, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
         if watchers == 0 && now.is_some() { self.left = now; }
+        let is_on_demand = matches!((now, self.on_demand_until), (Some(now), Some(until)) if now < until);
+        let is_calling = watchers == 0 && !is_on_demand;
         let busy = now.map_or(0, |now| worker.busy(now));
         worker.busy = 0;
-        // Either the worker has found the report as soon as it came back, or the other ones are in a step.
-        let is_alone = watchers == 0 && self.on_demand_until.is_none();
-        if busy != 0 || is_alone { self.overlaps = self.overlaps.saturating_add(1); }
-        match (self.on_demand_until, now) {
-            (Some(until), Some(now)) if now < until => self.is_behind(worker, busy, watchers, resting),
-            _ => watchers == 0,
-        }
+        // Either the worker has found the report as soon as it came back, or all others are in a step.
+        if busy != 0 || is_calling { self.overlaps = self.overlaps.saturating_add(1); }
+        is_calling || is_on_demand && self.is_behind(worker, busy, watchers, resting)
     }
 
     /// Whether a worker needs help. While nobody else waits for reports, it has to take
@@ -326,7 +324,7 @@ fn only_several_workers_on_few_cpus_call_on_demand() {
 }
 
 #[test]
-fn workers_call_on_demand_only_with_many_reports_and_an_acceptor() {
+fn workers_call_on_demand_only_with_many_overlaps_and_an_acceptor() {
     let now = Instant::now();
     let (mut pace, mut worker) = allowed(1, 2, now);
     // Somebody else still waits, or the acceptor will come back in time.
@@ -341,14 +339,35 @@ fn workers_call_on_demand_only_with_many_reports_and_an_acceptor() {
     // The count starts again every ten milliseconds.
     assert!(pace.look(later(now, 9_999), 1));
     assert!(!pace.look(later(now, 10_000), 1));
-    for reports in [MANY_OVERLAPS - 1, MANY_OVERLAPS] {
-        let now = later(now, 10_000 + 10_000 * u64::from(reports));
+    for overlaps in [MANY_OVERLAPS - 1, MANY_OVERLAPS] {
+        let now = later(now, 10_000 + 10_000 * u64::from(overlaps));
         pace.look(now, 1);
-        for _ in 0..reports {
+        for _ in 0..overlaps {
             assert!(takes(&mut pace, &mut worker, now));
             comes_back(&mut pace, &mut worker, now);
         }
-        assert_eq!(pace.look(later(now, 10_000), 1), reports == MANY_OVERLAPS);
+        assert_eq!(pace.look(later(now, 10_000), 1), overlaps == MANY_OVERLAPS);
+    }
+}
+
+#[test]
+fn only_reports_that_come_during_a_step_count() {
+    let now = Instant::now();
+    // How many others wait for reports, for how long the worker has rested after a step of 20
+    // microseconds, and whether the report counts while the workers call in advance and on demand.
+    for (watchers, rest, in_advance, on_demand) in [(1, 9, true, true), (1, 10, false, false), (0, 9, true, true),
+        (0, 10, true, false)] {
+        for is_allowed in [false, true] {
+            let (mut pace, mut worker) = allowed(1, 2, now);
+            if !is_allowed { pace.pause(); }
+            pace.leave(&mut worker, Some(now), 1, 0);
+            worker.begin(Some(now));
+            comes_back(&mut pace, &mut worker, later(now, 20));
+            pace.overlaps = 0;
+            pace.leave(&mut worker, Some(later(now, 20 + rest)), watchers, 0);
+            let counts = if is_allowed { on_demand } else { in_advance };
+            assert_eq!((watchers, rest, is_allowed, pace.overlaps), (watchers, rest, is_allowed, u32::from(counts)));
+        }
     }
 }
 
