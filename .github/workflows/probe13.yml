@@ -1,4 +1,4 @@
-name: Variants in the weak cells
+name: Accepts by the workers on several CPUs
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,13 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: flow, revision: a5eb7b8bcebca4bff5fd11dd71b4e607c97dbab6, kind: bin}
-          - {name: flow16, revision: 61b4897e7bc7135c44fa0b65edc31653951a4cb4, kind: bin}
-          - {name: over, revision: 22ba3824e8fca8c86cd3e0867182a759529c4e34, kind: bin}
-          - {name: slow, revision: 8d28b73f921694c8811b4d51acad277555e5652f, kind: bin}
-          - {name: flow, revision: a5eb7b8bcebca4bff5fd11dd71b4e607c97dbab6, kind: echo}
-          - {name: over, revision: 22ba3824e8fca8c86cd3e0867182a759529c4e34, kind: echo}
-          - {name: slow, revision: 8d28b73f921694c8811b4d51acad277555e5652f, kind: echo}
+          - {name: wide, revision: cc3d23e4ceb0fb8ac4c8e54e69c00054dcc9140e, kind: bin}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -42,10 +36,8 @@ jobs:
       - name: Build the proof-enabled O3 server
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          cp .github/side/echo_server.rt "$RUNNER_TEMP/"
           git checkout --detach ${{ matrix.revision }}
           git log -1 --format='%H %s'; git rev-parse HEAD:src
-          if [ "${{ matrix.kind }}" = echo ]; then cp "$RUNNER_TEMP/echo_server.rt" benchmarks/fang_server.rt; fi
           cd benchmarks
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
           install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/${{ matrix.name }}"
@@ -61,7 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [one, split, quiet, rare, heavy-one, heavy-split]
+        part: [wide-split, wide-shared]
         sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -75,42 +67,21 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      # Both changes as they were measured last.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: bin-*
-          run-id: 52101904268
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/bin
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: echo-*
-          run-id: 52101904268
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/echoes
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: bin-*
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: echo-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/echoes
       - name: Measure in a separate network namespace
         run: |
-          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          mkdir -p "$RUNNER_TEMP/echoes"; chmod +x "$RUNNER_TEMP"/bin/*
           mv "$RUNNER_TEMP/bin/head" "$RUNNER_TEMP/bin/due"
           cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
-          cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
-          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          sha256sum "$RUNNER_TEMP"/bin/*
           grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
           sudo ip netns add side
           sudo ip -n side link set lo up
-          case "${{ matrix.part }}" in heavy-one) rounds=6;; split) rounds=5;; *) rounds=4;; esac
+          case "${{ matrix.part }}" in *) rounds=5;; esac
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/probe.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} $rounds ${{ matrix.sample }}

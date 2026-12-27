@@ -119,6 +119,10 @@ def heavy(place, names, spins, echoes, late):
 
 
 PARTS = {
+    "wide-split": lambda: rates("split", ["due", "copy", "wide", "axum"],
+                                [(64, 1, 0.6, 98304), (256, 1, 0.6, 98304), (256, 1, 0, 65536), (64, 64, 0.8, 262144), (1024, 64, 0.65, 262144), (1024, 64, 0.8, 262144)]),
+    "wide-shared": lambda: rates("shared", ["due", "copy", "wide", "axum"],
+                                 [(64, 1, 0.6, 98304), (256, 1, 0.6, 98304), (256, 1, 0, 65536), (256, 64, 0.65, 262144), (1024, 64, 0.8, 262144)]),
     "one": lambda: rates("one", ["due", "copy", "single", "pace", "flow", "flow16", "over", "axum"],
                          [(1024, 64, 17500, 131072), (64, 64, 0.8, 131072), (256, 1, 0.6, 98304), (256, 1, 0, 65536), (1024, 64, 0, 196608), (16, 64, 0, 65536)]),
     "split": lambda: rates("split", ["due", "copy", "pace", "over", "slow", "axum"],
