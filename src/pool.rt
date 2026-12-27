@@ -594,7 +594,8 @@ impl<'a> Pool<'a> {
             Err(_) => return self.release(lease),
         };
         if lease.connection.served != 0 {
-            let Ok(now) = Instant::try_now() else { return self.finish(lease) };
+            // The request had arrived when the worker took the report.
+            let Some(now) = worker.began.or_else(|| Instant::try_now().ok()) else { return self.finish(lease) };
             lease.connection.since = now;
         }
         self.exchange(lease, input, worker);
