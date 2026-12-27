@@ -874,6 +874,8 @@ impl<'a> Pool<'a> {
 
     // Register the exact already-admitted receiver (a producer may have
     // published before ADD). Both descriptor tokens use the next real turn.
+    // Not inlined, so that it stays out of the exchange loop of an ordinary request.
+    #[inline(never)]
     fn park_completion(&self, mut lease: Lease, input: &mut Input, reply: Box<completion::Reply>) {
         if !self.enroll(&mut lease) { return self.release(lease); }
         let turn = identity::advance(lease.turn);
