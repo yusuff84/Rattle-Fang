@@ -1,4 +1,4 @@
-name: Direct check of the smaller versions
+name: Direct check on few CPUs
 on:
   push:
     branches: [chore/425-sweep]
@@ -14,8 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [this, f118f16609541490341aa3d29a6f2571008c80d4]
-        cpus: ['0-3', '0']
+        revision: [this]
+        cpus: ['0-3', '0,1', '0']
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -56,8 +56,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [this, f118f16609541490341aa3d29a6f2571008c80d4]
-        cpus: ['0']
+        revision: [this]
+        cpus: ['0,1', '0']
     env:
       REVISION: ${{ matrix.revision }}
     steps:

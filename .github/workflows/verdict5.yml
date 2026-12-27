@@ -1,4 +1,4 @@
-name: Final comparison of both parts
+name: Final comparison on few CPUs
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,11 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: single, revision: f118f16609541490341aa3d29a6f2571008c80d4, kind: bin}
-          - {name: pace, revision: 4432edeab0143a45f56a96d908a0eeb0739671d8, kind: bin}
+          - {name: single, revision: cc250088ec62f09d4ac6700eea03c8ef9219c25c, kind: bin}
+          - {name: pace, revision: b42ca08df152bdbcc9f50cebcc2557b3bd479559, kind: bin}
           - {name: due, revision: dfc063418e30ed2caa9b7eda6111ff49b2c7db02, kind: echo}
-          - {name: single, revision: f118f16609541490341aa3d29a6f2571008c80d4, kind: echo}
-          - {name: pace, revision: 4432edeab0143a45f56a96d908a0eeb0739671d8, kind: echo}
+          - {name: single, revision: cc250088ec62f09d4ac6700eea03c8ef9219c25c, kind: echo}
+          - {name: pace, revision: b42ca08df152bdbcc9f50cebcc2557b3bd479559, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

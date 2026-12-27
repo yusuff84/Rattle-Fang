@@ -7,9 +7,9 @@ import gap_common as g
 
 # clients, requests per connection, requests per second or share of the capacity of the slower server
 FIXED = {"one": [(1024, 64, 13500), (1024, 64, 17500), (1024, 64, 24000), (1024, 64, 0.8), (256, 64, 0.8), (64, 64, 0.8), (256, 1, 0.6)],
-         "split": [(64, 64, 0.5), (64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)],
+         "split": [(16, 64, 0.5), (64, 64, 0.5), (64, 64, 0.8), (256, 64, 0.8), (1024, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)],
          "shared": [(64, 64, 0.8), (256, 64, 0.65), (1024, 64, 0.8), (64, 1, 0.6)]}
-FREE = {"one": [(256, 1), (1024, 64)], "split": [(64, 64), (256, 1)], "shared": [(256, 64), (256, 1), (16, 64)]}
+FREE = {"one": [(256, 1), (1024, 64), (16, 64)], "split": [(64, 64), (256, 1), (16, 64)], "shared": [(256, 64), (256, 1), (16, 64)]}
 NAMES = dict.fromkeys(("one", "split", "shared"), ["base", "same", "due", "single", "pace", "axum"])
 
 
@@ -30,7 +30,7 @@ def say(**row):
 def rates(binaries, place_name, repetitions):
     client, commands, place, capacity = f"{binaries}/client", servers(binaries, place_name), g.layouts()[place_name], {}
     for clients, batch in dict.fromkeys(cell[:2] for cell in FIXED[place_name]):
-        found = {name: statistics.median(g.measure(client, commands[name], place, clients, batch, 0, total=65536 if batch == 1 else 131072)["rps"] for _ in range(3))
+        found = {name: statistics.median(g.measure(client, commands[name], place, clients, batch, 0, total=65536 if batch == 1 else min(131072, clients * 4096))["rps"] for _ in range(3))
                  for name in ("base", "axum")}
         capacity[clients, batch] = min(found.values())
         say(kind="capacity", place=place_name, clients=clients, batch=batch, **found)
@@ -39,7 +39,7 @@ def rates(binaries, place_name, repetitions):
         for clients, batch, share in FIXED[place_name]:
             rate = share if share > 1 else int(capacity[clients, batch] * share)
             for name in order:
-                row = g.measure(client, commands[name], place, clients, batch, rate, total=98304 if batch == 1 else 131072 if place_name == "one" else 262144)
+                row = g.measure(client, commands[name], place, clients, batch, rate, total=98304 if batch == 1 else min(131072 if place_name == "one" else 262144, clients * 4096))
                 say(kind="fixed", server=name, place=place_name, clients=clients, batch=batch, share=share, rate=rate, repetition=repetition, **row)
         for clients, batch in FREE[place_name]:
             for name in order:
