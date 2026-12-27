@@ -7,17 +7,20 @@ pub mod Routing
 
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
-from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, length, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
+from native.List use drop, drop-drop, length, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Routing use by_method_is_total, capture_step, conflict_is_not_unique, first_of_name, first_part, last_piece,
     length_of_values, literal_step, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
-from Rattle.fang.specs.Routing use pieces, values
+from Rattle.core.specs.Traits.Cmp use IsSorted
+from native.Bool use ltb
+from std.Bool use false, true, ◌||◌
+from Rattle.fang.specs.Routing use by_method, capture, is_capture, is_plain, pieces, values
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -146,9 +149,11 @@ routing-pattern-compile-part-preserved known =
     let split : pieces rest ≡ part ∷ pieces tail =
       grind only (pieces_of_rest rest more, known.index-text.ensures.value, known.part_length.ensures.parts,
         known.split_at-part.ensures.front, known.split_at-part.ensures.rest) in
-    let sizes : (length rest ≡ suc (length part) + length tail) =
-      grind (more, known.index-text.ensures.value, known.part_length.ensures.value, known.split_at-part.ensures.front,
-        known.split_at-part.ensures.rest) in
+    let sizes : length rest ≡ suc (length part) + length tail =
+      grind only (more, known.index-text.ensures.value, known.part_length.ensures.value, known.split_at-part.ensures.front,
+        known.split_at-part.ensures.rest, length-drop 1 rest,
+        length-take_of_le known.part_length.result known.index-text.result.now,
+        length-drop known.part_length.result known.index-text.result.now) in
     let bound : length rest ≤ length path = known.part.invariant.0 in
     let next : length path - length tail ≡ offset + suc (length part) = omega only (sizes, bound) in
     let literal = literal_step known.args.literal offset (length path - length tail) (values known.part.names)
@@ -157,6 +162,48 @@ routing-pattern-compile-part-preserved known =
       known.part.segments part (pieces tail) (pieces rest) split next in
     (omega only (sizes, bound),
       elim known.after-if-offset-literal.branch [
-        | inl way ↦ grind (literal, known.part.invariant.1)
-        | inr way ↦ grind (captured, known.part.invariant.1)
+        | inl way ↦
+            let plain : (ltb offset known.args.literal || is_plain part) ≡ true = grind (way) in
+            let copied : way.to_vec.result ≡ part = byte_copy part way.to_vec.result way.to_vec.ensures.value in
+            grind only (literal plain, copied, way.push.ensures.value, way.segments-is, way.names-is,
+              known.part.invariant.1)
+        | inr way ↦
+            let name = way.index-name.result.now in
+            let other : (ltb offset known.args.literal || is_plain part) ≡ false = grind (way) in
+            let names : values known.after-if-offset-literal.names ≡ values known.part.names ++ (drop 1 part ∷ []) =
+              grind only (values_appended known.part.names way.index-name.result, way.push-else-is_plain.ensures.value,
+                way.names-is, way.index-name.ensures.value) in
+            let taken : is_capture (values known.part.names) part (pieces tail) ≡ true =
+              grind (way, starts_with 58 way.element-part.value part way.element-part.is,
+                starts_with 42 way.element-part.value part way.element-part.is, last_piece tail,
+                length_of_values known.part.names) in
+            let segment : way.if-marker-eq42-else-is_plain.value ≡ capture part =
+              elim way.if-marker-eq42-else-is_plain.branch [
+                | inl wild ↦
+                    grind only (wild.if-marker-eq42-else-is_plain.is, wild.value-is, way.index-name.ensures.value,
+                      starts_with 42 way.element-part.value part way.element-part.is,
+                      byte_copy name wild.to_vec-then-marker-eq42.result wild.to_vec-then-marker-eq42.ensures.value)
+                | inr param ↦
+                    grind only (param.if-marker-eq42-else-is_plain.is, param.value-is, way.index-name.ensures.value,
+                      starts_with 42 way.element-part.value part way.element-part.is,
+                      byte_copy name param.to_vec-else-marker-eq42.result param.to_vec-else-marker-eq42.ensures.value)
+              ] in
+            grind only (captured other taken, names, segment, way.push-else-is_plain-2.ensures.value, way.segments-is,
+              known.part.invariant.1)
       ])
+
+pub routing-table-impl-Table-into_sorted-returns-clause-sorted {𝓁} :
+    needs.routing-table-impl-Table-into_sorted-returns-clause-sorted-goal {𝓁}
+routing-table-impl-Table-into_sorted-returns-clause-sorted known =
+    subst (IsSorted by_method) (sym known.deref_mut.ensures.after)
+      (known.sort_unstable_by.ensures.sorts by_method
+        (by_method_is_total,
+          λ it two answer after reached given.
+            let same : answer ≡ by_method two.0.now two.1.now = grind given in
+            (λ less. sym same ∙ less, λ less. same ∙ less)))
+
+pub routing-table-impl-Table-into_sorted-returns-clause-distinct {𝓁} :
+    needs.routing-table-impl-Table-into_sorted-returns-clause-distinct-goal {𝓁}
+routing-table-impl-Table-into_sorted-returns-clause-distinct known =
+    grind only (unique_moved known.deref_mut.result.old known.deref_mut.result.new known.sort_unstable_by.ensures.moves,
+      known.deref_mut.ensures.before, known.deref_mut.ensures.after, known.ranges.self-invariant.distinct)
