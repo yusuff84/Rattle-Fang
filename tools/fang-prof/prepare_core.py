@@ -36,7 +36,7 @@ INJECTIONS = {
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
-        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    delay: &mut Option<pool::Delay>, mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -82,7 +82,7 @@ INJECTIONS = {
         ("fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {", "SUSPEND", "0"),
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
-        ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input, handlers: &mut Option<u64>) {", "RESUME", "0"),
+        ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
         ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
@@ -153,7 +153,7 @@ SPECIAL = {
         "            let start = lease.connection.since;"
     ),
     "RESUME": (
-        "fn resume_deferred(&self, mut lease: Lease, input: &mut Input, handlers: &mut Option<u64>) {\n"
+        "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
         "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, lease.connection.served.saturating_add(1));\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
@@ -196,15 +196,15 @@ WORKER_ACCEPT = {
 # dispatching a buffered later request. The outer serve context may still exist
 # during an upgrade, so suppress it before the separate session context.
 TAIL_HANDOFFS = {
-    "                    return self.upgrade(lease, input, head, handler, handlers);":
+    "                    return self.upgrade(lease, input, head, handler);":
         "                    drop(_profile);\n"
         "                    drop(_context);\n"
         "                    let _uncorrelated = crate::profile_meter::enter(0, None, 0);\n"
-        "                    return self.upgrade(lease, input, head, handler, handlers);",
-    "            self.exchange_from(lease, input, true, handlers);":
+        "                    return self.upgrade(lease, input, head, handler);",
+    "            self.exchange_from(lease, input, true);":
         "            drop(_profile);\n"
         "            drop(_context);\n"
-        "            self.exchange_from(lease, input, true, handlers);",
+        "            self.exchange_from(lease, input, true);",
 }
 
 
@@ -334,8 +334,8 @@ WS_POOL = {
         "            write_response(&mut lease.connection.stream, &head, true,\n"
         "                || remaining(start, self.config.write_timeout, self.config.write_timeout))\n"
         "        };\n        if written != Some(true) {",
-    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, handlers: &mut Option<u64>) {":
-        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, handlers: &mut Option<u64>) {\n"
+    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {":
+        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {\n"
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::WS_TURN, 0);",
     "        let upgraded = connection.session.is_some();":
@@ -1157,8 +1157,8 @@ def transform(root, sample_rate=16, capacity=16384):
             text = replace_once(text, "Connection { stream, peer, since: now, served: 0, registered: false,",
                                 "Connection { stream, peer, since: now, served: 0, registered: false, "
                                 "profile_generation: crate::profile_meter::next_generation(),")
-            text = replace_once(text, "if lease.connection.session.is_some() { return self.serve_websocket(lease, input, handlers); }",
-                                "if lease.connection.session.is_some() { return self.serve_websocket(lease, input, handlers); }\n"
+            text = replace_once(text, "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }",
+                                "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }\n"
                                 "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):
