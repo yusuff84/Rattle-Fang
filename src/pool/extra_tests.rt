@@ -723,26 +723,28 @@ fn timed<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBoo
     (pool, client)
 }
 
-const WORK: Duration = Duration::from_millis(2);
+const WORK_MILLIS: u64 = 2;
+
+fn work() { thread::sleep(Duration::from_millis(WORK_MILLIS)); }
 
 #[test]
 fn the_time_of_a_handler_counts_for_every_kind_of_response() {
     use crate::{Response, Route, Status};
     let routes = [
         Route::new(b"GET", b"/", |_| {
-            thread::sleep(WORK);
+            work();
             Ok(Response::new(Status::Ok, b"ok".to_vec()).unwrap())
         }).unwrap(),
         Route::new(b"GET", b"/stream", |_| Ok(Response::stream(|_| {
-            thread::sleep(WORK);
+            work();
             Ok(())
         }))).unwrap(),
         Route::new(b"GET", b"/later", |_| Ok(Response::defer_after(Duration::from_millis(1), || {
-            thread::sleep(WORK);
+            work();
             Ok(b"ok".to_vec())
         }).unwrap())).unwrap(),
         Route::new(b"GET", b"/socket", |_| Ok(Response::websocket(None, |_, _| {
-            thread::sleep(WORK);
+            work();
             Ok(())
         }).unwrap())).unwrap(),
     ];
@@ -764,7 +766,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
             assert!(pool.step_in(&mut worker, &mut input()));
         }
         let time = worker.handled.unwrap().duration_since(worker.began.unwrap());
-        assert!(time >= WORK);
+        assert!(time >= Duration::from_millis(WORK_MILLIS));
     }
 }
 
