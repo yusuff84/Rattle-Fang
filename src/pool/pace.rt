@@ -94,11 +94,14 @@ impl Pace {
     }
 
     /// A worker has come back. Returns how many may wait for reports now.
-    pub(super) fn places(&mut self, worker: &mut Worker) -> usize {
+    pub(super) fn places(&mut self, worker: &Worker) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
-        let handlers = worker.handlers.take().map_or(0, |(start, end)| nanos(end, start));
-        if handlers >= SLOW_NANOS { self.call_in_advance(now, handlers); }
-        if handlers < SLOW_NANOS && now < until { 1 } else { WATCHERS }
+        let handlers = worker.handlers.map_or(0, |(start, end)| nanos(end, start));
+        if handlers >= SLOW_NANOS {
+            self.call_in_advance(now, handlers);
+            return WATCHERS;
+        }
+        if now < until { 1 } else { WATCHERS }
     }
 
     /// The acceptor comes back. Returns whether the workers may call on demand until the
@@ -360,7 +363,7 @@ fn a_worker_is_behind_only_while_it_finds_every_report_almost_at_once() {
     assert_eq!(worker.busy, 0);
     // Without a clock nobody knows.
     worker.begin(Some(later(now, 130)));
-    assert_eq!(pace.places(&mut worker), WATCHERS);
+    assert_eq!(pace.places(&worker), WATCHERS);
     worker.busy = 1;
     assert!(!takes(&mut pace, &mut worker, later(now, 131)));
     assert_eq!(worker.busy, 0);
