@@ -1,5 +1,5 @@
-"""Does a resting worker that looks for reports now and then shorten the longest waits? Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
-import json, socket, statistics, subprocess, sys, threading
+"""Resting workers that look for late reports, in every kind of load. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
+import json, socket, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -54,6 +54,35 @@ def slow_requests(pause):
             stop.set()
             thread.join()
             return count[0]
+        return end
+    return start
+
+
+def blocked_handlers(count):
+    """Keeps this many handlers waiting all the time."""
+    def start(port):
+        stop, done = threading.Event(), [0] * count
+
+        def run(number):
+            while not stop.is_set():
+                with socket.create_connection(("127.0.0.1", port), timeout=10) as wire:
+                    wire.sendall(b"GET /json HTTP/1.0\r\n\r\n")
+                    answer = b""
+                    while part := wire.recv(4096):
+                        answer += part
+                assert answer.startswith(b"HTTP/1.0 200 "), answer[:80]
+                done[number] += 1
+
+        threads = [threading.Thread(target=run, args=(number,)) for number in range(count)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.3)
+
+        def end():
+            stop.set()
+            for thread in threads:
+                thread.join()
+            return sum(done)
         return end
     return start
 
@@ -141,11 +170,24 @@ def rare_at(names, rates):
                 one(name, f"{BINARIES}/{name} --wait-ms=1 --mixed", "split", "split-rare1", 256, 64, rate, rate, rate * 6, repetition, slow_requests(0.3))
 
 
+def blocked(names):
+    """Fast requests that need more than one CPU, while many workers wait in slow handlers."""
+    for repetition in range(REPETITIONS):
+        for number, (place, rate) in enumerate((("split", 36000), ("split", 0), ("one", 12000))):
+            for name in g.balanced(names, RUNNER * REPETITIONS + repetition + number):
+                one(name, f"{BINARIES}/{name} --wait-ms=100 --mixed", place, f"{place}-blocked16", 64, 64, rate, rate, rate * 7 or 262144, repetition, blocked_handlers(16))
+
+
 PLACES["three"] = PLACES["one"][::-1]
-NEW = ["t20", "dep", "dep5", "solo"]
 PARTS = {
-    "split": lambda: sweep("split", ["due", "copy", *NEW, "axum"], [(64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (256, 64, 24000)]),
-    "three": lambda: sweep("three", ["due", "copy", *NEW, "axum"], [(64, 64, 24000), (64, 64, 36000)]),
-    "rare": lambda: rare_at(["due", "copy", *NEW], [24000, 36000]),
+    "split": lambda: sweep("split", ["due", "copy", "t20", "solo", "stand", "axum"], [(64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (256, 64, 24000)]),
+    "three": lambda: sweep("three", ["due", "copy", "t20", "stand", "axum"], [(64, 64, 24000), (64, 64, 36000)]),
+    "rare": lambda: rare_at(["due", "copy", "solo", "stand"], [24000, 36000]),
+    "blocked": lambda: blocked(["due", "copy", "t20", "solo", "stand"]),
+    "one": lambda: rates("one", ["due", "copy", "flow", "turn", "fair", "fresh", "stand", "axum"], [(256, 1, 0, 65536), (256, 1, 0.6, 98304), (64, 1, 0.6, 98304), (1024, 64, 0, 196608), (64, 64, 0.8, 131072), (1024, 64, 17500, 131072)]),
+    "quiet": lambda: quiet(["due", "copy", "fair", "stand", "axum"]),
+    "sleep": lambda: asleep(["due", "copy", "fair", "stand"]),
+    "heavy-one": lambda: heavy("one", ["due", "copy", "fair", "fresh", "stand"], [((15, 1), (0,)), ((50, 1), (0,)), ((100, 20), (0,)), ((1000, 500), (0,))], [(64, (0,)), (256, (0,))], []),
+    "heavy-split": lambda: heavy("split", ["due", "copy", "stand"], [((15, 1), (0.4, 0.7, 0)), ((1000, 500), (0.4, 0.7, 0))], [(64, (0.7, 0))], [("late", 100, 500), ("late", 1000, 3)]),
 }
 PARTS[PART]()

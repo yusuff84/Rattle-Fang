@@ -4,10 +4,11 @@
 // owned registration and release paths, not a second reservation model.
 use super::*;
 use crate::protocol::Version;
-use crate::server::{admit, assert_unanswered, requested, stay, wait_for_test_flag};
+use crate::server::{assert_unanswered, fit_to_cpus, requested, wait_for_test_flag};
 use crate::suspend::{Plan, Reply};
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::AtomicUsize;
 
 fn ready(pool: &Pool<'_>) -> u64 {
     let start = Instant::now();
@@ -800,44 +801,8 @@ fn a_worker_leaves_a_failed_listener_to_the_acceptor() {
 
 fn resting(pool: &Pool<'_>) -> usize { pool.watch.lock().unwrap().resting }
 
-/// One worker rests, a request arrives, and this thread is the last one that waits for
-/// reports. `act` leaves the watch, and somebody has to call the worker.
-fn call_after<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(is_open: bool, act: F) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let config = ServerConfig::default();
-    let stop = AtomicBool::new(false);
-    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.call_on_demand(3, 3);
-    let now = Instant::now();
-    let (pace, mut worker) = pace::allowed(3, 3, now);
-    pool.watch.lock().unwrap().pace = Some(pace);
-    let pool = &pool;
-    let is_over = AtomicBool::new(false);
-    thread::scope(|scope| {
-        // A worker that nobody calls aborts the test, not the hosted job.
-        scope.spawn(|| wait_for_test_flag(&is_over));
-        let mut other = OnDemand::new();
-        assert!(pool.join_watch(&mut worker, false));
-        assert!(pool.join_watch(&mut other, false));
-        // Every place is taken.
-        let handle = scope.spawn(|| pool.work(0));
-        let start = Instant::now();
-        while resting(pool) == 0 {
-            assert!(start.elapsed() < Duration::from_secs(5), "the worker does not rest");
-            thread::sleep(Duration::from_millis(1));
-        }
-        leave(pool, &mut other, now);
-        let (mut client, stream) = requested(&listener);
-        pool.admit(stream, None, Instant::now());
-        act(pool, &mut worker, now);
-        // A closed pool may drop the request.
-        if is_open {
-            assert_answered(&mut client);
-            pool.close();
-        }
-        handle.join().unwrap();
-        is_over.store(true, Ordering::Release);
-    });
+fn is_on_demand(pool: &Pool<'_>, now: Instant) -> bool {
+    pool.watch.lock().unwrap().pace.as_ref().unwrap().is_on_demand(now)
 }
 
 fn leave(pool: &Pool<'_>, worker: &mut OnDemand, now: Instant) {
@@ -845,103 +810,126 @@ fn leave(pool: &Pool<'_>, worker: &mut OnDemand, now: Instant) {
     worker.begin(Some(now));
 }
 
-#[test]
-fn the_acceptor_calls_a_worker_when_nobody_comes_back() {
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, now);
-        // A short step needs no other worker.
-        assert_eq!(pool.look_after(pace::later(now, 199)), LOOK_MILLIS);
-        assert_eq!(resting(pool), 1);
-        assert_eq!(pool.look_after(pace::later(now, 200)), TICK_MILLIS);
-        assert_eq!(resting(pool), 0);
-    });
-}
-
-#[test]
-fn constant_arrivals_do_not_keep_the_acceptor_from_the_workers() {
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, now);
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        let stop = AtomicBool::new(false);
-        // Every accept finds a connection, so admission never waits.
-        admit(|| {
-            if resting(pool) == 0 { stop.store(true, Ordering::Release); }
-            let _client = TcpStream::connect(address)?;
-            listener.accept()
-        }, || panic!("unexpected poll"), pool, &stop, Duration::from_secs(5)).unwrap();
-    });
-}
-
-#[test]
-fn a_worker_calls_another_when_it_is_behind_or_without_the_acceptor() {
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, now);
-        worker.finish(Some(pace::later(now, 90)));
-        assert!(pool.join_watch(worker, false));
-        assert_eq!(resting(pool), 1);
-        leave(pool, worker, pace::later(now, 100));
-        assert_eq!(resting(pool), 0);
-    });
-    // It goes on with new connections and does not come back.
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, now);
-        for time in [50, 99] {
-            pool.go_on(worker, pace::later(now, time));
-            assert_eq!(resting(pool), 1);
+/// Let workers rest while this thread takes the two places of those that wait for reports. From then on
+/// they call each other on demand, and every kind of request has been fast. `act` gets one of the places
+/// and the time for `leave`. All workers have to end after it.
+fn beside_resting_workers<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(pool: &mut Pool<'_>, cpus: usize,
+    count: usize, act: F) {
+    pool.call_on_demand(cpus, count + 1);
+    pool.habits = Some(Habits::fast());
+    let pool = &*pool;
+    let ended = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        let (mut worker, mut other) = (OnDemand::new(), OnDemand::new());
+        assert!(pool.join_watch(&mut worker));
+        assert!(pool.join_watch(&mut other));
+        for _ in 0..count {
+            scope.spawn(|| {
+                pool.work(0);
+                ended.fetch_add(1, Ordering::Release);
+            });
         }
-        pool.go_on(worker, pace::later(now, 100));
-        assert_eq!(resting(pool), 0);
-    });
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, pace::later(now, 4_000));
-        assert_eq!(resting(pool), 0);
-    });
-}
-
-#[test]
-fn a_worker_takes_over_when_the_acceptor_leaves() {
-    call_after(true, |pool, worker, now| {
-        leave(pool, worker, now);
-        assert_eq!(resting(pool), 1);
-        pool.end_admission((), Ok(()), Duration::from_secs(5)).unwrap();
-        assert_eq!(resting(pool), 0);
-    });
-    // The worker ends, although nobody else is there to call it.
-    call_after(false, |pool, worker, now| {
-        leave(pool, worker, now);
-        assert_eq!(resting(pool), 1);
-        pool.close();
+        wait_until("the rest of the workers", || resting(pool) == count);
+        // The next count of reports starts later than any test ends.
+        let now = in_an_hour();
+        pool.watch.lock().unwrap().pace = Some(pace::busy(cpus, now));
+        leave(pool, &mut other, now);
+        act(pool, &mut worker, now);
+        wait_until("the end of the workers", || ended.load(Ordering::Acquire) == count);
     });
 }
 
+fn in_an_hour() -> Instant { pace::later(Instant::now(), 3_600_000_000) }
+
 #[test]
-fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
+fn resting_workers_take_over_if_the_others_are_late_or_do_not_come_back() {
+    let meeting = Meeting::new();
+    let router = router_of(&meeting);
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    for is_paced in [false, true] {
-        if is_paced {
-            // The next count of reports starts an hour later.
-            let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 3_600_000_000));
-            pool.watch.lock().unwrap().pace = Some(pace);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for cpus in 1..=3 {
+        for is_late in [false, true] {
+            meeting.reset();
+            let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 1).unwrap();
+            // The first one runs a handler that needs the second one.
+            beside_resting_workers(&mut pool, cpus, 2, |pool, worker, now| {
+                // This thread takes a report. Then it is busy, or it waits for the next one but gets no CPU.
+                leave(pool, worker, now);
+                if is_late { pool.watch.lock().unwrap().watchers += 1; }
+                let (mut client, stream) = requested(&listener);
+                pool.admit(stream, None, Instant::now());
+                meeting.assert_served(pool, &listener);
+                assert_answered(&mut client);
+                pool.close();
+            });
         }
-        let mut waits = Vec::new();
-        assert!(!stay(&pool, |millis| { waits.push(millis); Ok(false) }).unwrap());
-        assert_eq!(waits[0], if is_paced { LOOK_MILLIS } else { TICK_MILLIS });
-        assert_eq!(waits.iter().sum::<u64>(), TICK_MILLIS);
-        let mut count = 0;
-        assert!(stay(&pool, |_| { count += 1; Ok(true) }).unwrap());
-        assert_eq!(count, 1);
     }
 }
 
-/// Let two workers call each other on demand until a surprise. Every kind of request has been fast. One
-/// CPU has no room for help, so a worker calls the other one only before slow work.
+#[test]
+fn workers_remember_a_slow_handler_that_a_resting_worker_has_noticed() {
+    let meeting = Meeting::new();
+    let router = router_of(&meeting);
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    for cpus in 1..=3 {
+        // The kernel can stop this thread for so long that the other worker takes the first request, but not
+        // every time.
+        let is_remembered = (0..20).any(|_| {
+            meeting.reset();
+            let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 1).unwrap();
+            beside_resting_workers(&mut pool, cpus, 1, |pool, worker, now| {
+                let (mut client, stream) = requested(&listener);
+                pool.admit(stream, None, Instant::now());
+                leave(pool, worker, now);
+                thread::scope(|scope| {
+                    scope.spawn(|| meeting.assert_served(pool, &listener));
+                    // The handler runs in this thread.
+                    assert!(pool.step_as(worker, &mut input()));
+                });
+                assert_answered(&mut client);
+                pool.close();
+            });
+            pool.habits.as_ref().unwrap().may_be_slow(Habits::kind(b"GET", b"/"))
+        });
+        assert!(is_remembered);
+    }
+}
+
+#[test]
+fn resting_workers_end_with_the_pool_although_nobody_waits_for_reports() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    for leaves_first in [false, true] {
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        beside_resting_workers(&mut pool, 1, 3, |pool, worker, now| {
+            if leaves_first { leave(pool, worker, now); }
+            pool.close();
+            if !leaves_first { leave(pool, worker, now); }
+        });
+    }
+}
+
+#[test]
+fn only_several_workers_of_a_server_on_few_cpus_may_call_on_demand() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let cpus = thread::available_parallelism().unwrap().get();
+    for workers in [1, 2, cpus + 1] {
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        let spare = if workers > cpus { workers - cpus } else { 0 };
+        assert_eq!((workers, fit_to_cpus(&mut pool, workers)), (workers, spare));
+        assert_eq!((workers, pool.crew().is_some()), (workers, workers != 1 && cpus <= 3));
+    }
+}
+
+/// Let two workers call each other on demand until a surprise. Every kind of request has been fast. No
+/// resting worker looks for reports, so a worker calls the other one only before slow work.
 fn on_demand(pool: &mut Pool<'_>) {
-    // The next count of reports starts an hour later.
-    let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 3_600_000_000));
-    pool.watch.lock().unwrap().pace = Some(pace);
+    // The next count of reports starts later than any test ends.
+    pool.watch.lock().unwrap().pace = Some(pace::unpatrolled(in_an_hour()));
     pool.habits = Some(Habits::fast());
 }
 
@@ -1001,6 +989,8 @@ struct Meeting {
 }
 
 impl Meeting {
+    fn new() -> Arc<Self> { Arc::new(Self { begun: AtomicBool::new(false), served: AtomicBool::new(false) }) }
+
     fn attend(&self) {
         self.begun.store(true, Ordering::Release);
         wait_for_test_flag(&self.served);
@@ -1019,6 +1009,19 @@ impl Meeting {
     }
 }
 
+/// The handler of the first request takes part, and the one of the second request does not.
+fn router_of(meeting: &Arc<Meeting>) -> crate::Router {
+    use crate::{App, Response};
+    let guest = meeting.clone();
+    let mut app = App::new();
+    app.get(b"/", move |_, _| {
+        guest.attend();
+        Response::text("ok")
+    }).unwrap();
+    app.get(b"/second", |_, _| Response::text("ok")).unwrap();
+    app.into_router().unwrap()
+}
+
 /// A value of the application whose destructor takes part.
 struct Attends(Arc<Meeting>);
 
@@ -1030,7 +1033,7 @@ impl Drop for Attends {
 fn another_worker_serves_requests_while_one_runs_code_of_the_application() {
     use crate::{App, BodyLimits, Response, WebSocketEvent};
     enum Then { Nothing, Report, Send(&'static [u8]), Leave }
-    let meeting = Arc::new(Meeting { begun: AtomicBool::new(false), served: AtomicBool::new(false) });
+    let meeting = Meeting::new();
     let (mut peer, source) = source_pair();
     let source = Mutex::new(Some(source));
     let mut app = App::new();
@@ -1216,16 +1219,8 @@ fn another_worker_serves_requests_while_one_waits_for_a_client() {
 
 #[test]
 fn only_requests_that_may_be_slow_call_another_worker() {
-    use crate::{App, Response};
-    let meeting = Arc::new(Meeting { begun: AtomicBool::new(false), served: AtomicBool::new(false) });
-    let guest = meeting.clone();
-    let mut app = App::new();
-    app.get(b"/second", |_, _| Response::text("ok")).unwrap();
-    app.get(b"/", move |_, _| {
-        guest.attend();
-        Response::text("ok")
-    }).unwrap();
-    let router = app.into_router().unwrap();
+    let meeting = Meeting::new();
+    let router = router_of(&meeting);
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1267,18 +1262,47 @@ fn a_worker_calls_another_before_slow_work_only_if_nobody_waits() {
 fn a_call_before_slow_work_is_no_call_to_save() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    for (covers, millis) in [(0, LOOK_MILLIS), (1, TICK_MILLIS)] {
+    for (covers, is_saved) in [(0, true), (1, false)] {
         let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         pool.call_on_demand(1, 2);
         let now = Instant::now();
         let mut worker = OnDemand::new();
         // Just enough reports come while nobody else waits.
         for _ in 0..20 {
-            assert!(pool.join_watch(&mut worker, false));
+            assert!(pool.join_watch(&mut worker));
             leave(&pool, &mut worker, now);
         }
         for _ in 0..covers { pool.call_cover(); }
-        assert_eq!((covers, pool.look_after(now)), (covers, millis));
+        let end = pace::later(now, 10_000);
+        assert!(pool.join_watch(&mut worker));
+        leave(&pool, &mut worker, end);
+        assert_eq!((covers, is_on_demand(&pool, end)), (covers, is_saved));
+    }
+}
+
+#[test]
+fn connections_that_arrive_during_a_step_are_calls_to_save() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    // The step begins with the first connection.
+    for (count, is_saved) in [(20, false), (21, true)] {
+        let (mut pool, listener) = sharing(count, Service::Fixed, &config, &stop);
+        pool.call_on_demand(1, 2);
+        let mut clients = Vec::new();
+        for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
+        assert_eq!(ready(&pool), LISTENER);
+        let mut worker = OnDemand::new();
+        let now = Instant::now();
+        // The count starts here.
+        assert!(pool.join_watch(&mut worker));
+        leave(&pool, &mut worker, now);
+        pool.call_cover();
+        pool.serve_arrivals(&mut worker, long_turn(), &mut input());
+        for client in &mut clients { assert_answered(client); }
+        let end = pace::later(now, 10_000);
+        assert!(pool.join_watch(&mut worker));
+        leave(&pool, &mut worker, end);
+        assert_eq!((count, is_on_demand(&pool, end)), (count, is_saved));
     }
 }
 
@@ -1304,39 +1328,16 @@ fn workers_expect_slow_requests_after_a_surprise() {
             is_covered
         };
         assert!(!serve(b"/", 9));
-        assert_eq!(pool.look_after(now), LOOK_MILLIS);
+        assert!(is_on_demand(&pool, now));
         assert!(!serve(b"/", 10));
         // The workers call in advance for 100 microseconds after its end.
-        let millis = if is_surprise { TICK_MILLIS } else { LOOK_MILLIS };
-        assert_eq!((watchers, resting, pool.look_after(pace::later(now, 109))), (watchers, resting, millis));
-        assert_eq!(pool.look_after(pace::later(now, 110)), LOOK_MILLIS);
+        assert_eq!((watchers, resting, is_on_demand(&pool, pace::later(now, 109))), (watchers, resting, !is_surprise));
+        assert!(is_on_demand(&pool, pace::later(now, 110)));
         // Other requests are as fast as before. One fast request is enough after so short a surprise.
         assert!(!serve(b"/users", 9));
         assert_eq!((watchers, resting, serve(b"/", 9)), (watchers, resting, is_surprise));
         assert!(!serve(b"/", 9));
     }
-}
-
-#[test]
-fn workers_expect_slow_requests_although_the_acceptor_noticed_the_first_one() {
-    let config = ServerConfig::default();
-    let stop = AtomicBool::new(false);
-    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    on_demand(&mut pool);
-    let now = Instant::now();
-    let (pace, _) = pace::allowed(1, 2, now);
-    {
-        let mut watch = pool.watch.lock().unwrap();
-        watch.pace = Some(pace);
-        watch.resting = 1;
-    }
-    let run = pool.begin(b"GET", b"/", now).unwrap();
-    assert!(!run.is_covered);
-    // The acceptor calls the other worker long before the handler returns.
-    assert_eq!(pool.look_after(pace::later(now, 200)), TICK_MILLIS);
-    assert_eq!(resting(&pool), 0);
-    pool.end(run, pace::later(now, 1_000));
-    assert!(pool.begin(b"GET", b"/", now).unwrap().is_covered);
 }
 
 #[test]
@@ -1392,53 +1393,6 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
     }
 }
 
-#[test]
-fn the_acceptor_ends_calls_on_demand_only_if_a_worker_rests() {
-    let config = ServerConfig::default();
-    let stop = AtomicBool::new(false);
-    for (watchers, resting, millis) in [(0, 1, TICK_MILLIS), (1, 1, LOOK_MILLIS), (0, 0, LOOK_MILLIS)] {
-        let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-        let now = Instant::now();
-        let (pace, _) = pace::allowed(1, 2, now);
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0, pace: Some(pace) };
-        assert_eq!((watchers, resting, pool.look_after(pace::later(now, 200))), (watchers, resting, millis));
-    }
-}
-
-#[test]
-fn a_worker_that_goes_on_with_new_connections_is_not_away() {
-    let config = ServerConfig::default();
-    let stop = AtomicBool::new(false);
-    // The step begins with the first connection.
-    for (count, millis) in [(1, TICK_MILLIS), (2, LOOK_MILLIS)] {
-        let (mut pool, listener) = sharing(count, Service::Fixed, &config, &stop);
-        let now = Instant::now();
-        pool.call_on_demand(1, 2);
-        let (pace, mut worker) = pace::allowed(1, 2, now);
-        pool.watch.lock().unwrap().pace = Some(pace);
-        let mut clients = Vec::new();
-        for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
-        assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut worker, long_turn(), &mut input());
-        pool.watch.lock().unwrap().resting = 1;
-        assert_eq!((count, pool.look_after(pace::later(now, 200))), (count, millis));
-    }
-}
-
-#[test]
-fn connections_that_arrive_during_a_step_are_calls_to_save() {
-    let config = ServerConfig::default();
-    let stop = AtomicBool::new(false);
-    for (count, millis) in [(19, TICK_MILLIS), (20, LOOK_MILLIS)] {
-        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-        pool.call_on_demand(1, 2);
-        let now = Instant::now();
-        let mut worker = OnDemand::new();
-        for _ in 0..count { pool.go_on(&mut worker, now); }
-        assert_eq!((count, pool.look_after(now)), (count, millis));
-    }
-}
-
 /// A value of the application that waits for something before it goes.
 struct Waits(Arc<AtomicBool>);
 
@@ -1490,40 +1444,20 @@ fn workers_serve_the_requests_that_an_expired_connection_waits_for() {
                     Ok(Vec::new())
                 }))), reuse: false, may_close: false }));
         }
-        let now = Instant::now();
-        // The next count of reports starts an hour later.
-        let (pace, mut worker) = pace::allowed(3, 3, pace::later(now, 3_600_000_000));
-        pool.watch.lock().unwrap().pace = Some(pace);
-        // The workers do not expect that the first request takes long.
-        pool.habits = Some(Habits::fast());
-        let (pool, listener) = (&pool, &listener);
-        thread::scope(|scope| {
-            let mut other = OnDemand::new();
-            assert!(pool.join_watch(&mut worker, false));
-            assert!(pool.join_watch(&mut other, false));
-            // Every place is taken, so these workers rest.
-            for _ in 0..2 { scope.spawn(|| pool.work(0)); }
-            let start = Instant::now();
-            while resting(pool) != 2 {
-                assert!(start.elapsed() < Duration::from_secs(5), "the workers do not rest");
-                thread::sleep(Duration::from_millis(1));
-            }
-            let (mut first, stream) = requested(listener);
+        beside_resting_workers(&mut pool, 3, 2, |pool, worker, now| {
+            let (mut first, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
-            leave(pool, &mut other, now);
-            leave(pool, &mut worker, now);
-            assert_eq!(resting(pool), 2);
-            scope.spawn(move || {
-                wait_for_test_flag(&entered);
-                let mut second = dial(listener, b"GET /second HTTP/1.0\r\n\r\n");
-                let (stream, _) = listener.accept().unwrap();
-                pool.admit(stream, None, Instant::now());
-                assert_answered(&mut second);
-                second_done.store(true, Ordering::Release);
-                assert_answered(&mut first);
-                first_done.store(true, Ordering::Release);
+            leave(pool, worker, now);
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    wait_for_test_flag(&entered);
+                    assert_another_served(pool, &listener);
+                    second_done.store(true, Ordering::Release);
+                    assert_answered(&mut first);
+                    first_done.store(true, Ordering::Release);
+                });
+                pool.sweep(pace::later(Instant::now(), 1_000)).unwrap();
             });
-            pool.sweep(pace::later(Instant::now(), 1_000)).unwrap();
             pool.close();
         });
         assert_eq!(pool.extra_counts(), (0, 0, false));

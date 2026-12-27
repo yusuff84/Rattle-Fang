@@ -1,0 +1,178 @@
+name: Resting workers that look for late reports
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the binaries of earlier runs to see at once whether they are there
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52119226168 bin-flow bin; get 52134389380 bin-fresh bin; get 52138104681 echo-fresh echoes
+          get 52143661584 bin-turn bin; get 52143661584 bin-fair bin; get 52143661584 echo-fair echoes
+          get 52137517728 bin-t20 bin; get 52146353648 bin-solo bin
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due flow turn fair fresh t20 solo; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due fair fresh; do test -x "$RUNNER_TEMP/echoes/$name"; done
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: stand, revision: aed29170835383ffc36aac9373c4870505e9f237, kind: bin}
+          - {name: stand, revision: aed29170835383ffc36aac9373c4870505e9f237, kind: echo}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp .github/side/echo_server.rt "$RUNNER_TEMP/"
+          git checkout --detach ${{ matrix.revision }}
+          git log -1 --format='%H %s'; git rev-parse HEAD:src
+          if [ "${{ matrix.kind }}" = echo ]; then cp "$RUNNER_TEMP/echo_server.rt" benchmarks/fang_server.rt; fi
+          cd benchmarks
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/${{ matrix.name }}"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/bin/
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: split, sample: 1}
+          - {part: split, sample: 2}
+          - {part: split, sample: 3}
+          - {part: split, sample: 4}
+          - {part: three, sample: 1}
+          - {part: three, sample: 2}
+          - {part: rare, sample: 1}
+          - {part: rare, sample: 2}
+          - {part: blocked, sample: 1}
+          - {part: blocked, sample: 2}
+          - {part: one, sample: 1}
+          - {part: one, sample: 2}
+          - {part: one, sample: 3}
+          - {part: one, sample: 4}
+          - {part: quiet, sample: 1}
+          - {part: quiet, sample: 2}
+          - {part: sleep, sample: 1}
+          - {part: sleep, sample: 2}
+          - {part: heavy-one, sample: 1}
+          - {part: heavy-one, sample: 2}
+          - {part: heavy-one, sample: 3}
+          - {part: heavy-split, sample: 1}
+          - {part: heavy-split, sample: 2}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52119226168 bin-flow bin; get 52134389380 bin-fresh bin; get 52138104681 echo-fresh echoes
+          get 52143661584 bin-turn bin; get 52143661584 bin-fair bin; get 52143661584 echo-fair echoes
+          get 52137517728 bin-t20 bin; get 52146353648 bin-solo bin
+          get "$GITHUB_RUN_ID" bin-stand bin; get "$GITHUB_RUN_ID" echo-stand echoes
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due flow turn fair fresh t20 solo stand; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due fair fresh stand; do test -x "$RUNNER_TEMP/echoes/$name"; done
+      - name: Measure in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          case "${{ matrix.part }}" in three|rare) rounds=8;; blocked|heavy-one|heavy-split|sleep) rounds=6;; *) rounds=5;; esac
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/probe35.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} $rounds ${{ matrix.sample }}
+  trace:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {script: steps35.py, rounds: 4, sample: 1}
+          - {script: steps35.py, rounds: 4, sample: 2}
+          - {script: steps35.py, rounds: 4, sample: 3}
+          - {script: new35.py, rounds: 4, sample: 1}
+          - {script: new35.py, rounds: 4, sample: 2}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs and of this one
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/$3" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/$3/"; }
+          # Axum and the client. Two helpers in C come with an old server, which the next ones replace.
+          get 52048976762 bin-others bin; get 52101904268 echo-due echoes
+          get 52129368120 bin-due bin; get 52129368120 echo-due echoes
+          get 52119226168 bin-flow bin; get 52134389380 bin-fresh bin; get 52138104681 echo-fresh echoes
+          get 52143661584 bin-turn bin; get 52143661584 bin-fair bin; get 52143661584 echo-fair echoes
+          get 52137517728 bin-t20 bin; get 52146353648 bin-solo bin
+          get "$GITHUB_RUN_ID" bin-stand bin; get "$GITHUB_RUN_ID" echo-stand echoes
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"; cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          for name in client axum due flow turn fair fresh t20 solo stand; do test -x "$RUNNER_TEMP/bin/$name"; done
+          for name in echo peer due fair fresh stand; do test -x "$RUNNER_TEMP/echoes/$name"; done
+      - name: Prepare
+        run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
+          bpftrace --version
+      - name: Trace in a separate network namespace
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/${{ matrix.script }} "$RUNNER_TEMP/bin" ${{ matrix.rounds }} ${{ matrix.sample }}
