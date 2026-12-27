@@ -292,15 +292,15 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None, None)
+        may_continue, may_dispatch, false, false, None, None, &pool::InAdvance)
 }
 
-/// `crew` is the pool of the worker if its workers call each other on demand.
-fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
+/// `crew` hears from the worker before it does something that may take long.
+fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool, C: pool::Crew>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>, crew: Option<&pool::Pool<'_>>) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, crew: &C) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -313,14 +313,14 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     }
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
     let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
-        || { pool::cover(crew); may_dispatch() }, websocket)?;
+        || { crew.cover(); may_dispatch() }, websocket)?;
     let limits = match (&decision, service) {
         (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
         _ => None,
     };
     let mut held = Reservation::new(budget);
     if limits.is_none() {
-        decision = read_body(stream, input, start, config, &mut held, || { pool::cover(crew); may_dispatch() }, &head,
+        decision = read_body(stream, input, start, config, &mut held, || { crew.cover(); may_dispatch() }, &head,
             decision)?;
     }
     let (dispatched, _) = time_left(start, config.read_timeout, config.idle_timeout)?;
@@ -342,23 +342,26 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         // The handler has started, so a stop no longer ends this request. Its own limits do.
         Some(limits) => {
             // It waits for the client itself.
-            pool::cover(crew);
+            crew.cover();
             BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?
         }
         None => BodyReader::memory(&[]),
     };
-    let wire = match crew {
-        Some(crew) if limits.is_none() => respond_on_demand(crew, dispatched, decision, service,
-            config.response_body_limit, &mut body, || below_cap && may_continue(), completion.as_ref()),
-        _ => response_wire_mode(decision, service, config.response_body_limit, &mut body,
-            || below_cap && may_continue(), completion.as_ref()),
-    }?;
+    let run = match &decision {
+        Progress::Complete(_, request) if limits.is_none() => crew.begin(request.method(), request.path(), dispatched),
+        _ => None,
+    };
+    let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
+        || below_cap && may_continue(), completion.as_ref());
+    // The crew has to know this even if there is no response.
+    let end = crew.end(run);
+    let wire = wire?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     match wire {
         Wire::Buffered(wire, next) => {
-            let write_start = Instant::try_now().ok()?;
+            let write_start = end.or_else(|| Instant::try_now().ok())?;
             let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), crew,
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;
             if reuse { return Some(Next::Request); }
@@ -368,7 +371,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         Wire::Stream(head, is_head, producer) => {
             // The producer belongs to the application.
-            pool::cover(crew);
+            crew.cover();
             send_stream(stream, &head, is_head, producer, config)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
@@ -376,22 +379,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
         Wire::Deferred(reply) => refuse_deferred(stream, &*reply, config),
     }
-}
-
-/// Prepares the response of a worker that may be the only one to take reports. If the handler may be
-/// slow, another worker takes them meanwhile.
-// Not inlined, so that calls on demand stay out of the exchange loop of other servers.
-#[inline(never)]
-fn respond_on_demand<F: Fn() -> bool>(crew: &pool::Pool<'_>, dispatched: Instant, decision: Progress, service: &Service,
-    response_body_limit: usize, body: &mut BodyReader, may_reuse: F,
-    completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
-    let run = match &decision {
-        Progress::Complete(_, request) => crew.begin(request.method(), request.path(), dispatched),
-        _ => None,
-    };
-    let wire = response_wire_mode(decision, service, response_body_limit, body, may_reuse, completion);
-    if let Some(run) = run { crew.end(run, Instant::try_now().ok()?); }
-    wire
 }
 
 // Not inlined, so that streaming stays out of the exchange loop of an ordinary request.
@@ -576,21 +563,21 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
 fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
     mut budget: F) -> Option<bool> {
     budget()?;
-    write_in_time(stream, wire, reuse, None, budget)
+    write_in_time(stream, wire, reuse, &pool::InAdvance, budget)
 }
 
 // The budget begins with this write, so the first check comes afterwards.
 // None means incomplete. A full but late write still requires staged close,
 // even if this was the first response and the head advertised persistence.
-fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
-    crew: Option<&pool::Pool<'_>>, mut budget: F) -> Option<bool> {
+fn write_in_time<F: FnMut() -> Option<Duration>, C: pool::Crew>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
+    crew: &C, mut budget: F) -> Option<bool> {
     // A response usually fits the send buffer, so only a full one needs a timeout.
     let mut offset = match readiness::send(stream, wire) {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
         Err(_) => return None,
     };
-    if offset < wire.len() { pool::cover(crew); }
+    if offset < wire.len() { crew.cover(); }
     while offset < wire.len() {
         stream.set_write_timeout(Some(budget()?)).ok()?;
         let n = stream.write(&wire[offset..]).ok()?;

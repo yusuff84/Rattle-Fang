@@ -933,12 +933,13 @@ fn a_worker_leaves_a_failed_listener_to_the_acceptor() {
 fn resting(pool: &Pool<'_>) -> usize { pool.watch.lock().unwrap().resting }
 
 fn is_on_demand(pool: &Pool<'_>, now: Instant) -> bool {
-    pool.watch.lock().unwrap().pace.as_ref().unwrap().is_on_demand(now)
+    pool.watch.lock().unwrap().pace.as_ref().unwrap().is_on_demand(pace::nanos(now, pool.epoch))
 }
 
 fn leave(pool: &Pool<'_>, worker: &mut OnDemand, now: Instant) {
-    pool.leave_watch(worker, Some(now));
-    worker.begin(Some(now));
+    worker.set_clock(Some(now));
+    pool.leave_watch(worker);
+    worker.begin();
 }
 
 /// Let workers rest while this thread takes the two places of those that wait for reports. From then on
@@ -951,7 +952,7 @@ fn beside_resting_workers<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(pool: &m
     let pool = &*pool;
     let ended = AtomicUsize::new(0);
     thread::scope(|scope| {
-        let (mut worker, mut other) = (OnDemand::new(), OnDemand::new());
+        let (mut worker, mut other) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
         assert!(pool.join_watch(&mut worker));
         assert!(pool.join_watch(&mut other));
         for _ in 0..count {
@@ -961,9 +962,9 @@ fn beside_resting_workers<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(pool: &m
             });
         }
         wait_until("the rest of the workers", || resting(pool) == count);
-        // The next count of reports starts later than any test ends.
+        pool.watch.lock().unwrap().pace = Some(pace::always_busy(cpus));
+        // So nobody seems to have been away for long.
         let now = in_an_hour();
-        pool.watch.lock().unwrap().pace = Some(pace::busy(cpus, now));
         leave(pool, &mut other, now);
         act(pool, &mut worker, now);
         wait_until("the end of the workers", || ended.load(Ordering::Acquire) == count);
@@ -1008,8 +1009,8 @@ fn a_resting_worker_stands_in_for_a_late_one_until_that_one_takes_a_report() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     let now = in_an_hour();
     pool.call_on_demand(1, 2);
-    pool.watch.lock().unwrap().pace = Some(pace::busy(1, now));
-    let (mut late, mut worker) = (OnDemand::new(), OnDemand::new());
+    pool.watch.lock().unwrap().pace = Some(pace::always_busy(1));
+    let (mut late, mut worker) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
     assert!(pool.join_watch(&mut late));
     worker.finish(Some(now));
     thread::scope(|scope| {
@@ -1059,10 +1060,9 @@ fn a_worker_waits_for_reports_if_nobody_could_call_it_while_it_looked_for_them()
     let stop = AtomicBool::new(false);
     for cpus in 1..=3 {
         let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-        // The next count of reports starts later than the test ends.
+        pool.watch.lock().unwrap().pace = Some(pace::always_busy(cpus));
         let now = in_an_hour();
-        pool.watch.lock().unwrap().pace = Some(pace::busy(cpus, now));
-        let mut worker = OnDemand::new();
+        let mut worker = OnDemand::new(pool.epoch);
         for (is_wanted, is_covered) in [(false, false), (true, true), (false, false), (true, false), (false, false)] {
             // Its rest is over.
             {
@@ -1137,15 +1137,14 @@ fn only_several_workers_of_a_server_on_few_cpus_may_call_on_demand() {
         let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         let spare = if workers > cpus { workers - cpus } else { 0 };
         assert_eq!((workers, fit_to_cpus(&mut pool, workers)), (workers, spare));
-        assert_eq!((workers, pool.crew().is_some()), (workers, workers != 1 && cpus <= 3));
+        assert_eq!((workers, pool.habits.is_some()), (workers, workers != 1 && cpus <= 3));
     }
 }
 
 /// Let two workers call each other on demand until a surprise. Every kind of request has been fast. No
 /// resting worker looks for reports, so a worker calls the other one only before slow work.
 fn on_demand(pool: &mut Pool<'_>) {
-    // The next count of reports starts later than any test ends.
-    pool.watch.lock().unwrap().pace = Some(pace::unpatrolled(in_an_hour()));
+    pool.watch.lock().unwrap().pace = Some(pace::unpatrolled());
     pool.habits = Some(Habits::fast());
 }
 
@@ -1487,7 +1486,7 @@ fn a_call_before_slow_work_is_no_call_to_save() {
         let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         pool.call_on_demand(1, 2);
         let now = Instant::now();
-        let mut worker = OnDemand::new();
+        let mut worker = OnDemand::new(pool.epoch);
         // Just enough reports come while nobody else waits.
         for _ in 0..20 {
             assert!(pool.join_watch(&mut worker));
@@ -1513,7 +1512,7 @@ fn connections_that_arrive_during_a_step_are_calls_to_save() {
         for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
         await_arrivals(&pool, count);
         assert_eq!(ready(&pool), LISTENER);
-        let mut worker = OnDemand::new();
+        let mut worker = OnDemand::new(pool.epoch);
         let now = Instant::now();
         // The count starts here.
         assert!(pool.join_watch(&mut worker));
@@ -1546,7 +1545,7 @@ fn reports_that_come_during_a_step_are_calls_to_save() {
             pool.admit(stream, None, Instant::now());
             clients.push(client);
         }
-        let mut worker = OnDemand::new();
+        let mut worker = OnDemand::new(pool.epoch);
         for _ in 0..21 {
             assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
             // The step was much longer than the time until the next report.
@@ -1578,7 +1577,7 @@ fn workers_expect_slow_requests_after_a_surprise() {
         let serve = |path: &[u8], micros| {
             let run = pool.begin(b"GET", path, now).unwrap();
             let (is_covered, end) = (run.is_covered, pace::later(run.start, micros));
-            pool.end(run, end);
+            pool.learn(run, end);
             is_covered
         };
         assert!(!serve(b"/", 9));
@@ -1601,7 +1600,7 @@ fn requests_of_an_unknown_kind_may_be_slow_until_one_was_fast() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // With many CPUs nobody needs to know.
     pool.call_on_demand(4, 2);
-    assert!(pool.crew().is_none());
+    assert!(pool.habits.is_none());
     pool.call_on_demand(1, 2);
     let before = Instant::now();
     // The worker read the clock at this time.
@@ -1611,7 +1610,7 @@ fn requests_of_an_unknown_kind_may_be_slow_until_one_was_fast() {
         // The call of another worker can take time, which is not that of the handler.
         assert!(run.is_covered && run.start >= before);
         let end = pace::later(run.start, micros);
-        pool.end(run, end);
+        pool.learn(run, end);
     }
     let run = pool.begin(b"GET", b"/", earlier).unwrap();
     assert!(!run.is_covered && run.start == earlier);
@@ -1639,7 +1638,7 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
             let (stream, _) = listener.accept().unwrap();
             // The connection is much older than the first step of a worker.
             pool.admit(stream, None, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(pool.step_as(&mut OnDemand::new(), &mut input()));
+            assert!(pool.step_as(&mut OnDemand::new(pool.epoch), &mut input()));
             assert_answered(&mut client);
             pool.habits.as_ref().unwrap().count(Habits::kind(b"GET", b"/")) >= 10_000
         });
