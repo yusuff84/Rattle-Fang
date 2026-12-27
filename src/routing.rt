@@ -9,7 +9,7 @@ use crate::pool::{CompletionAdmission, completion};
 use crate::CompletionSender;
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
-use pattern::{Segment, compile};
+use pattern::{Segment, compile, same_shape};
 use table::{Table, allowed_methods};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -671,7 +671,7 @@ impl Router {
         }
     }
 
-    // Use the same winner as dispatch, and find its index by its address. This
+    // Use the same winner and route-shape uniqueness rule as dispatch. This
     // extra lookup is performed only for an explicitly enabled observer.
     fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> RequestLogRoute<'a> {
         if self.cors.is_some() && cors::is_preflight(request)
@@ -681,7 +681,7 @@ impl Router {
         if let Some(selected) = self.winner(request) {
             if selected.websocket != request.upgrade { return RequestLogRoute::InvalidUpgrade; }
             for (index, entry) in self.entries.iter().enumerate() {
-                if core::ptr::eq(entry, selected) {
+                if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
                     if let Some(pattern) = patterns.get(index) {
                         return RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() };
                     }
