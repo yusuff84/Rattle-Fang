@@ -4,7 +4,7 @@
 // owned registration and release paths, not a second reservation model.
 use super::*;
 use crate::protocol::Version;
-use crate::server::{assert_unanswered, requested, wait_for_test_flag};
+use crate::server::{admit, assert_unanswered, requested, stay, wait_for_test_flag};
 use crate::suspend::{Plan, Reply};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -153,7 +153,7 @@ fn actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer(
     let (mut refused, second) = claimed(&pool, &listener);
     let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
     let handler: EventHandler = Box::new(|_, _| Ok(()));
-    pool.upgrade(second, &mut input(), head, handler);
+    pool.upgrade(second, &mut input(), head, handler, &mut Worker::new());
     let mut wire = Vec::new();
     refused.read_to_end(&mut wire).unwrap();
     assert!(wire.starts_with(b"HTTP/1.1 503 Service Unavailable\r\n"));
@@ -170,7 +170,7 @@ fn actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer(
     let (mut socket, lease) = claimed(&adaptive, &listener);
     let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
     let handler: EventHandler = Box::new(|_, _| Ok(()));
-    adaptive.upgrade(lease, &mut input(), head, handler);
+    adaptive.upgrade(lease, &mut input(), head, handler, &mut Worker::new());
     assert_eq!(adaptive.extra_counts(), (0, 1, false));
     assert!(adaptive.reserve_upgrade().is_none());
     adaptive.close();
@@ -221,7 +221,7 @@ fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() 
             let lease = pool.claim(token).unwrap();
             let pool_ref = &pool;
             thread::scope(|scope| {
-                let worker = scope.spawn(move || pool_ref.resume_deferred(lease, &mut input()));
+                let worker = scope.spawn(move || pool_ref.resume_deferred(lease, &mut input(), &mut Worker::new()));
                 wait_for_test_flag(&entered);
                 assert!(pool.claim(cancellation).is_none());
                 assert_eq!(pool.extra_counts(), (0, 0, false));
@@ -340,7 +340,7 @@ fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
             if is_session {
                 let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
                 let handler: EventHandler = Box::new(|_, _| Ok(()));
-                pool.upgrade(special, &mut input(), head, handler);
+                pool.upgrade(special, &mut input(), head, handler, &mut Worker::new());
             } else {
                 pool.suspend(special, &mut input(), deferred_reply(source, called.clone()));
             }
@@ -387,4 +387,535 @@ fn an_answered_connection_closes_in_time_while_no_slot_is_due() {
     pool.sweep(since.checked_add(close_budget(&config)).unwrap()).unwrap();
     assert!(pool.room.lock().unwrap().lingering.is_empty());
     assert!(!pool.is_empty());
+}
+
+/// A pool whose workers accept from a listener that this thread can reach too.
+fn sharing<'a>(slots: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool) -> (Pool<'a>, Arc<TcpListener>) {
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let mut pool = Pool::new(slots, service, config, stop, 2).unwrap();
+    pool.enable_websockets(1);
+    pool.enable_deferred(1);
+    pool.share(listener.clone()).unwrap();
+    (pool, listener)
+}
+
+pub(super) fn dial(listener: &TcpListener, bytes: &[u8]) -> TcpStream {
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    client.write_all(bytes).unwrap();
+    client
+}
+
+/// Work without waiting for a report until the condition holds.
+fn drive<F: FnMut() -> bool>(pool: &Pool<'_>, mut is_done: F) {
+    let mut input = input();
+    let start = Instant::now();
+    while !is_done() {
+        assert!(start.elapsed() < Duration::from_secs(5), "the pool made no progress");
+        let Some(token) = pool.readiness.look().unwrap() else { continue };
+        let lease = if token == LISTENER { pool.arrive() } else { pool.claim(token) };
+        let Some(lease) = lease else { continue };
+        let worker = &mut Worker::new();
+        if token & DEFERRED_TOKEN != 0 { pool.resume_deferred(lease, &mut input, worker); } else { pool.serve(lease, &mut input, worker); }
+    }
+}
+
+/// Accept the next connection and serve a request that has arrived in full, so the
+/// connection never waits in its slot before.
+pub(super) fn serve_arrival(pool: &Pool<'_>) {
+    assert_eq!(ready(pool), LISTENER);
+    let lease = pool.arrive().unwrap();
+    assert!(!lease.connection.registered);
+    let start = Instant::now();
+    while !readiness::has_bytes(&lease.connection.stream) {
+        assert!(start.elapsed() < Duration::from_secs(5), "the request did not arrive");
+    }
+    pool.serve(lease, &mut input(), &mut Worker::new());
+}
+
+fn assert_answered(client: &mut TcpStream) {
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+}
+
+fn assert_served(pool: &Pool<'_>, client: &mut TcpStream) {
+    drive(pool, || readiness::is_readable(client));
+    assert_answered(client);
+}
+
+const FIRST_REQUEST: &[u8] = b"GET / HTTP/1.0\r\n\r\n";
+
+#[test]
+fn workers_accept_and_answer_without_an_acceptor() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(2, Service::Fixed, &config, &stop);
+    let mut wires = Vec::new();
+    thread::scope(|scope| {
+        for _ in 0..WATCHERS { scope.spawn(|| pool.work(0)); }
+        for _ in 0..4 {
+            // The client gives up after its read timeout, so a failure cannot keep the workers.
+            let mut wire = Vec::new();
+            let _ = dial(&listener, FIRST_REQUEST).read_to_end(&mut wire);
+            wires.push(wire);
+        }
+        pool.close();
+    });
+    for wire in wires { assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n")); }
+}
+
+#[test]
+fn a_worker_serves_the_first_new_connection_and_the_others_wait_for_their_turn() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
+    let mut early = dial(&listener, b"");
+    drive(&pool, || waits(&pool, 2));
+    // Both arrive before a worker looks, so they share a report.
+    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+    early.write_all(FIRST_REQUEST).unwrap();
+    serve_arrival(&pool);
+    assert_answered(&mut clients[0]);
+    // The request that came before the accept goes before that of the second connection.
+    for client in [&early, &clients[1]] {
+        let lease = pool.claim(ready(&pool)).unwrap();
+        assert!(lease.connection.peer == Some(client.local_addr().unwrap()));
+        pool.serve(lease, &mut input(), &mut Worker::new());
+    }
+    assert!(pool.is_empty());
+    assert_answered(&mut early);
+    assert_answered(&mut clients[1]);
+}
+
+#[test]
+fn a_blocked_handler_does_not_delay_the_next_connection() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let mut builder = crate::RouterBuilder::new(&[]);
+    let started = entered.clone();
+    let gate = release.clone();
+    builder.add_pattern_with_context(b"GET", b"/held", move |_, _| {
+        started.store(true, Ordering::Release);
+        wait_for_test_flag(&gate);
+        crate::Response::text("ok")
+    }, &[]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/", |_, _| crate::Response::text("ok"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let (pool, listener) = sharing(2, Service::Compiled(&router), &config, &stop);
+    // Both arrive before a worker looks, so they share a report.
+    let mut held = dial(&listener, b"GET /held HTTP/1.0\r\n\r\n");
+    let mut client = dial(&listener, FIRST_REQUEST);
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| serve_arrival(&pool));
+        wait_for_test_flag(&entered);
+        assert_served(&pool, &mut client);
+        release.store(true, Ordering::Release);
+        worker.join().unwrap();
+    });
+    assert_served(&pool, &mut held);
+}
+
+#[test]
+fn a_connection_can_wait_for_the_first_time_after_its_first_request() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    let (pool, listener) = sharing(1, Service::Compiled(&router), &config, &stop);
+    let mut client = dial(&listener, KEPT_REQUEST);
+    serve_arrival(&pool);
+    assert!(waits(&pool, 0));
+    let mut wire = vec![0; KEPT_RESPONSE.len()];
+    client.read_exact(&mut wire).unwrap();
+    assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+    client.write_all(KEPT_REQUEST).unwrap();
+    drive(&pool, || pool.is_empty());
+    let mut wire = Vec::new();
+    client.read_to_end(&mut wire).unwrap();
+    assert!(wire.starts_with(b"HTTP/1.1 404 Not Found\r\n"));
+}
+
+#[test]
+fn a_connection_can_suspend_or_upgrade_before_it_has_waited() {
+    const UPGRADE: &[u8] = b"GET /ws HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    const HELLO: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut app = crate::App::new();
+    app.get(b"/", |_, _| crate::Response::defer_after(Duration::from_millis(1), || Ok(b"late".to_vec()))).unwrap();
+    app.websocket(b"/ws", |_, _| crate::Response::websocket(None, |event, writer| match event {
+        crate::WebSocketEvent::Message(crate::WebSocketMessage::Text(text)) => writer.send_text(text.as_str()),
+        _ => Ok(()),
+    })).unwrap();
+    let router = app.into_router().unwrap();
+    let (pool, listener) = sharing(2, Service::Compiled(&router), &config, &stop);
+
+    let mut client = dial(&listener, FIRST_REQUEST);
+    serve_arrival(&pool);
+    assert_eq!(pool.extra_counts(), (1, 0, false));
+    assert_served(&pool, &mut client);
+
+    let mut client = dial(&listener, UPGRADE);
+    serve_arrival(&pool);
+    assert_eq!(pool.extra_counts(), (0, 1, false));
+    let mut head = [0; 129];
+    client.read_exact(&mut head).unwrap();
+    assert!(head.starts_with(b"HTTP/1.1 101 Switching Protocols\r\n") && head.ends_with(b"\r\n\r\n"));
+    // A session gets one report until it is armed again, however many frames arrive.
+    client.write_all(HELLO).unwrap();
+    let token = ready(&pool);
+    client.write_all(HELLO).unwrap();
+    let start = Instant::now();
+    loop {
+        let slot = pool.slots[(token & 0x1fff_ffff) as usize].lock().unwrap();
+        if slot.parked.as_ref().unwrap().stream.peek(&mut [0; 64]).unwrap() == 2 * HELLO.len() { break; }
+        assert!(start.elapsed() < Duration::from_secs(5), "the frames did not arrive");
+    }
+    assert_eq!(pool.readiness.look().unwrap(), None);
+    let session = pool.claim(token).unwrap();
+    pool.serve(session, &mut input(), &mut Worker::new());
+    let mut echo = [0; 14];
+    client.read_exact(&mut echo).unwrap();
+    assert_eq!(&echo, b"\x81\x05Hello\x81\x05Hello");
+    pool.close();
+}
+
+#[test]
+fn a_worker_accepts_a_bounded_number_of_connections_at_once() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(ARRIVALS + 1, Service::Fixed, &config, &stop);
+    let mut clients = Vec::new();
+    for _ in 0..ARRIVALS + 1 { clients.push(dial(&listener, b"")); }
+    assert_eq!(ready(&pool), LISTENER);
+    let _first = pool.arrive().unwrap();
+    assert_eq!(pool.room.lock().unwrap().free.len(), 1);
+    // Nothing else arrives, so the last one needs the report that the worker asks for.
+    assert_eq!(ready(&pool), LISTENER);
+    let _last = pool.arrive().unwrap();
+    assert_eq!(pool.room.lock().unwrap().free.len(), 0);
+}
+
+#[test]
+fn a_report_without_a_connection_changes_nothing() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let mut client = dial(&listener, FIRST_REQUEST);
+    assert_served(&pool, &mut client);
+    drive(&pool, || pool.is_empty());
+    assert!(pool.arrive().is_none());
+    assert!(pool.is_empty());
+    // The answered connection gives way only to one that has arrived.
+    assert_eq!(pool.room.lock().unwrap().lingering.len(), 1);
+    // The token of the listener is not one of a connection.
+    for token in [LISTENER, LISTENER | ENDED_TOKEN] { assert!(pool.claim(token).is_none()); }
+}
+
+#[test]
+fn a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let mut first = dial(&listener, b"");
+    drive(&pool, || waits(&pool, 0));
+    let mut refused = dial(&listener, FIRST_REQUEST);
+    assert_eq!(ready(&pool), LISTENER);
+    assert!(pool.arrive().is_none());
+    let (stream, peer) = listener.accept().unwrap();
+    pool.admit(stream, Some(peer), Instant::now());
+    assert_unanswered(&mut refused);
+    // The first connection keeps its slot, and a later one gets it afterwards.
+    first.write_all(FIRST_REQUEST).unwrap();
+    assert_served(&pool, &mut first);
+    drive(&pool, || pool.is_empty());
+    let mut next = dial(&listener, FIRST_REQUEST);
+    assert_served(&pool, &mut next);
+}
+
+#[test]
+fn a_silent_connection_expires_from_the_time_a_worker_accepts_it() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let limit = config.read_timeout.min(config.idle_timeout);
+    let early = Instant::now();
+    let mut silent = dial(&listener, b"");
+    drive(&pool, || waits(&pool, 0));
+    let late = Instant::now();
+    pool.sweep(early.checked_add(limit - Duration::from_nanos(1)).unwrap()).unwrap();
+    assert!(waits(&pool, 0));
+    pool.sweep(late.checked_add(limit).unwrap()).unwrap();
+    assert!(pool.is_empty());
+    assert_unanswered(&mut silent);
+}
+
+#[test]
+fn no_worker_accepts_after_a_stop_or_the_end_of_admission() {
+    let config = ServerConfig::default();
+    for stopped in [false, true] {
+        let stop = AtomicBool::new(false);
+        let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+        let address = listener.local_addr().unwrap();
+        let mut client = dial(&listener, FIRST_REQUEST);
+        assert_eq!(ready(&pool), LISTENER);
+        if stopped {
+            stop.store(true, Ordering::Release);
+            assert!(pool.arrive().is_none());
+            assert!(pool.is_empty());
+        }
+        pool.end_admission(listener, Ok(()), Duration::ZERO).unwrap();
+        // The pool has given up the listener too, so nobody holds the port.
+        assert!(TcpListener::bind(address).is_ok());
+        assert!(pool.arrive().is_none());
+        assert!(pool.is_empty());
+        assert_unanswered(&mut client);
+    }
+}
+
+#[test]
+fn a_worker_leaves_a_failed_listener_to_the_acceptor() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    // A socket that no longer listens refuses every accept.
+    assert_eq!(std::os::linux::shutdown(listener.as_raw_fd() as u32, 0), 0);
+    assert!(pool.arrive().is_none());
+    assert!(pool.is_empty());
+    assert_eq!(listener.accept().unwrap_err().raw_os_error(), Some(22));
+}
+
+fn resting(pool: &Pool<'_>) -> usize { pool.watch.lock().unwrap().resting }
+
+/// One worker rests, a request arrives, and this thread is the last one that waits for
+/// reports. `act` leaves the watch, and somebody has to call the worker.
+fn call_after<F: FnOnce(&Pool<'_>, &mut Worker, Instant)>(is_open: bool, act: F) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.call_on_demand(3, 3);
+    let now = Instant::now();
+    let (pace, mut worker) = pace::allowed(3, 3, now);
+    pool.watch.lock().unwrap().pace = Some(pace);
+    let pool = &pool;
+    let is_over = AtomicBool::new(false);
+    thread::scope(|scope| {
+        // A worker that nobody calls aborts the test, not the hosted job.
+        scope.spawn(|| wait_for_test_flag(&is_over));
+        let mut other = Worker::new();
+        assert!(pool.join_watch(&mut worker, false));
+        assert!(pool.join_watch(&mut other, false));
+        // Every place is taken.
+        let handle = scope.spawn(|| pool.work(0));
+        let start = Instant::now();
+        while resting(pool) == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the worker does not rest");
+            thread::sleep(Duration::from_millis(1));
+        }
+        leave(pool, &mut other, now);
+        let (mut client, stream) = requested(&listener);
+        pool.admit(stream, None, Instant::now());
+        act(pool, &mut worker, now);
+        // A closed pool may drop the request.
+        if is_open {
+            assert_answered(&mut client);
+            pool.close();
+        }
+        handle.join().unwrap();
+        is_over.store(true, Ordering::Release);
+    });
+}
+
+fn leave(pool: &Pool<'_>, worker: &mut Worker, now: Instant) {
+    pool.leave_watch(worker, Some(now));
+    worker.begin(Some(now));
+}
+
+#[test]
+fn the_acceptor_calls_a_worker_when_nobody_comes_back() {
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        // A short step needs no other worker.
+        assert_eq!(pool.look_after(pace::later(now, 199)), LOOK_MILLIS);
+        assert_eq!(resting(pool), 1);
+        assert_eq!(pool.look_after(pace::later(now, 200)), TICK_MILLIS);
+        assert_eq!(resting(pool), 0);
+    });
+}
+
+#[test]
+fn constant_arrivals_do_not_keep_the_acceptor_from_the_workers() {
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        // Every accept finds a connection, so admission never waits.
+        admit(|| {
+            if resting(pool) == 0 { stop.store(true, Ordering::Release); }
+            let _client = TcpStream::connect(address)?;
+            listener.accept()
+        }, || panic!("unexpected poll"), pool, &stop, Duration::from_secs(5)).unwrap();
+    });
+}
+
+#[test]
+fn a_worker_calls_another_when_it_is_behind_or_after_a_slow_handler_or_without_the_acceptor() {
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        worker.done = Some(pace::later(now, 90));
+        assert!(pool.join_watch(worker, false));
+        assert_eq!(resting(pool), 1);
+        leave(pool, worker, pace::later(now, 100));
+        assert_eq!(resting(pool), 0);
+    });
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        assert_eq!(resting(pool), 1);
+        worker.ran(now, pace::later(now, 20));
+        worker.done = Some(pace::later(now, 20));
+        assert!(pool.join_watch(worker, false));
+        // This worker has rested, so it is not behind.
+        leave(pool, worker, pace::later(now, 1_000));
+        assert_eq!(resting(pool), 0);
+    });
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, pace::later(now, 4_000));
+        assert_eq!(resting(pool), 0);
+    });
+}
+
+#[test]
+fn a_worker_takes_over_when_the_acceptor_leaves() {
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        assert_eq!(resting(pool), 1);
+        pool.end_admission((), Ok(()), Duration::from_secs(5)).unwrap();
+        assert_eq!(resting(pool), 0);
+    });
+    // The worker ends, although nobody else is there to call it.
+    call_after(false, |pool, worker, now| {
+        leave(pool, worker, now);
+        assert_eq!(resting(pool), 1);
+        pool.close();
+    });
+}
+
+#[test]
+fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    for is_paced in [false, true] {
+        if is_paced {
+            pool.call_on_demand(1, 2);
+            // The next count of reports starts a second later.
+            let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 1_000_000));
+            pool.watch.lock().unwrap().pace = Some(pace);
+        }
+        let mut waits = Vec::new();
+        assert!(!stay(&pool, |millis| { waits.push(millis); Ok(false) }).unwrap());
+        assert_eq!(waits[0], if is_paced { LOOK_MILLIS } else { TICK_MILLIS });
+        assert_eq!(waits.iter().sum::<u64>(), TICK_MILLIS);
+        let mut count = 0;
+        assert!(stay(&pool, |_| { count += 1; Ok(true) }).unwrap());
+        assert_eq!(count, 1);
+    }
+}
+
+/// A pool whose workers keep the times of their steps, and a client that has sent these bytes.
+fn timed<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool, bytes: &[u8]) -> (Pool<'a>, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut pool = Pool::new(1, service, config, stop, 1).unwrap();
+    pool.enable_deferred(1);
+    pool.enable_websockets(1);
+    pool.call_on_demand(1, 2);
+    let client = dial(&listener, bytes);
+    let (stream, _) = listener.accept().unwrap();
+    pool.admit(stream, None, Instant::now());
+    (pool, client)
+}
+
+const WORK_MILLIS: u64 = 2;
+
+fn work() { thread::sleep(Duration::from_millis(WORK_MILLIS)); }
+
+#[test]
+fn the_time_of_a_handler_counts_for_every_kind_of_response() {
+    use crate::{App, Response};
+    let mut app = App::new();
+    app.get(b"/", |_, _| {
+        work();
+        Response::text("ok")
+    }).unwrap();
+    app.get(b"/stream", |_, _| Ok(Response::stream(|_| {
+        work();
+        Ok(())
+    }))).unwrap();
+    app.get(b"/later", |_, _| Response::defer_after(Duration::from_millis(1), || {
+        work();
+        Ok(b"ok".to_vec())
+    })).unwrap();
+    app.websocket(b"/socket", |_, _| Response::websocket(None, |_, _| {
+        work();
+        Ok(())
+    })).unwrap();
+    let router = app.into_router().unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let buffered: &[u8] = b"GET / HTTP/1.1\r\nHost:x\r\n\r\n";
+    let stream: &[u8] = b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n";
+    let deferred: &[u8] = b"GET /later HTTP/1.1\r\nHost:x\r\n\r\n";
+    let socket: &[u8] = b"GET /socket HTTP/1.1\r\nHost:x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n";
+    let hello: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
+    // What the client sends after the first step. The second one then runs the handler.
+    for (request, later) in [(buffered, None), (stream, None), (deferred, Some(&b""[..])), (socket, Some(hello))] {
+        let (pool, mut client) = timed(Service::Compiled(&router), &config, &stop, request);
+        let mut worker = Worker::new();
+        assert!(pool.step_in(&mut worker, &mut input()));
+        if let Some(bytes) = later {
+            client.write_all(bytes).unwrap();
+            assert!(pool.step_in(&mut worker, &mut input()));
+        }
+        assert!(Duration::from_nanos(worker.handlers) >= Duration::from_millis(WORK_MILLIS));
+    }
+}
+
+#[test]
+fn the_time_of_a_handler_includes_neither_the_request_nor_the_response() {
+    use crate::{Response, Route, Status};
+    // The socket buffers cannot hold this response.
+    const SIZE: usize = 16 << 20;
+    const PAUSE_MILLIS: u64 = 20;
+    let routes = [Route::new(b"GET", b"/", |_| Ok(Response::new(Status::Ok, vec![0; SIZE]).unwrap())).unwrap()];
+    let middleware: [crate::Middleware; 0] = [];
+    let config = ServerConfig { response_body_limit: SIZE, ..ServerConfig::default() };
+    let stop = AtomicBool::new(false);
+    let (first, rest) = FIRST_REQUEST.split_at(5);
+    let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, first);
+    let mut worker = Worker::new();
+    thread::scope(|scope| {
+        let peer = scope.spawn(move || {
+            thread::sleep(Duration::from_millis(PAUSE_MILLIS));
+            let start = Instant::now();
+            client.write_all(rest).unwrap();
+            while !readiness::is_readable(&client) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the response does not come");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // The handler begins after the end of the request and is done before the response.
+            let time = start.elapsed();
+            thread::sleep(Duration::from_millis(PAUSE_MILLIS));
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire).unwrap();
+            assert!(wire.len() > SIZE);
+            time
+        });
+        assert!(pool.step_in(&mut worker, &mut input()));
+        assert!(Duration::from_nanos(worker.handlers) <= peer.join().unwrap());
+    });
 }

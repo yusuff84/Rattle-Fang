@@ -93,8 +93,13 @@ fn hex(b: u8) -> Option<u8> {
 }
 
 fn remaining(start: Instant, total: Duration, per_call: Duration) -> Option<Duration> {
-    let elapsed = Instant::try_now().ok()?.checked_duration_since(start)?;
-    budget_left(elapsed, total, per_call)
+    time_left(start, total, per_call).map(|(_, left)| left)
+}
+
+/// The time now, and how much is left of a budget that began at `start`.
+fn time_left(start: Instant, total: Duration, per_call: Duration) -> Option<(Instant, Duration)> {
+    let now = Instant::try_now().ok()?;
+    Some((now, budget_left(now.checked_duration_since(start)?, total, per_call)?))
 }
 
 fn budget_left(elapsed: Duration, total: Duration, per_call: Duration) -> Option<Duration> {
@@ -286,14 +291,15 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None)
+        may_continue, may_dispatch, false, false, None, None, &mut 0)
 }
 
+/// `handlers` counts the time of the handler, which includes neither the request nor the response.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, handlers: &mut u64) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -315,7 +321,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     if limits.is_none() {
         decision = read_body(stream, input, start, config, &mut held, || may_dispatch(), &head, decision)?;
     }
-    remaining(start, config.read_timeout, config.idle_timeout)?;
+    let (dispatched, _) = time_left(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
     if let Progress::Complete(_, request) = &mut decision {
         request.set_peer(peer);
@@ -340,11 +346,14 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
+    let write_start = Instant::try_now().ok()?;
+    pool::note(handlers, dispatched, write_start);
     match wire {
         Wire::Buffered(wire, next) => {
-            let write_start = Instant::try_now().ok()?;
+            // The write starts now, so its first budget needs no clock.
+            let mut whole = Some(config.write_timeout);
             let reuse = write_response(stream, &wire, matches!(next, Next::Request),
-                || remaining(write_start, config.write_timeout, config.write_timeout))?;
+                || whole.take().or_else(|| remaining(write_start, config.write_timeout, config.write_timeout)))?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
@@ -352,6 +361,8 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         Wire::Stream(head, is_head, producer) => {
             stream::send(stream, &head, is_head, producer, config)?;
+            // The producer belongs to the handler.
+            pool::note(handlers, write_start, Instant::try_now().ok()?);
             Some(Next::StagedClose)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
@@ -359,7 +370,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
         Wire::Deferred(reply) => {
             let wire = protocol::application_error(reply.version, ApplicationError::ServiceUnavailable, reply.is_head)?;
-            let write_start = Instant::try_now().ok()?;
             write_response(stream, &wire, false,
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;
             Some(Next::StagedClose)
