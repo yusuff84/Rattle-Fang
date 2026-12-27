@@ -269,8 +269,8 @@ WS_POOL = {
         "            write_response(&mut lease.connection.stream, &head, true,\n"
         "                || remaining(start, self.config.write_timeout, self.config.write_timeout))\n"
         "        };\n        if written != Some(true) {",
-    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {":
-        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {\n"
+    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {":
+        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {\n"
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::WS_TURN, 0);",
     "        let upgraded = connection.session.is_some();":
@@ -1090,8 +1090,8 @@ def transform(root, sample_rate=16, capacity=16384):
             text = replace_once(text, "Connection { stream, peer, since: now, served: 0, registered: false,",
                                 "Connection { stream, peer, since: now, served: 0, registered: false, "
                                 "profile_generation: crate::profile_meter::next_generation(),")
-            text = replace_once(text, "if lease.connection.session.is_some() { return self.serve_websocket(lease, input, worker); }",
-                                "if lease.connection.session.is_some() { return self.serve_websocket(lease, input, worker); }\n"
+            text = replace_once(text, "            return self.serve_websocket(lease, input, start, worker);\n        }",
+                                "            return self.serve_websocket(lease, input, start, worker);\n        }\n"
                                 "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):

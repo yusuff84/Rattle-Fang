@@ -658,7 +658,7 @@ fn a_worker_calls_another_when_it_is_behind_or_after_a_slow_step_or_without_the_
         call_after(true, |pool, worker, now| {
             leave(pool, worker, now);
             assert_eq!(resting(pool), 1);
-            worker.handled = Some(pace::later(now, handler));
+            worker.handlers = Duration::from_micros(handler);
             worker.end(Some(pace::later(now, step)));
             assert!(pool.join_watch(worker, false));
             // This worker has rested, so it is not behind.
@@ -764,36 +764,41 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
             client.write_all(bytes).unwrap();
             assert!(pool.step_in(&mut worker, &mut input()));
         }
-        let time = worker.handled.unwrap().duration_since(worker.began.unwrap());
-        assert!(time >= Duration::from_millis(WORK_MILLIS));
+        assert!(worker.handlers >= Duration::from_millis(WORK_MILLIS));
     }
 }
 
 #[test]
-fn the_time_of_a_handler_ends_before_a_client_reads_the_response() {
+fn the_time_of_a_handler_includes_neither_the_request_nor_the_response() {
     use crate::{Response, Route, Status};
     // The socket buffers cannot hold this response.
     const SIZE: usize = 16 << 20;
+    const PAUSE_MILLIS: u64 = 20;
     let routes = [Route::new(b"GET", b"/", |_| Ok(Response::new(Status::Ok, vec![0; SIZE]).unwrap())).unwrap()];
     let middleware: [crate::Middleware; 0] = [];
     let config = ServerConfig { response_body_limit: SIZE, ..ServerConfig::default() };
     let stop = AtomicBool::new(false);
-    let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, FIRST_REQUEST);
+    let (first, rest) = FIRST_REQUEST.split_at(5);
+    let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, first);
     let mut worker = Worker::new();
     thread::scope(|scope| {
-        let reader = scope.spawn(move || {
+        let peer = scope.spawn(move || {
+            thread::sleep(Duration::from_millis(PAUSE_MILLIS));
             let start = Instant::now();
+            client.write_all(rest).unwrap();
             while !readiness::is_readable(&client) {
                 assert!(start.elapsed() < Duration::from_secs(5), "the response does not come");
                 thread::sleep(Duration::from_millis(1));
             }
-            let now = Instant::now();
+            // The handler begins after the end of the request and is done before the response.
+            let time = start.elapsed();
+            thread::sleep(Duration::from_millis(PAUSE_MILLIS));
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).unwrap();
             assert!(wire.len() > SIZE);
-            now
+            time
         });
         assert!(pool.step_in(&mut worker, &mut input()));
-        assert!(worker.handled.unwrap() <= reader.join().unwrap());
+        assert!(worker.handlers <= peer.join().unwrap());
     });
 }

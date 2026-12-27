@@ -104,9 +104,9 @@ impl Pace {
 
     /// A worker comes back.
     pub(super) fn end_step(&mut self, worker: &mut Worker) {
-        if let (Some(began), Some(handled), Some(ended)) = (worker.began, worker.handled, worker.ended) {
-            let (handler, step) = (micros(handled, began), micros(ended, began));
-            if handler >= SLOW_MICROS { self.call_in_advance(ended, handler, SLOW_FACTOR); }
+        if let (Some(began), Some(ended)) = (worker.began, worker.ended) {
+            let (handlers, step) = (worker.handlers.as_micros() as u64, micros(ended, began));
+            if handlers >= SLOW_MICROS { self.call_in_advance(ended, handlers, SLOW_FACTOR); }
             if step >= LONG_MICROS { self.call_in_advance(ended, step, LONG_FACTOR); }
         }
         // It may find the next report at once.
@@ -176,17 +176,19 @@ pub(super) struct Worker {
     /// Its place in the list of steps.
     place: Option<usize>,
     pub(super) began: Option<Instant>,
-    /// When the last handler of the step was done. Without one, when the step began.
-    pub(super) handled: Option<Instant>,
-    /// When it put a connection back into its slot. The step is over then.
-    pub(super) parked: Option<Instant>,
+    /// The time that handlers have taken in this step.
+    pub(super) handlers: Duration,
+    /// When the work on the report was done, if the worker has read the clock then.
+    pub(super) done: Option<Instant>,
     ended: Option<Instant>,
     /// Since then the worker has found every report almost at once.
     busy_since: Option<Instant>,
 }
 
 impl Worker {
-    pub(super) fn new() -> Self { Self { place: None, began: None, handled: None, parked: None, ended: None, busy_since: None } }
+    pub(super) fn new() -> Self {
+        Self { place: None, began: None, handlers: Duration::ZERO, done: None, ended: None, busy_since: None }
+    }
 
     /// The worker has a report.
     pub(super) fn begin(&mut self, now: Option<Instant>) {
@@ -198,7 +200,7 @@ impl Worker {
         };
         if has_rested { self.busy_since = now; }
         self.began = now;
-        self.handled = now;
+        self.handlers = Duration::ZERO;
     }
 
     /// The worker has acted on its report.
@@ -279,7 +281,7 @@ fn a_slow_handler_or_a_long_step_ends_calls_on_demand_for_a_bounded_time() {
         (51, 200, 13_056), (20, 1_000, 64_000), (0, 15_624, 999_936), (0, 60_000_000, 1_000_000)] {
         let (mut pace, mut worker) = allowed(1, now);
         assert!(!takes(&mut pace, &mut worker, now));
-        worker.handled = Some(later(now, handler));
+        worker.handlers = Duration::from_micros(handler);
         let end = later(now, step);
         comes_back(&mut pace, &mut worker, end);
         assert_eq!(pace.places(&worker), WATCHERS);
@@ -291,7 +293,7 @@ fn a_slow_handler_or_a_long_step_ends_calls_on_demand_for_a_bounded_time() {
     }
     let (mut pace, mut worker) = allowed(1, now);
     assert!(!takes(&mut pace, &mut worker, now));
-    worker.handled = Some(later(now, 19));
+    worker.handlers = Duration::from_micros(19);
     comes_back(&mut pace, &mut worker, later(now, 199));
     assert_eq!(pace.places(&worker), 1);
     // A long step does not bring the end of the time after a longer one forward.
