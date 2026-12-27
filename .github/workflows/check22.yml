@@ -1,4 +1,4 @@
-name: Direct check with corrected tests
+name: Direct check of new steps
 on:
   push:
     branches: [chore/425-sweep]

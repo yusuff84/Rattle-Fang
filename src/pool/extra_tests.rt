@@ -479,7 +479,7 @@ fn a_worker_serves_every_new_connection_at_its_turn() {
         let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         early.write_all(FIRST_REQUEST).unwrap();
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut input());
+        pool.serve_arrivals(&mut InAdvance, &mut input());
         // The other request came after the new connections, so it is the next one.
         assert!(waits(&pool, 2));
         let are_answered = pool.room.lock().unwrap().lingering.len() == clients.len();
@@ -595,7 +595,7 @@ fn a_worker_serves_a_bounded_number_of_new_connections_in_a_row() {
     for left in [1, 0] {
         // Nothing else arrives, so the last one needs the report that the worker asks for.
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut input());
+        pool.serve_arrivals(&mut InAdvance, &mut input());
         assert_eq!(pool.room.lock().unwrap().free.len(), left);
     }
 }
@@ -767,7 +767,8 @@ fn call_after<F: FnOnce(&Pool<'_>, &mut OnDemand, Instant)>(is_open: bool, act: 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.call_on_demand(3, 3);
     let now = Instant::now();
     let (pace, mut worker) = pace::allowed(3, 3, now);
     pool.watch.lock().unwrap().pace = Some(pace);
@@ -841,6 +842,14 @@ fn a_worker_calls_another_when_it_is_behind_or_without_the_acceptor() {
         assert!(pool.join_watch(worker, false));
         assert_eq!(resting(pool), 1);
         leave(pool, worker, pace::later(now, 100));
+        assert_eq!(resting(pool), 0);
+    });
+    // It goes on with new connections and does not come back.
+    call_after(true, |pool, worker, now| {
+        leave(pool, worker, now);
+        pool.go_on(worker, pace::later(now, 99));
+        assert_eq!(resting(pool), 1);
+        pool.go_on(worker, pace::later(now, 100));
         assert_eq!(resting(pool), 0);
     });
     call_after(true, |pool, worker, now| {
@@ -1359,17 +1368,34 @@ fn the_acceptor_ends_calls_on_demand_only_if_a_worker_rests() {
 fn a_worker_that_goes_on_with_new_connections_is_not_away() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let (mut pool, listener) = sharing(1, Service::Fixed, &config, &stop);
-    let now = Instant::now();
-    pool.call_on_demand(1, 2);
-    let (pace, _) = pace::allowed(1, 2, now);
-    pool.watch.lock().unwrap().pace = Some(pace);
-    let _client = dial(&listener, FIRST_REQUEST);
-    assert_eq!(ready(&pool), LISTENER);
-    pool.serve_arrivals(&mut input());
-    // Without this connection nobody would have come back for 200 microseconds.
-    pool.watch.lock().unwrap().resting = 1;
-    assert_eq!(pool.look_after(pace::later(now, 200)), LOOK_MILLIS);
+    // The step begins with the first connection.
+    for (count, millis) in [(1, TICK_MILLIS), (2, LOOK_MILLIS)] {
+        let (mut pool, listener) = sharing(count, Service::Fixed, &config, &stop);
+        let now = Instant::now();
+        pool.call_on_demand(1, 2);
+        let (pace, mut worker) = pace::allowed(1, 2, now);
+        pool.watch.lock().unwrap().pace = Some(pace);
+        let mut clients = Vec::new();
+        for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
+        assert_eq!(ready(&pool), LISTENER);
+        pool.serve_arrivals(&mut worker, &mut input());
+        pool.watch.lock().unwrap().resting = 1;
+        assert_eq!((count, pool.look_after(pace::later(now, 200))), (count, millis));
+    }
+}
+
+#[test]
+fn connections_that_arrive_during_a_step_are_calls_to_save() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    for (count, millis) in [(19, TICK_MILLIS), (20, LOOK_MILLIS)] {
+        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        pool.call_on_demand(1, 2);
+        let now = Instant::now();
+        let mut worker = OnDemand::new();
+        for _ in 0..count { pool.go_on(&mut worker, now); }
+        assert_eq!((count, pool.look_after(now)), (count, millis));
+    }
 }
 
 /// A value of the application that waits for something before it goes.

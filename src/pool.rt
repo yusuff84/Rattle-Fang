@@ -342,12 +342,6 @@ impl<'a> Pool<'a> {
         if pace.surprise(run.start, now, is_unwatched) { habits.remember(run.kind, time); }
     }
 
-    /// The worker does not come back yet, but only because it goes on with another connection.
-    fn go_on(&self) {
-        let now = Instant::try_now().ok();
-        if let Some(pace) = &mut self.watch.lock().unwrap().pace { pace.go_on(now); }
-    }
-
     /// Look after the workers. Returns how many milliseconds the acceptor may stay away.
     pub(super) fn look_after(&self, now: Instant) -> u64 {
         let mut watch = self.watch.lock().unwrap();
@@ -587,7 +581,7 @@ impl<'a> Pool<'a> {
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
                     } else { self.serve(lease, input); }
-                } else if token == LISTENER { self.serve_arrivals(input); }
+                } else if token == LISTENER { self.serve_arrivals(worker, input); }
             }
             Ok(None) => (),
             Err(error) => {
@@ -600,13 +594,23 @@ impl<'a> Pool<'a> {
 
     /// Accept the connections that have arrived and serve each one at once. Its first request has
     /// usually arrived too, and has waited for this turn. In a slot it would wait for another one.
-    fn serve_arrivals(&self, input: &mut Input) {
-        for _ in 0..ARRIVALS {
+    fn serve_arrivals<W: Worker>(&self, worker: &mut W, input: &mut Input) {
+        for number in 0..ARRIVALS {
             let arrived = self.arrive();
             let Some(lease) = arrived else { return };
+            if number != 0 { self.go_on(worker, lease.connection.since); }
             self.serve(lease, input);
-            if let Some(pool) = self.crew() { pool.go_on(); }
         }
+    }
+
+    /// The worker goes on with a connection that arrived during its step. For calls on demand this is a new
+    /// step, as if the worker had come back and found a report at once.
+    fn go_on<W: Worker>(&self, worker: &mut W, now: Instant) {
+        if self.crew().is_none() { return; }
+        worker.finish(Some(now));
+        // If enough others wait for reports, the worker leaves nobody without them.
+        if self.join_watch(worker, false) { self.leave_watch(worker, Some(now)); }
+        worker.begin(Some(now));
     }
 
     /// The client of a deferred response is gone. This runs destructors of the application.

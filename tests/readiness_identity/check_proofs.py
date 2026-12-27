@@ -279,6 +279,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::an_answered_connection_closes_in_time_while_no_slot_is_due",
     "fang::pool::extra_tests::another_worker_serves_requests_while_one_runs_code_of_the_application",
     "fang::pool::extra_tests::another_worker_serves_requests_while_one_waits_for_a_client",
+    "fang::pool::extra_tests::connections_that_arrive_during_a_step_are_calls_to_save",
     "fang::pool::extra_tests::constant_arrivals_do_not_keep_the_acceptor_from_the_workers",
     "fang::pool::extra_tests::deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait",
     "fang::pool::extra_tests::failed_add_and_failed_arm_refund_and_remove_the_actual_wait_registration",

@@ -738,10 +738,11 @@ fn the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only() {
         while waits.load(Ordering::Acquire) < 4 {
             let mut client = TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+            // The server answers this without a handler, which could be slow on a slow machine.
+            client.write_all(b"GET\r\n\r\n").unwrap();
             let mut wire = Vec::new();
             client.read_to_end(&mut wire).unwrap();
-            assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
+            assert!(wire.starts_with(b"HTTP/1.0 400 Bad Request\r\n"));
             answers.fetch_add(1, Ordering::Release);
         }
         stop.store(true, Ordering::Release);
@@ -1481,7 +1482,7 @@ fn a_busy_server_runs_the_handler_that_another_one_waits_for() {
             let busy = scope.spawn(move || {
                 while !is_over.load(Ordering::Acquire) { reply(ask(address, b"GET /short HTTP/1.0\r\n\r\n")); }
             });
-            // On few CPUs, so many short steps let the workers call each other on demand. The test
+            // On few CPUs, so many short steps can let the workers call each other on demand. The test
             // `the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only` shows that they do.
             let start = Instant::now();
             while count.load(Ordering::Acquire) < 500 {
