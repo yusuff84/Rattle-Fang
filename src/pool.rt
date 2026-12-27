@@ -207,7 +207,7 @@ impl<'a> Pool<'a> {
     /// Let the workers call each other on demand while the acceptor looks after them.
     /// Select this before starting any worker.
     pub(super) fn call_on_demand(&mut self, cpus: usize) {
-        self.watch.lock().unwrap().pace = Some(Pace::with_rule(cpus, self.config.listen_backlog.saturating_sub(4096) % 50));
+        self.watch.lock().unwrap().pace = Some(Pace::new(cpus));
         self.is_paced = true;
     }
 
@@ -226,7 +226,7 @@ impl<'a> Pool<'a> {
     /// The acceptor does not come back, so the workers always call in advance from now on.
     fn stop_looking(&self) {
         let mut watch = self.watch.lock().unwrap();
-        if let Some(pace) = watch.pace.take() { pace.print(); }
+        watch.pace = None;
         let is_called = watch.watchers == 0 && watch.call();
         drop(watch);
         if is_called { self.call.notify_one(); }
@@ -240,9 +240,10 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
-    /// Accept the connections that have arrived into free slots. Their requests then wait for
-    /// a worker like every other one. What a worker cannot accept is left to the acceptor,
-    /// which looks about every 10 ms: a connection to refuse, or a failure.
+    /// Accept the connections that have arrived into free slots. The worker serves the first one
+    /// at once: it has waited for its turn already. The requests of the others wait for a worker
+    /// like every other one. What a worker cannot accept is left to the acceptor, which looks
+    /// about every 10 ms: a connection to refuse, or a failure.
     fn arrive(&self) -> Option<Lease> {
         // Admission cannot end before the connections have their slots.
         let arrivals = self.arrivals.read().unwrap();
@@ -255,9 +256,8 @@ impl<'a> Pool<'a> {
             let accepted = listener.accept();
             match (accepted, Instant::try_now()) {
                 (Ok((stream, peer)), Ok(now)) => {
-                    let lease = self.place(place, stream, Some(peer), now);
-                    // Diagnostics: 50 and more serve the first connection at once.
-                    if first.is_none() && self.config.listen_backlog >= 4096 + 50 { first = Some(lease); } else { self.park(lease); }
+                    let lease = self.occupy(place, stream, Some(peer), now);
+                    if first.is_none() { first = Some(lease); } else { self.park(lease); }
                 }
                 (Err(error), _) if retry_accept(&error) => self.leave_slot(place),
                 _ => {
@@ -499,16 +499,12 @@ impl<'a> Pool<'a> {
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let taken = self.take_slot();
         let Some(place) = taken else { return };
-        self.occupy(place, stream, peer, now);
-    }
-
-    /// Put a new connection into the slot, where it waits for its first request.
-    fn occupy(&self, place: (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
-        let lease = self.place(place, stream, peer, now);
+        let lease = self.occupy(place, stream, peer, now);
         self.park(lease);
     }
 
-    fn place(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {
+    /// Give a new connection its slot.
+    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let turn = self.slots[index].lock().unwrap().turn;
@@ -670,9 +666,8 @@ impl<'a> Pool<'a> {
         self.finish(lease);
     }
 
-    /// Keep the connection, unread bounded receive-buffer suffix, and owned
-    /// continuation in one slot. Both descriptors receive one-shot tokens.
-    /// Register a connection that has not waited yet.
+    /// Register a connection that has not waited in its slot yet. A deferred response and a
+    /// session change the registration.
     fn enroll(&self, lease: &mut Lease) -> bool {
         if lease.connection.registered { return true; }
         let Some(token) = identity::pack(lease.index, lease.turn, false) else { return false };
@@ -680,6 +675,8 @@ impl<'a> Pool<'a> {
         lease.connection.registered
     }
 
+    /// Keep the connection, unread bounded receive-buffer suffix, and owned
+    /// continuation in one slot. Both descriptors receive one-shot tokens.
     fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {
         let version = reply.version;
         let is_head = reply.is_head;
