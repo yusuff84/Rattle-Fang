@@ -1,4 +1,4 @@
-name: Direct check of calls before slow work
+name: Direct check of the second version
 on:
   push:
     branches: [chore/425-sweep]

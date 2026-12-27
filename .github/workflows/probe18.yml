@@ -1,4 +1,4 @@
-name: Weak cells with calls before slow work
+name: Weak cells with calls before slow work, second version
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,8 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: cover, revision: 157f652225e2b791f918dac18c6c55d67bd65e77, kind: bin}
-          - {name: cover, revision: 157f652225e2b791f918dac18c6c55d67bd65e77, kind: echo}
+          - {name: cover, revision: d0b88e86e97d17a60bc27cede8f857dbe3ebb3bb, kind: bin}
+          - {name: cover, revision: d0b88e86e97d17a60bc27cede8f857dbe3ebb3bb, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

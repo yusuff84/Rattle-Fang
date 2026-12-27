@@ -1,4 +1,4 @@
-name: Request path with calls before slow work
+name: Request path of three variants
 
 on:
   push:
@@ -15,7 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: cover, revision: c4b234fe1f0eedb47558b70c1c72705fca5f0fc5 }
+          - { name: this, revision: e7cf0090a8bfcd2f6aaaa0afcff7c08bd2dee187 }
+          - { name: both-out, revision: 7187b726bf0f54786756c4f4e1eb0066cd190a50 }
+          - { name: inlined, revision: 9a7319b4c4ca169b8e4295b9b97d4c003f34656b }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
