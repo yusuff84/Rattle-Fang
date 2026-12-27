@@ -11,7 +11,8 @@
 //! reports that come during a step. The acceptor allows it for a few milliseconds at a time, and
 //! ends it when nobody comes back.
 //!
-//! A step begins when a worker takes a report and ends when it comes back for the next.
+//! A step begins when a worker takes a report and ends when it comes back for the next. A connection
+//! that a worker accepts right after another one begins a new step too.
 
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
@@ -114,9 +115,6 @@ impl Pace {
 
     /// A worker makes sure that another one waits for reports. This is no call to save.
     pub(super) fn cover(&mut self) { self.overlaps = self.overlaps.saturating_sub(1); }
-
-    /// A worker has not come back, but it goes on working.
-    pub(super) fn go_on(&mut self, now: Option<Instant>) { if now.is_some() { self.left = now; } }
 
     /// The acceptor comes back. `is_unwatched` tells whether nobody waits for reports although a
     /// worker rests. Returns whether the workers may call on demand until the next time. If not,
@@ -554,13 +552,6 @@ fn workers_call_in_advance_after_nobody_has_waited_for_a_while() {
         assert_eq!(pace.look(end, is_unwatched), time.is_none());
         if let Some(time) = time { assert_allowed_from(&mut pace, later(end, time)); }
     }
-    // It starts again when the worker goes on with another connection.
-    let (mut pace, mut worker) = allowed(1, 2, now);
-    assert!(!takes(&mut pace, &mut worker, now));
-    pace.go_on(Some(later(now, 150)));
-    pace.go_on(None);
-    assert!(pace.look(later(now, 349), true));
-    assert!(!pace.look(later(now, 350), true));
     // It starts again when the workers may call on demand again.
     let (mut pace, mut worker) = allowed(1, 2, now);
     assert!(!takes(&mut pace, &mut worker, now));
