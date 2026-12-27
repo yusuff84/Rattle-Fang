@@ -127,8 +127,6 @@ struct Input {
     bytes: [u8; 1024],
     next: usize,
     end: usize,
-    /// Diagnostic: time to read, handle and write the requests of one step.
-    phases: [Duration; 3],
 }
 
 impl Input {
@@ -242,7 +240,7 @@ fn exchange(stream: TcpStream, peer: SocketAddr, start: Instant, service: &Servi
 
 fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketAddr>, start: Instant, service: &Service,
     config: &ServerConfig, max_requests: usize, may_continue: F) -> Option<()> {
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, phases: [Duration::ZERO; 3] };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let mut wrote = false;
     let mut result = Some(());
     for index in 0..max_requests {
@@ -299,7 +297,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         start = Instant::try_now().ok()?;
     }
-    let entered = Instant::try_now().ok()?;
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
     let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
         || may_dispatch(), websocket)?;
@@ -313,7 +310,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     }
     remaining(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
-    let called = Instant::try_now().ok()?;
     if let Progress::Complete(_, request) = &mut decision {
         request.set_peer(peer);
         request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), handler_deadline(config).ok()?));
@@ -332,15 +328,11 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
-    let answered = Instant::try_now().ok()?;
-    input.phases[0] += called.checked_duration_since(entered).unwrap_or(Duration::ZERO);
-    input.phases[1] += answered.checked_duration_since(called).unwrap_or(Duration::ZERO);
     match wire {
         Wire::Buffered(wire, next) => {
-            let write_start = answered;
+            let write_start = Instant::try_now().ok()?;
             let reuse = write_response(stream, &wire, matches!(next, Next::Request),
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;
-            input.phases[2] += Instant::try_now().ok()?.checked_duration_since(answered).unwrap_or(Duration::ZERO);
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
@@ -588,7 +580,7 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         client.write_all(request).unwrap();
-        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, phases: [Duration::ZERO; 3] };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&[], &[]), &config,
             None, false, true, &|| {
                 let mut writer = &client;
@@ -611,7 +603,7 @@ fn exchange_under(budget: &BodyBudget, request: &[u8]) -> (Option<Next>, Vec<u8>
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(request).unwrap();
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, phases: [Duration::ZERO; 3] };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]), &config,
         Some(budget), false, true, &|| true, &|| true);
     stream.shutdown(Shutdown::Write).unwrap();
@@ -724,7 +716,7 @@ fn check_pipeline_splits(first: &[u8], first_body: &[u8], second: &[u8], second_
     for split in 0..=pipeline.len() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let mut input = Input { bytes: [0; 1024], next: 0, end: split, phases: [Duration::ZERO; 3] };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: split };
         for i in 0..split { input.bytes[i] = pipeline[i]; }
         client.set_write_timeout(Some(config.write_timeout)).unwrap();
         client.write_all(&pipeline[split..]).unwrap();
@@ -949,7 +941,7 @@ fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
     client.shutdown(Shutdown::Write).unwrap();
     // Seed exactly the bytes available after the idle receive; segmentation
     // cannot turn the complete head of the body case into a partial head.
-    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len(), phases: [Duration::ZERO; 3] };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len() };
     for i in 0..seed.len() { input.bytes[i] = seed[i]; }
     let entered = AtomicBool::new(false);
     let routes = [
@@ -1082,7 +1074,7 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut input = Input { bytes: [0; 1024], next: 0, end: 0, phases: [Duration::ZERO; 3] };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     for index in 0..max_requests {
         if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
         if index != 0 && input.next == input.end {

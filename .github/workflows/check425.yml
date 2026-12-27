@@ -1,0 +1,109 @@
+name: Pace check
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [this]
+        cpus: ['0-3', '0', '0,1']
+    env:
+      REVISION: ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          if [ "$REVISION" != this ]; then git checkout --detach "$REVISION"; fi
+          git log -1 --format='%H %s'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Run the tests on every CPU and on one
+        run: |
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --nocache_test_results)
+          failed=0
+          run() {
+            status=0
+            bazel test "${options[@]}" "$@" //:protocol_test //tests:exchange_loopback_test > "$RUNNER_TEMP/log" 2>&1 || status=$?
+            echo "== $* -> status $status, $(grep -c '^ok ' "$RUNNER_TEMP/log") tests passed"
+            grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
+            if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
+          }
+          for repetition in 1 2 3; do run --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}'; done
+          exit "$failed"
+  consumer:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: [this]
+        cpus: ['0-3', '0', '0,1']
+    env:
+      REVISION: ${{ matrix.revision }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          if [ "$REVISION" != this ]; then git checkout --detach "$REVISION"; fi
+          git log -1 --format='%H %s'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Run the consumer servers on every CPU and on one
+        run: |
+          cd tests/consumer
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors --nocache_test_results)
+          tests=(//:standalone_server_test //:interruption_example_test //:routing_loopback_test //:compose_serving_test //:context_loopback_test //:app_loopback_test
+            //:large_body_example_test //:body_reader_example_test //:in_process_test //:upload_example_test //:sse_example_test //:rest_example_test //:request_log_example_test)
+          for repetition in 1 2; do bazel test "${options[@]}" --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}' "${tests[@]}"; done
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
+          prefix='taskset -c ${{ matrix.cpus }}'
+          for repetition in 1 2; do
+            echo "== ${prefix:-every CPU}"
+            timeout 20s $prefix python3 -I check-app-example.py
+            timeout 60s $prefix python3 -I check-body-budget.py
+            timeout 60s $prefix python3 -I check-sigterm.py
+          done
+  profiler:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Prepare the profiler copy and check the impact rules
+        run: |
+          python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
+          python3 -I tools/fang-prof/prepare_core.py --source . --destination "$RUNNER_TEMP/core"
+          grep -n 'WORKER_WAIT\|WATCH_JOIN\|WATCH_LEAVE\|ACCEPT_CALL\|ADMISSION' "$RUNNER_TEMP/core/src/pool.rt" "$RUNNER_TEMP/core/src/server.rt"
+          python3 -I scripts/test-ci-impact.py 2>&1 | tail -5
