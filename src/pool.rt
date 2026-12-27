@@ -342,7 +342,7 @@ impl<'a> Pool<'a> {
         if pace.surprise(run.start, now, is_unwatched) { habits.remember(run.kind, time); }
     }
 
-    /// The worker does not come back yet, but only because it goes on with another connection.
+    /// The worker does not come back yet, but only because it goes on with a connection that arrived meanwhile.
     fn go_on(&self) {
         let now = Instant::try_now().ok();
         if let Some(pace) = &mut self.watch.lock().unwrap().pace { pace.go_on(now); }
@@ -601,11 +601,11 @@ impl<'a> Pool<'a> {
     /// Accept the connections that have arrived and serve each one at once. Its first request has
     /// usually arrived too, and has waited for this turn. In a slot it would wait for another one.
     fn serve_arrivals(&self, input: &mut Input) {
-        for _ in 0..ARRIVALS {
+        for number in 0..ARRIVALS {
             let arrived = self.arrive();
             let Some(lease) = arrived else { return };
+            if number != 0 { if let Some(pool) = self.crew() { pool.go_on(); } }
             self.serve(lease, input);
-            if let Some(pool) = self.crew() { pool.go_on(); }
         }
     }
 
