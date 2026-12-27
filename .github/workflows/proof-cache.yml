@@ -2,7 +2,7 @@ name: Proof cache
 
 on:
   push:
-    branches: [base/573-master]
+    branches: [master]
 
 permissions:
   contents: read
