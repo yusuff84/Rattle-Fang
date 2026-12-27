@@ -316,7 +316,7 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     let mut pool = Pool::new(limits.workers + limits.queue_capacity, Service::Compiled(router), config, stop, max_requests)?;
     if let Some(completion) = completion {
         // Otherwise a route within its own ceiling could never be admitted.
-        if completion.extra_count > limits.queue_capacity || !router.completions_fit(&completion, config.response_body_limit) {
+        if completion.extra_count > limits.queue_capacity {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         pool.enable_completion(completion)?;
