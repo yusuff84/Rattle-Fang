@@ -82,6 +82,7 @@ impl Pace {
     // Not inlined, so that calls on demand stay out of the worker loop while they are off.
     #[inline(never)]
     fn leave_on_demand(&mut self, worker: &mut Worker, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
+        if watchers == 0 && now.is_some() { self.left = now; }
         match (self.on_demand_until, now) {
             (Some(until), Some(now)) if now < until => self.is_behind(worker, now, watchers, resting),
             _ => watchers == 0,
@@ -94,7 +95,6 @@ impl Pace {
         let busy = worker.busy(now);
         worker.busy = 0;
         if watchers != 0 { return false; }
-        self.left = Some(now);
         // Every worker that does not rest is in a step and may need a CPU. A called worker
         // needs time to wake up and help, so the time starts again.
         if busy >= BEHIND_NANOS && self.workers.saturating_sub(resting) < self.cpus { return true; }
@@ -364,6 +364,11 @@ fn workers_call_in_advance_after_nobody_has_waited_for_a_while() {
     assert!(pace.look(again, 0));
     assert!(pace.look(later(again, 199), 0));
     assert!(!pace.look(later(again, 200), 0));
+    // A report that a worker takes while the acceptor is late counts too.
+    let (mut pace, mut worker) = allowed(1, 2, now);
+    assert!(takes(&mut pace, &mut worker, later(now, 5_000)));
+    pace.counted = Some(later(now, 5_000));
+    assert!(pace.look(later(now, 5_199), 0));
 }
 
 #[test]

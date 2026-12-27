@@ -1,4 +1,4 @@
-name: Request path of version 6
+name: Request path of both parts
 
 on:
   push:
@@ -15,7 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: v6, revision: 362dcf533c0cb478bcf8c90ecc85bcf2294d08c4 }
+          - { name: accept, revision: 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973 }
+          - { name: both, revision: f8634a215b6c3f0ba974ba1d416b3f767ca16042 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
