@@ -134,19 +134,13 @@ struct Input {
     bytes: [u8; 1024],
     next: usize,
     end: usize,
-    /// What delays the worker of a pool. None if nobody asks for it.
-    delay: Option<pool::Delay>,
 }
 
 impl Input {
-    fn new() -> Self { Self { bytes: [0; 1024], next: 0, end: 0, delay: None } }
-
     fn ready<T: BufferedHttpTransport, F: Fn() -> bool>(&mut self, stream: &mut T, start: Instant, config: &ServerConfig,
         may_read: &F) -> Option<()> {
         if self.next < self.end { return Some(()); }
         if !may_read() { return None; }
-        // This is not the first read: a part of the request is missing, or it is longer than the buffer.
-        pool::start_delay(&mut self.delay);
         self.fill(stream, remaining(start, config.read_timeout, config.idle_timeout)?)
     }
 
@@ -199,7 +193,6 @@ fn read_body<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input: &
     // Refuse now rather than after the client has sent a part.
     if !held.hold(length) { return Some(Progress::Busy(request.method() == b"HEAD")); }
     let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;
-    if offset < length { pool::start_delay(&mut input.delay); }
     while offset < length {
         if !may_read() { return None; }
         if offset == request.body.len() { request.body.resize(length.min(2 * offset), 0); }
@@ -258,7 +251,7 @@ fn exchange(stream: TcpStream, peer: SocketAddr, start: Instant, service: &Servi
 
 fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketAddr>, start: Instant, service: &Service,
     config: &ServerConfig, max_requests: usize, may_continue: F) -> Option<()> {
-    let mut input = Input::new();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let mut wrote = false;
     let mut result = Some(());
     for index in 0..max_requests {
@@ -299,14 +292,15 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, start, service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None)
+        may_continue, may_dispatch, false, false, None, None, None)
 }
 
+/// `crew` is the pool of the worker if its workers call each other on demand.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, crew: Option<&pool::Pool<'_>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -319,14 +313,15 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     }
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
     let (head, mut decision) = read_head(stream, input, start, !matches!(service, Service::Fixed), config,
-        || may_dispatch(), websocket)?;
+        || { pool::cover(crew); may_dispatch() }, websocket)?;
     let limits = match (&decision, service) {
         (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
         _ => None,
     };
     let mut held = Reservation::new(budget);
     if limits.is_none() {
-        decision = read_body(stream, input, start, config, &mut held, || may_dispatch(), &head, decision)?;
+        decision = read_body(stream, input, start, config, &mut held, || { pool::cover(crew); may_dispatch() }, &head,
+            decision)?;
     }
     let (dispatched, _) = time_left(start, config.read_timeout, config.idle_timeout)?;
     if !may_dispatch() { return None; }
@@ -338,6 +333,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             admission.set_deadline(deadline, config.read_timeout)?;
         }
     }
+    let run = match (crew, &decision) {
+        (Some(crew), Progress::Complete(_, request)) if limits.is_none() => crew.begin(request, dispatched),
+        _ => None,
+    };
     let mut body = match limits {
         Some(limits) if head.length() > limits.bytes => {
             let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
@@ -345,7 +344,11 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             BodyReader::memory(&[])
         }
         // The handler has started, so a stop no longer ends this request. Its own limits do.
-        Some(limits) => BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?,
+        Some(limits) => {
+            // It waits for the client itself.
+            pool::cover(crew);
+            BodyReader::wire(stream, input, &head, limits, config.idle_timeout)?
+        }
         None => BodyReader::memory(&[]),
     };
     let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
@@ -355,10 +358,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(held);
     let write_start = Instant::try_now().ok()?;
     // Without a response, too, the handler may have run.
-    pool::end_delay(&mut input.delay, dispatched, write_start);
+    if let (Some(crew), Some(run)) = (crew, run) { crew.end(run, write_start); }
     match wire? {
         Wire::Buffered(wire, next) => {
-            let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), &mut input.delay,
+            let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), crew,
                 || remaining(write_start, config.write_timeout, config.write_timeout))?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
@@ -367,7 +370,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         Wire::Stream(head, is_head, producer) => {
             // The producer belongs to the application.
-            pool::start_delay(&mut input.delay);
+            pool::cover(crew);
             send_stream(stream, &head, is_head, producer, config)
         }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
@@ -559,21 +562,21 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
 fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
     mut budget: F) -> Option<bool> {
     budget()?;
-    write_in_time(stream, wire, reuse, &mut None, budget)
+    write_in_time(stream, wire, reuse, None, budget)
 }
 
 // The budget begins with this write, so the first check comes afterwards.
 // None means incomplete. A full but late write still requires staged close,
 // even if this was the first response and the head advertised persistence.
 fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,
-    delay: &mut Option<pool::Delay>, mut budget: F) -> Option<bool> {
+    crew: Option<&pool::Pool<'_>>, mut budget: F) -> Option<bool> {
     // A response usually fits the send buffer, so only a full one needs a timeout.
     let mut offset = match readiness::send(stream, wire) {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
         Err(_) => return None,
     };
-    if offset < wire.len() { pool::start_delay(delay); }
+    if offset < wire.len() { pool::cover(crew); }
     while offset < wire.len() {
         stream.set_write_timeout(Some(budget()?)).ok()?;
         let n = stream.write(&wire[offset..]).ok()?;
@@ -658,7 +661,7 @@ fn only_a_silent_client_that_announced_its_last_request_is_closed_at_once() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
         client.write_all(request).unwrap();
-        let mut input = Input::new();
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&[], &[]), &config,
             None, false, true, &|| {
                 let mut writer = &client;
@@ -681,7 +684,7 @@ fn exchange_under(budget: &BodyBudget, request: &[u8]) -> (Option<Next>, Vec<u8>
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let (mut stream, _) = listener.accept().unwrap();
     client.write_all(request).unwrap();
-    let mut input = Input::new();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let next = exchange_message(&mut stream, &mut input, None, Instant::now(), &Service::Exact(&routes, &[]), &config,
         Some(budget), false, true, &|| true, &|| true);
     stream.shutdown(Shutdown::Write).unwrap();
@@ -794,7 +797,7 @@ fn check_pipeline_splits(first: &[u8], first_body: &[u8], second: &[u8], second_
     for split in 0..=pipeline.len() {
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (mut stream, _) = listener.accept().unwrap();
-        let mut input = Input { end: split, ..Input::new() };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: split };
         for i in 0..split { input.bytes[i] = pipeline[i]; }
         client.set_write_timeout(Some(config.write_timeout)).unwrap();
         client.write_all(&pipeline[split..]).unwrap();
@@ -1019,7 +1022,7 @@ fn check_cancelled_refill(seed: &[u8], suffix: &[u8]) {
     client.shutdown(Shutdown::Write).unwrap();
     // Seed exactly the bytes available after the idle receive; segmentation
     // cannot turn the complete head of the body case into a partial head.
-    let mut input = Input { end: seed.len(), ..Input::new() };
+    let mut input = Input { bytes: [0; 1024], next: 0, end: seed.len() };
     for i in 0..seed.len() { input.bytes[i] = seed[i]; }
     let entered = AtomicBool::new(false);
     let routes = [
@@ -1152,7 +1155,7 @@ pub fn serve_buffered_http1_repeated<T: BufferedHttpTransport, F: Fn() -> bool>(
     if config.request_body_budget.is_some() || max_requests == 0 || max_requests > 100 {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut input = Input::new();
+    let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     for index in 0..max_requests {
         if !may_continue() { return Err(io::ErrorKind::Interrupted.into()); }
         if index != 0 && input.next == input.end {

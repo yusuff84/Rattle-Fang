@@ -36,7 +36,7 @@ INJECTIONS = {
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
-        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    delay: &mut Option<pool::Delay>, mut budget: F) -> Option<bool> {",
+        ("fn write_in_time<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    crew: Option<&pool::Pool<'_>>, mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -185,11 +185,11 @@ HANDLERS = {
 
 # The workers accept as well. Their calls share the stage of the acceptor's call.
 WORKER_ACCEPT = {
-    "            let accepted = listener.accept();":
-        "            let accepted = {\n"
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
-        "                listener.accept()\n"
-        "            };",
+    "        let accepted = listener.accept();":
+        "        let accepted = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
+        "            listener.accept()\n"
+        "        };",
 }
 
 # End the old request's span before handing ownership to another protocol or
