@@ -657,14 +657,18 @@ fn constant_arrivals_do_not_postpone_deadlines() {
     }, || panic!("unexpected poll"), &pool, &stop, Duration::ZERO).unwrap();
 }
 
+/// Stops a server at the end of a test, even if an assertion fails.
+#[cfg(test)]
+struct StopOnDrop<'a>(&'a AtomicBool);
+
+#[cfg(test)]
+impl Drop for StopOnDrop<'_> {
+    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
+}
+
 #[test]
 fn a_shared_listener_serves_connections_that_the_acceptor_never_gets() {
     use std::io::{Read, Write};
-    struct StopOnDrop<'a>(&'a AtomicBool);
-    impl Drop for StopOnDrop<'_> {
-        fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-    }
-
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
