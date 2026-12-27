@@ -474,10 +474,10 @@ impl<'a> Pool<'a> {
     fn leave_watch(&self, worker: &mut Worker) {
         let mut watch = self.watch.lock().unwrap();
         watch.watchers -= 1;
-        let is_last = watch.watchers == 0;
+        let (watchers, resting) = (watch.watchers, watch.resting);
         let is_needed = match &mut watch.pace {
-            Some(pace) => pace.begin_step(worker, is_last),
-            None => is_last,
+            Some(pace) => pace.begin_step(worker, watchers, resting),
+            None => watchers == 0,
         };
         let is_called = is_needed && watch.call();
         drop(watch);
