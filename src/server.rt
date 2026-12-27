@@ -1664,14 +1664,21 @@ fn completion_timeout_holds_real_charge_until_external_owner_drops() {
         // live. Neither count nor bytes can be reused by the next request.
         assert!(finish(request(address)).starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
         assert!(!sender.publish().unwrap());
-        // Once the last owner is gone, the exact same capacity is usable.
-        let client = request(address);
+        // The server gives its own part up just after it has closed the first connection. On one CPU a
+        // worker can accept the next one before that. Once the last owner is gone, the exact same
+        // capacity is usable.
         let start = Instant::now();
-        let mut sender = loop {
-            if let Some(sender) = pending.lock().unwrap().take() { break sender; }
-            assert!(start.elapsed() < Duration::from_secs(3));
-            thread::sleep(Duration::from_millis(1));
+        let (client, mut sender) = 'served: loop {
+            let mut client = request(address);
+            client.set_read_timeout(Some(Duration::from_millis(1))).unwrap();
+            loop {
+                assert!(start.elapsed() < Duration::from_secs(3));
+                if let Some(sender) = pending.lock().unwrap().take() { break 'served (client, sender); }
+                // An answer without the handler is a refusal.
+                if client.read(&mut [0; 1]).is_ok() { break; }
+            }
         };
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert!(sender.set_status(Status::NoContent));
         assert!(sender.publish().unwrap());
         assert_eq!(finish(client).as_slice(), b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n");
