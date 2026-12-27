@@ -87,8 +87,8 @@ pub(super) struct Pace {
     advance: u64,
     /// When the last surprise was.
     surprised: Option<Instant>,
-    /// When the last worker that waited for reports took one.
-    left: Option<Instant>,
+    /// When a worker last took a report.
+    taken: Option<Instant>,
     /// How many reports the workers that waited for them have taken.
     departures: u32,
     patrol: Patrol,
@@ -103,7 +103,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, overlaps: 0, counted: None, busy_since: None, in_advance_until: None, advance: 0, surprised: None,
-            left: None, departures: 0, patrol: Patrol::Nobody, round: 0, active: 0,
+            taken: None, departures: 0, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -115,7 +115,7 @@ impl Pace {
     fn take(&mut self, worker: &OnDemand, now: Option<Instant>, watchers: usize, resting: usize) -> Need {
         if worker.stands_in.is_none() { self.departures = self.departures.wrapping_add(1); }
         if let Some(now) = now { self.count(now); }
-        if watchers == 0 { self.left = now; }
+        self.taken = now;
         let is_on_demand = now.map_or(false, |now| self.is_on_demand(now));
         // Either the worker has found the report as soon as it came back, or all others are in a step.
         let has_no_rest = now.map_or(false, |now| worker.has_no_rest(now));
@@ -177,11 +177,10 @@ impl Pace {
         self.patrol = Patrol::Nobody;
         // The worker has rested since its last step.
         worker.began = None;
-        worker.done = now;
         let Some(now) = now else { return true };
         self.count(now);
-        if let (true, Some(left)) = (is_unwatched, self.left) {
-            if nanos(now, left) >= AWAY_NANOS { self.surprise(left, now, true); }
+        if let (true, Some(taken)) = (is_unwatched, self.taken) {
+            if nanos(now, taken) >= AWAY_NANOS { self.surprise(taken, now, true); }
         }
         // On demand it only takes a report that is ready, because the others come back in time.
         worker.only_looks = self.is_on_demand(now);
@@ -259,7 +258,7 @@ fn rest_in_advance(watchers: usize) -> Rest { if watchers == 0 { Rest::Not } els
 pub(super) struct OnDemand {
     /// When it took its last report.
     began: Option<Instant>,
-    /// When it was done with the last report. Nobody knows this during a step.
+    /// When it was done with the one before, or with this one after its step.
     done: Option<Instant>,
     /// Connections that it has accepted during its step after the first one.
     more: u32,
@@ -299,12 +298,11 @@ impl Worker for OnDemand {
         pace.take(self, now, watchers, resting)
     }
     fn stand_in(&mut self) -> bool {
-        self.stands_in = self.seen.take();
+        self.stands_in = self.seen;
         self.stands_in.is_some()
     }
     fn begin(&mut self, now: Option<Instant>) {
         self.began = now;
-        self.done = None;
         self.only_looks = false;
         self.seen = None;
     }
@@ -521,6 +519,17 @@ fn only_reports_that_come_during_a_step_count() {
             assert_eq!((watchers, rest, is_on_demand, pace.overlaps), expected);
         }
     }
+    // Two more connections that the worker accepts during its step count once.
+    let (mut pace, mut worker) = (busy(1, now), OnDemand::new());
+    worker.begin(Some(now));
+    for _ in 0..2 { worker.go_on(); }
+    for _ in 0..2 { comes_back(&mut pace, &mut worker, later(now, 20)); }
+    assert_eq!(pace.overlaps, 2);
+    // One that has rested since its step and then finds a report at once did not come late.
+    pace.rest(&mut worker, Some(later(now, 20)), 1);
+    pace.look(&mut worker, Some(later(now, 21)), false);
+    pace.take(&worker, Some(later(now, 21)), 1, 1);
+    assert_eq!(pace.overlaps, 2);
 }
 
 #[test]
@@ -563,6 +572,7 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         let mut others = [OnDemand::new(), OnDemand::new(), OnDemand::new()];
         // Those who came back earlier do not count.
         for other in &mut others { comes_back(&mut pace, other, now); }
+        comes_back(&mut pace, &mut worker, now);
         pace.rest(&mut worker, Some(now), 1);
         // Each of them counts once.
         for other in &mut others[..count] {
@@ -614,10 +624,19 @@ fn a_worker_stands_in_for_the_one_that_waits_until_that_one_takes_a_report() {
     pace.take(&other, Some(later(now, 700)), 1, 1);
     other.begin(Some(later(now, 700)));
     assert_eq!(comes_back(&mut pace, &mut other, later(now, 710)), 1);
+    // From now on it is the one that waits, so another one can stand in for it until it takes a report.
+    pace.patrol = Patrol::Nobody;
+    pace.rest(&mut late, Some(later(now, 710)), 1);
+    assert!(pace.look(&mut late, Some(later(now, 720)), false));
+    assert!(late.stand_in());
+    pace.take(&late, Some(later(now, 720)), 1, 1);
+    late.begin(Some(later(now, 720)));
+    takes(&mut pace, &mut other, later(now, 725));
+    assert_eq!(comes_back(&mut pace, &mut late, later(now, 730)), 1);
     // One that has been called while it rested has waited for its report.
     pace.patrol = Patrol::Nobody;
-    pace.rest(&mut other, Some(later(now, 710)), 1);
-    other.begin(Some(later(now, 720)));
+    pace.rest(&mut other, Some(later(now, 730)), 1);
+    other.begin(Some(later(now, 740)));
     assert!(!other.stand_in());
 }
 
@@ -626,7 +645,7 @@ fn a_surprise_ends_calls_on_demand_for_a_time_that_grows_with_its_harm() {
     let now = Instant::now();
     // For how long nobody has waited for reports, and for how long the workers call in advance then.
     for (waited, time) in [(10, 100), (19, 100), (20, 400), (200, 40_000), (1_999, 3_960_100), (2_000, 4_000_000),
-        (60_000_000, 4_000_000)] {
+        (600_000_000, 4_000_000)] {
         let mut pace = busy(1, now);
         let end = later(now, waited);
         assert!(pace.surprise(now, end, true));
@@ -688,20 +707,20 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
     let end = later(now, 1_500);
     assert!(pace.surprise(now, end, true));
     assert_on_demand_from(&pace, later(end, 4_000_000));
-    // A time with few reports ends calls on demand too, so they have not lasted long.
-    let mut pace = busy(1, start);
-    pace.advance = 3_000_000;
-    now = later(start, 10_000);
-    pace.count(now);
-    assert!(!pace.is_on_demand(now));
-    pace.overlaps = MANY_OVERLAPS;
-    now = later(now, 10_000);
-    pace.count(now);
-    // Another busy time does not change since when they do so.
-    pace.overlaps = MANY_OVERLAPS;
-    pace.count(later(now, 10_000));
-    assert!(pace.surprise(later(now, 2_979_980), later(now, 2_980), true));
-    assert_eq!(pace.advance, 1_600_000);
+    // A time with few reports ends calls on demand too, so they have lasted since the next busy time. The one
+    // after that does not change it.
+    for (lasted, advance) in [(10_999, 1_600_000), (11_000, 400_000)] {
+        let mut pace = busy(1, start);
+        pace.advance = 11_000_000;
+        pace.count(later(start, 10_000));
+        assert!(!pace.is_on_demand(later(start, 10_000)));
+        for time in [20_000, 30_000] {
+            pace.overlaps = MANY_OVERLAPS;
+            pace.count(later(start, time));
+        }
+        assert!(pace.surprise(later(start, 19_980 + lasted), later(start, 20_000 + lasted), true));
+        assert_eq!((lasted, pace.advance), (lasted, advance));
+    }
 }
 
 #[test]
