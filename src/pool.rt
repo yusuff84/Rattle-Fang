@@ -279,35 +279,31 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
-    /// Accept the connections that have arrived into free slots. The worker serves the first one
-    /// at once: it has waited for its turn already. The requests of the others wait for a worker
-    /// like every other one. What a worker cannot accept is left to the acceptor, which looks
-    /// about every 10 ms: a connection to refuse, or a failure.
+    /// Accept the next connection into a free slot. What a worker cannot accept is left to the
+    /// acceptor, which looks about every 10 ms: a connection to refuse, or a failure.
     fn arrive(&self) -> Option<Lease> {
-        // Admission cannot end before the connections have their slots.
+        // Admission cannot end before the connection has its slot.
         let arrivals = self.arrivals.read().unwrap();
         let listener = arrivals.as_ref()?;
-        let mut first = None;
-        for _ in 0..ARRIVALS {
-            if !self.may_continue() { return first; }
-            let taken = self.take_slot();
-            let Some(place) = taken else { return first };
-            let accepted = listener.accept();
-            match (accepted, Instant::try_now()) {
-                (Ok((stream, peer)), Ok(now)) => {
-                    let lease = self.occupy(place, stream, Some(peer), now);
-                    if first.is_none() { first = Some(lease); } else { self.park(lease); }
-                }
-                (Err(error), _) if retry_accept(&error) => self.leave_slot(place),
-                _ => {
-                    self.leave_slot(place);
-                    return first;
-                }
+        if !self.may_continue() { return None; }
+        let taken = self.take_slot();
+        let Some(place) = taken else { return None };
+        let accepted = listener.accept();
+        let arrived = match (accepted, Instant::try_now()) {
+            (Ok((stream, peer)), Ok(now)) => Some(self.occupy(place, stream, Some(peer), now)),
+            (Err(error), _) if retry_accept(&error) => {
+                self.leave_slot(place);
+                None
             }
-        }
-        // Several arrivals can share a report, so the rest needs another one.
+            _ => {
+                self.leave_slot(place);
+                return None;
+            }
+        };
+        // Several arrivals can share a report. The next one gets its own, so any worker can
+        // take it while the handler of this one runs.
         let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER);
-        first
+        arrived
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -469,7 +465,7 @@ impl<'a> Pool<'a> {
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
                     } else { self.serve(lease, input); }
-                } else if token == LISTENER { self.serve_arrival(input); }
+                } else if token == LISTENER { self.serve_arrivals(input); }
             }
             Ok(None) => (),
             Err(error) => {
@@ -480,10 +476,14 @@ impl<'a> Pool<'a> {
         true
     }
 
-    /// Accept a connection and serve it at once. Its first request has usually arrived.
-    fn serve_arrival(&self, input: &mut Input) {
-        let arrived = self.arrive();
-        if let Some(lease) = arrived { self.serve(lease, input); }
+    /// Accept the connections that have arrived and serve each one at once. Its first request has
+    /// usually arrived too, and has waited for this turn. In a slot it would wait for another one.
+    fn serve_arrivals(&self, input: &mut Input) {
+        for _ in 0..ARRIVALS {
+            let arrived = self.arrive();
+            let Some(lease) = arrived else { return };
+            self.serve(lease, input);
+        }
     }
 
     /// Wait for a report. When enough other workers do that already, take one that
