@@ -45,7 +45,8 @@ CONTROLS = {
     "sweep-blocks": (POOL, [("if is_full && room.held != 0 { return None; }", "if room.held != 0 { return None; }")], SWEEP),
     "sweep-stays": (POOL, [("        room.held = 0;\n", "")], SWEEP),
     "refuses-at-once": (POOL, [("            taken = self.take_slot();\n", "            taken = None;\n")], BACK),
-    "no-wait": (POOL, [("            drop(self.arrivals.write().unwrap());\n", "")], BACK),
+    "no-wait": (POOL, [("            let _accepting = self.arrivals.write().unwrap();\n", "")], BACK),
+    "early-release": (POOL, [("            let _accepting = self.arrivals.write().unwrap();\n", "            drop(self.arrivals.write().unwrap());\n")], BACK),
     "never-shared": (SERVER, [("shared.map_or(Ok(()), |listener| pool.share(listener))", "shared.map_or(Ok(()), |_| Ok(()))")], "a_shared_listener_serves"),
 }
 

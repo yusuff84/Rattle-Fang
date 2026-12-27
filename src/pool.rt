@@ -173,7 +173,7 @@ struct Room {
     free: Vec<usize>,
     /// Permanently retired slots count as empty, but cannot admit a new socket.
     exhausted: usize,
-    /// The oldest come first.
+    /// The oldest come first, except for one that a worker gives back during a sweep.
     lingering: VecDeque<Linger>,
     /// Older ones that the sweep has taken out to look at them.
     held: usize,
@@ -602,9 +602,9 @@ impl<'a> Pool<'a> {
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let mut taken = self.take_slot();
         if taken.is_none() {
-            // A worker may hold a slot for a connection that has not come. It gives the slot
-            // back before it gives up the listener.
-            drop(self.arrivals.write().unwrap());
+            // A worker may hold a slot for a connection that has not come. Once it has given the
+            // slot back, no other worker may take it first.
+            let _accepting = self.arrivals.write().unwrap();
             taken = self.take_slot();
         }
         let Some(place) = taken else { return };

@@ -14,10 +14,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [this, 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973]
+        revision: [this, 5411089c18f0e7c438da933014360aa741b2800a]
         cpus: ['0-3', '0,1', '0']
         exclude:
-          - { revision: 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973, cpus: '0,1' }
+          - { revision: 5411089c18f0e7c438da933014360aa741b2800a, cpus: '0,1' }
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -58,10 +58,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [this, 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973]
+        revision: [this, 5411089c18f0e7c438da933014360aa741b2800a]
         cpus: ['0,1', '0']
         exclude:
-          - { revision: 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973, cpus: '0,1' }
+          - { revision: 5411089c18f0e7c438da933014360aa741b2800a, cpus: '0,1' }
     env:
       REVISION: ${{ matrix.revision }}
     steps:

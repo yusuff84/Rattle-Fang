@@ -19,7 +19,7 @@ jobs:
           - no-step others-wait late-clock sweep-blocks
           - no-serve after-stop suspend-unregistered sweep-stays
           - no-rearm keep-listener upgrade-unregistered refuses-at-once
-          - no-limit lose-slot completion-unregistered no-wait
+          - no-limit lose-slot completion-unregistered no-wait early-release
           - one-each lose-linger unregistered never-shared
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -28,7 +28,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control12.py "$RUNNER_TEMP/control.py"
-          git checkout --detach 2bd2e6e9c92feed6d589ab3d77e3f8e63cf76973
+          git checkout --detach 5411089c18f0e7c438da933014360aa741b2800a
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
