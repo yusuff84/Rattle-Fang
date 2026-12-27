@@ -1,6 +1,10 @@
 from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
+pub mod Base64
+pub mod Messages
+pub mod Exchange
+
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from native.List use elements, length-eq-zero_iff
 from std.List use append-nil, append_assoc

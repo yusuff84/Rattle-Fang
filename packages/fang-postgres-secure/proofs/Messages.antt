@@ -1,0 +1,102 @@
+-- What the client's messages and an accepted challenge are, byte for byte.
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
+from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.fang_postgres_secure.crate.proofs.Base64 use accepted_text_is_canonical
+from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
+from Rattle.fang_postgres_secure.specs.Messages use
+    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, iterations, nonce_valid
+from RattleGenerated.Prelude use Err, Ok, Result
+from Rattle.fang_postgres.types use Error
+from native.Bool use ltb
+from native.List use drop, length, length-drop, take, take-append-drop
+from std.Bool use cond, true
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- "biws" says that there is no channel binding.
+pub no_channel_binding : encode (110 ∷ 44 ∷ 44 ∷ []) ≡ 98 ∷ 105 ∷ 119 ∷ 115 ∷ []
+no_channel_binding = refl
+
+-- ---- The user's name
+
+names : List ℕ → List ℕ
+names [] = []
+names (b ∷ rest) = escape b ++ names rest
+
+escaped_adds_names : (out user : List ℕ) → escaped out user ≡ out ++ names user
+unfolding names
+escaped_adds_names out [] = grind (append-nil)
+escaped_adds_names out (b ∷ rest) = grind (escaped_adds_names (out ++ escape b) rest, append_assoc)
+
+names_end_at_a_comma : (one other left right : List ℕ)
+    → names one ++ (44 ∷ left) ≡ names other ++ (44 ∷ right)
+    → (one ≡ other) × (left ≡ right)
+unfolding names
+names_end_at_a_comma [] [] left right same = grind
+names_end_at_a_comma [] (b ∷ other) left right same = absurd (grind only same)
+names_end_at_a_comma (a ∷ one) [] left right same = absurd (grind only same)
+names_end_at_a_comma (a ∷ one) (b ∷ other) left right same =
+    grind (names_end_at_a_comma one other left right)
+
+-- No two pairs of a user and a nonce share a first message, whatever bytes they hold.
+pub first_message_is_injective : (user other nonce later : List ℕ)
+    → first_bare user nonce ≡ first_bare other later
+    → (user ≡ other) × (nonce ≡ later)
+first_message_is_injective user other nonce later same =
+    grind (names_end_at_a_comma user other (114 ∷ 61 ∷ nonce) (114 ∷ 61 ∷ later),
+        escaped_adds_names (110 ∷ 61 ∷ []) user, escaped_adds_names (110 ∷ 61 ∷ []) other, append_assoc)
+
+-- ---- The challenge
+
+begins_with_it : (bytes prefix : List ℕ) → begins bytes prefix ≡ true → bytes ≡ prefix ++ drop (length prefix) bytes
+begins_with_it bytes prefix is =
+    let same = same_if_list_eq (λ x y. is_eq (nat_cmp x y)) prefix (take (length prefix) bytes) is
+        (λ x y equal. grind only equal) in
+    grind only (same, take-append-drop (length prefix) bytes)
+
+attribute_is_its_bytes : (name bytes : List ℕ) (value rest : Slice)
+    → attribute name bytes ≡ Ok (value, rest)
+    → bytes ≡ name ++ (value.now ++ rest.now)
+attribute_is_its_bytes name bytes value rest is =
+    grind (begins_with_it bytes name, take-append-drop (length value.now) (drop (length name) bytes))
+
+count_is_in_range : (n : ℕ) (text : List ℕ) (count : ℕ)
+    → n ≤ 200000 → count_from n text ≡ Ok count → (4096 ≤ count) × (count ≤ 200000)
+count_is_in_range n [] count small is = grind
+count_is_in_range n (b ∷ rest) count small is = grind (count_is_in_range (n * 10 + (b - 48)) rest count)
+
+found : {A B E : Type 0} (step : Result A E) (then : A → Result B E) (last : B)
+    → elim step [ Err reason ↦ Err reason | Ok value ↦ then value ] ≡ Ok last
+    → (value : A) × (step ≡ Ok value) × (then value ≡ Ok last)
+found (Ok value) then last is = (value, refl, is)
+found (Err _) then last is = absurd (grind only is)
+
+passed_length : {A : Type 0} (size : ℕ) (after : Result A Error) (last : A)
+    → cond (ltb 1024 size) (Err Error.Limit) after ≡ Ok last
+    → after ≡ Ok last
+passed_length size after last is = grind
+
+pub record Accepted (client bytes : List ℕ) (it : Challenge) : Type 0 where
+  pub count : List ℕ
+  -- One nonce, one salt in its only spelling and one count, with nothing before, between or after.
+  pub spells : bytes ≡ (114 ∷ 61 ∷ it.nonce.now)
+      ++ ((44 ∷ 115 ∷ 61 ∷ encode it.salt) ++ (44 ∷ 105 ∷ 61 ∷ count))
+  pub counts : iterations count ≡ Ok it.iterations
+  pub in_range : (4096 ≤ it.iterations) × (it.iterations ≤ 200000)
+  pub is_nonce : nonce_valid it.nonce.now ≡ true
+  pub more : List ℕ
+  pub goes_on : it.nonce.now ≡ client ++ more
+  pub strictly : 0 < length more
+  pub salted : (8 ≤ length it.salt) × (length it.salt ≤ 64)
+
+pub accepted_challenge : (client bytes : List ℕ) (it : Challenge)
+    → challenge client bytes ≡ Ok it → Accepted client bytes it
+accepted_challenge client bytes it is =
+    let within = passed_length (length bytes) _ _ is in
+    let (nonce, is_nonce, is) = found (attribute (114 ∷ 61 ∷ []) bytes) _ _ within in
+    let (salt_text, is_salt_text, is) = found (attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now) _ _ is in
+    let (salt, is_salt, is) = found (decode 64 salt_text.0.now) _ _ is in
+    let (count_text, is_count_text, is) = found (attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now) _ _ is in
+    let (count, is_count, is) = found (iterations count_text.0.now) _ _ is in
+    ?accepted

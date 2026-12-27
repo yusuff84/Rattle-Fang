@@ -1,0 +1,53 @@
+-- An accepted text is the one that the encoder writes for its value, and each value within the limits is accepted.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, digit, encode, symbol
+from RattleGenerated.Prelude use Ok, ⊤
+from native.List use drop, drop_left, length, length-append
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+pub digit_is_its_symbol : (b d : ℕ) → digit b ≡ Ok d → (symbol d ≡ b) × (d < 64)
+digit_is_its_symbol b d is = grind
+
+pub symbol_is_its_digit : (d : ℕ) → d < 64 → digit (symbol d) ≡ Ok d
+symbol_is_its_digit d small = grind
+
+pub symbol_is_no_padding : (d : ℕ) → d < 64 → symbol d ≡ 61 → ⊥
+symbol_is_no_padding d small is = grind
+
+-- What an accepted text adds to the value is spelled by exactly that text.
+pub decoded_is_encoded : (limit : ℕ) (out text value : List ℕ)
+    → decode_from limit out text ≡ Ok value
+    → length out ≤ limit
+    → (value ≡ out ++ drop (length out) value)
+        × (text ≡ encode (drop (length out) value))
+        × (length value ≤ limit)
+decoded_is_encoded limit out [] value is fits = grind (append-nil, drop_left out [])
+decoded_is_encoded limit out (_ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (_ ∷ _ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (_ ∷ _ ∷ _ ∷ []) value is fits = absurd (grind only is)
+decoded_is_encoded limit out (p ∷ q ∷ r ∷ s ∷ rest) value is fits =
+    grind (λ next. decoded_is_encoded limit next rest value, digit_is_its_symbol, drop_left, append_assoc, length-append)
+
+-- The text of a value is unique: any other spelling of it is refused.
+pub accepted_text_is_canonical : (limit : ℕ) (text value : List ℕ)
+    → decode limit text ≡ Ok value
+    → (text ≡ encode value) × (length value ≤ limit)
+accepted_text_is_canonical limit text value is = grind (decoded_is_encoded limit [] text value)
+
+abbrev pub Bytes : List ℕ → Type 0
+Bytes [] = ⊤
+Bytes (b ∷ rest) = (b < 256) × Bytes rest
+
+pub encoded_is_decoded : (limit : ℕ) (out value : List ℕ)
+    → Bytes value
+    → length out + length value ≤ limit
+    → decode_from limit out (encode value) ≡ Ok (out ++ value)
+encoded_is_decoded limit out [] bytes fits = grind (append-nil)
+encoded_is_decoded limit out (a ∷ []) bytes fits =
+    grind (symbol_is_its_digit, symbol_is_no_padding, length-append)
+encoded_is_decoded limit out (a ∷ b ∷ []) bytes fits =
+    grind (symbol_is_its_digit, symbol_is_no_padding, length-append, append_assoc)
+encoded_is_decoded limit out (a ∷ b ∷ c ∷ rest) bytes fits =
+    grind (encoded_is_decoded limit (((out ++ [ a ]) ++ [ b ]) ++ [ c ]) rest,
+        symbol_is_its_digit, symbol_is_no_padding, length-append, append_assoc)

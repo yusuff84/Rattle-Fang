@@ -2,7 +2,7 @@ from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.fang_postgres.types use Error, connection-AuthResponse as AuthResponse
 from Rattle.fang_postgres_secure.types use scram-Stage as Stage
 from RattleGenerated.Prelude use
-    Err, List, Ok, Result, [], cond, drop, eqb, length, ltb, take, ℕ, ⊤, ⊥, ◌&&◌, ◌≡◌, ◌∷◌
+    Err, List, Ok, Result, [], cond, drop, eqb, length, ltb, take, ℕ, ⊤, ◌&&◌, ◌≡◌, ◌∷◌
 
 abbrev pub code : List ℕ → ℕ
 code body = of_big_endian (take 4 body)
