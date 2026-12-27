@@ -33,7 +33,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control13.py "$RUNNER_TEMP/control.py"
-          git checkout --detach e0a760fc31fefef4de480db9ebb4d86382a3f173
+          git checkout --detach dd174816dd4b226cbe5a4e0ae3b5cd0f2f467f82
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
