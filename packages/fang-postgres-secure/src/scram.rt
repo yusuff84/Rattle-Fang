@@ -207,3 +207,32 @@ fn base64_padding_and_identity() {
     assert_eq!(first_bare("a,b=c", b"nonce"), b"n=a=2Cb=3Dc,r=nonce");
     assert!(validate_credentials("u", "é".as_bytes()).is_err());
 }
+
+#[test]
+fn challenge_boundaries() {
+    let accepts = |nonce: &str, salt: &[u8], count: &str| {
+        let salt = String::from_utf8(encode64(salt)).unwrap();
+        challenge(format!("r={nonce},s={salt},i={count}").as_bytes(), b"1234567890123456").is_ok()
+    };
+    assert!(accepts("1234567890123456x", &[7; 8], "4096"));
+    assert!(accepts("1234567890123456x", &[7; 64], "200000"));
+    assert!(!accepts("1234567890123456", &[7; 8], "4096"));
+    assert!(!accepts("1234567890123457x", &[7; 8], "4096"));
+    assert!(!accepts("1234567890123456\x7f", &[7; 8], "4096"));
+    assert!(!accepts("1234567890123456x", &[7; 7], "4096"));
+    assert!(!accepts("1234567890123456x", &[7; 65], "4096"));
+    for count in ["", "0", "04096", "4095", "200001", "4096,", "4096,x=1", "+4096"] {
+        assert!(!accepts("1234567890123456x", &[7; 8], count));
+    }
+}
+
+#[test]
+fn offers_name_the_mechanism_once() {
+    assert_eq!(mechanism_offered(b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0"), Ok(()));
+    assert_eq!(mechanism_offered(b"SCRAM-SHA-256-PLUS\0\0"), Err(Error::AuthenticationRequired));
+    assert_eq!(mechanism_offered(b"\0"), Err(Error::AuthenticationRequired));
+    for malformed in [b"".as_slice(), b"SCRAM-SHA-256\0", b"SCRAM-SHA-256\0\0x", b"SCRAM-SHA-256\0SCRAM-SHA-256\0\0"] {
+        assert_eq!(mechanism_offered(malformed), Err(Error::Protocol));
+    }
+    assert_eq!(mechanism_offered(&[b'x'; 1025]), Err(Error::Limit));
+}

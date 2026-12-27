@@ -36,6 +36,11 @@ jobs:
         if: always()
         working-directory: packages/fang-postgres-secure
         run: bazel test --color=no --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=system" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+      - name: Defects
+        if: always()
+        env:
+          PROVIDER: system
+        run: python3 -I packages/fang-postgres-secure/tests/check_scram_proofs.py
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: always()
         with:

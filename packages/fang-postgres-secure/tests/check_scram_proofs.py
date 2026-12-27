@@ -20,6 +20,8 @@ CASES = [
     ("messages", "printable", "byte > 0x7e { return false; }\n    }\n    true\n}\n\n#[total]\npub(crate) fn validate",
         "byte > 0x7f { return false; }\n    }\n    true\n}\n\n#[total]\npub(crate) fn validate"),
     ("messages", "validate_credentials", "password.is_empty() || ", ""),
+    ("messages", "mechanism_offered", "            if found { return Err(Error::Protocol); }\n", ""),
+    ("messages", "mechanism_offered", "if !after.is_empty() { return Err(Error::Protocol); }", ""),
     ("messages", "nonce_valid", " || byte == b','", ""),
     ("messages", "first_bare", "b'=' => out.extend_from_bytes(b\"=3D\"),", ""),
     ("messages", "iterations", "bytes.starts_with(b\"0\") || ", ""),
