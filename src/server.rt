@@ -302,15 +302,18 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
     Ok(())
 }
 
+/// Whether the workers accept connections themselves. On the only CPU, an acceptor would have to take turns
+/// with them for each connection.
+fn workers_accept(cpus: Option<usize>) -> bool { cpus == Some(1) }
+
 fn concurrent_on(listener: TcpListener, config: &ServerConfig, router: &Router, stop: &AtomicBool,
     limits: ConcurrentConfig, max_requests: usize, completion: Option<CompletionConfig>) -> io::Result<()> {
     let listener = Arc::new(listener);
     // The accept closure owns the descriptor until admit finishes waiting.
     let fd = listener.as_raw_fd();
-    // On the only CPU, an acceptor would have to take turns with the workers for each connection.
-    let is_only_cpu = matches!(thread::available_parallelism(), Ok(cpus) if cpus.get() == 1);
-    let shared = if is_only_cpu { Some(listener.clone()) } else { None };
-    let poll = || if is_only_cpu { pause() } else { poll_listener(fd) };
+    let is_shared = workers_accept(thread::available_parallelism().ok().map(|cpus| cpus.get()));
+    let shared = if is_shared { Some(listener.clone()) } else { None };
+    let poll = || if is_shared { pause() } else { poll_listener(fd) };
     concurrent_sharing(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion)
 }
 
@@ -348,7 +351,7 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
                 return Err(error);
             }
         }
-        // No worker accepts before all of them have started.
+        // A worker that cannot be created ends the server before any other one accepts a connection.
         let shared = shared.map_or(Ok(()), |listener| pool.share(listener));
         let deadline = shared.and_then(|_| admit(accept, poll, &pool, stop, limits.drain_timeout));
         let result = deadline.and_then(|end| pool.await_drain(end));
@@ -658,6 +661,13 @@ fn constant_arrivals_do_not_postpone_deadlines() {
         let _client = TcpStream::connect(address)?;
         listener.accept()
     }, || panic!("unexpected poll"), &pool, &stop, Duration::ZERO).unwrap();
+}
+
+#[test]
+fn the_workers_accept_only_on_a_single_cpu() {
+    for (cpus, is_shared) in [(None, false), (Some(1), true), (Some(2), false), (Some(64), false)] {
+        assert_eq!((cpus, workers_accept(cpus)), (cpus, is_shared));
+    }
 }
 
 #[test]
