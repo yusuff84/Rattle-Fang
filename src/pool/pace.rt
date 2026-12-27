@@ -306,6 +306,15 @@ fn a_slow_handler_or_a_long_step_ends_calls_on_demand_for_a_bounded_time() {
     pace.counted = Some(later(now, 68_000));
     assert!(!pace.look(later(now, 67_999)));
     assert!(pace.look(later(now, 68_000)));
+    // The time of a handler counts for its own step only.
+    let (mut pace, mut worker) = allowed(1, now);
+    assert!(!takes(&mut pace, &mut worker, now));
+    worker.handlers = Duration::from_micros(20);
+    comes_back(&mut pace, &mut worker, later(now, 20));
+    assert!(takes(&mut pace, &mut worker, later(now, 30)));
+    comes_back(&mut pace, &mut worker, later(now, 40));
+    let until = later(now, 20 + 5_120);
+    assert!(pace.in_advance_until == Some(until));
 }
 
 #[test]
