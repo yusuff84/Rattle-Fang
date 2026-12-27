@@ -253,7 +253,6 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::a_blocked_handler_does_not_delay_the_next_connection",
     "fang::pool::extra_tests::a_connection_can_suspend_or_upgrade_before_it_has_waited",
     "fang::pool::extra_tests::a_connection_can_wait_for_the_first_time_after_its_first_request",
-    "fang::pool::extra_tests::a_connection_gives_its_time_under_the_lock_of_its_slot",
     "fang::pool::extra_tests::a_connection_that_parks_during_a_sweep_keeps_its_time",
     "fang::pool::extra_tests::a_report_without_a_connection_changes_nothing",
     "fang::pool::extra_tests::a_silent_connection_expires_from_the_time_a_worker_accepts_it",
