@@ -12,14 +12,14 @@ from std.Logic use inl, inr
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from native.List use drop, drop-drop, length, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
+from native.Bool use ltb
+from std.Bool use false, true, ◌||◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
+from Rattle.core.specs.Traits.Cmp use IsSorted
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
 from Rattle.fang.crate.proofs.Routing use by_method_is_total, capture_step, conflict_is_not_unique, first_of_name, first_part, last_piece,
     length_of_values, literal_step, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
-from Rattle.core.specs.Traits.Cmp use IsSorted
-from native.Bool use ltb
-from std.Bool use false, true, ◌||◌
 from Rattle.fang.specs.Routing use by_method, capture, is_capture, is_plain, pieces, values
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
@@ -158,6 +158,7 @@ routing-pattern-compile-part-preserved known =
         length-drop known.part_length.result known.index-text.result.now) in
     let bound : length rest ≤ length path = known.part.invariant.0 in
     let next : length path - length tail ≡ offset + suc (length part) = omega only (sizes, bound) in
+    -- One step of the compiler goes on from the part as the specification does.
     let literal = literal_step known.args.literal offset (length path - length tail) (values known.part.names)
       known.part.segments part (pieces tail) (pieces rest) split next in
     let captured = capture_step known.args.literal offset (length path - length tail) (values known.part.names)
