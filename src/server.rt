@@ -716,7 +716,15 @@ fn the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only() {
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
-    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    let (entered, release) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (is_entered, is_released) = (entered.clone(), release.clone());
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern_with_context(b"GET", b"/held", move |_, _| {
+        is_entered.store(true, Ordering::Release);
+        wait_for_test_flag(&is_released);
+        crate::Response::text("ok")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let (answers, waits) = (AtomicUsize::new(0), AtomicUsize::new(0));
@@ -735,6 +743,10 @@ fn the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only() {
                 Ok(false)
             }, &config, &router, &stop,
             ConcurrentConfig { workers: 2, queue_capacity: 4, drain_timeout: Duration::ZERO }, 1, None));
+        // One of the two workers is busy all the time, so every other request comes during a step.
+        let mut held = TcpStream::connect(address).unwrap();
+        held.write_all(b"GET /held HTTP/1.0\r\n\r\n").unwrap();
+        wait_for_test_flag(&entered);
         while waits.load(Ordering::Acquire) < 4 {
             let mut client = TcpStream::connect(address).unwrap();
             client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -745,6 +757,7 @@ fn the_workers_of_a_busy_server_call_on_demand_on_few_cpus_only() {
             assert!(wire.starts_with(b"HTTP/1.0 400 Bad Request\r\n"));
             answers.fetch_add(1, Ordering::Release);
         }
+        release.store(true, Ordering::Release);
         stop.store(true, Ordering::Release);
         served.join().unwrap().unwrap();
     });

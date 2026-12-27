@@ -479,7 +479,7 @@ fn a_worker_serves_every_new_connection_at_its_turn() {
         let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         early.write_all(FIRST_REQUEST).unwrap();
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, &mut input());
+        pool.serve_arrivals(&mut InAdvance, &mut Turn::new(0), &mut input());
         // The other request came after the new connections, so it is the next one.
         assert!(waits(&pool, 2));
         let are_answered = pool.room.lock().unwrap().lingering.len() == clients.len();
@@ -595,8 +595,27 @@ fn a_worker_serves_a_bounded_number_of_new_connections_in_a_row() {
     for left in [1, 0] {
         // Nothing else arrives, so the last one needs the report that the worker asks for.
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, &mut input());
+        pool.serve_arrivals(&mut InAdvance, &mut Turn::new(0), &mut input());
         assert_eq!(pool.room.lock().unwrap().free.len(), left);
+    }
+}
+
+#[test]
+fn a_worker_ends_its_turn_between_new_connections() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let start = Instant::now();
+    loop {
+        let (pool, listener) = sharing(2, Service::Fixed, &config, &stop);
+        let _clients = [dial(&listener, b""), dial(&listener, b"")];
+        assert_eq!(ready(&pool), LISTENER);
+        let mut turn = Turn { spare: 0, end: None };
+        pool.serve_arrivals(&mut InAdvance, &mut turn, &mut input());
+        let accepted = |index: usize| pool.slots[index].lock().unwrap().parked.as_ref().unwrap().since;
+        let last = accepted(0).max(accepted(1));
+        if turn.end.unwrap() <= last.checked_add(Duration::from_micros(TURN_MICROS)).unwrap() { break; }
+        // On a slow machine the second connection can take a whole turn too.
+        assert!(start.elapsed() < Duration::from_secs(5), "no turn ended between the connections");
     }
 }
 
@@ -1345,7 +1364,7 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
             let (stream, _) = listener.accept().unwrap();
             // The connection is much older than the first step of a worker.
             pool.admit(stream, None, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(pool.step_as(&mut OnDemand::new(), &mut input()));
+            assert!(pool.step_as(&mut OnDemand::new(), &mut Turn::new(0), &mut input()));
             assert_answered(&mut client);
             pool.habits.as_ref().unwrap().may_be_slow(Habits::kind(b"GET", b"/"))
         });
@@ -1380,7 +1399,7 @@ fn a_worker_that_goes_on_with_new_connections_is_not_away() {
         let mut clients = Vec::new();
         for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut worker, &mut input());
+        pool.serve_arrivals(&mut worker, &mut Turn::new(0), &mut input());
         pool.watch.lock().unwrap().resting = 1;
         assert_eq!((count, pool.look_after(pace::later(now, 200))), (count, millis));
     }

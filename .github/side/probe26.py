@@ -1,4 +1,4 @@
-"""From which rate on calls on demand pay off. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
+"""Workers that give way between the new connections of a burst. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
 import json, socket, statistics, subprocess, sys, threading
 from pathlib import Path
 
@@ -141,14 +141,9 @@ def rare_at(names, rates):
                 one(name, f"{BINARIES}/{name} --wait-ms=1 --mixed", "split", "split-rare1", 256, 64, rate, rate, rate * 6, repetition, slow_requests(0.3))
 
 
-PLACES["three"] = PLACES["one"][::-1]
-LIMITS = ["t20", "t100", "t250", "t600"]
+FAST = ["due", "copy", "flow", "flowy", "fresh", "freshy"]
 PARTS = {
-    "split": lambda: sweep("split", ["due", "copy", *LIMITS, "axum"],
-                           [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (64, 64, 70000), (256, 64, 24000), (256, 64, 50000), (1024, 64, 50000)]),
-    "one": lambda: sweep("one", ["due", "copy", "flow", *LIMITS, "axum"],
-                         [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (64, 64, 50000), (64, 64, 70000), (256, 1, 16000), (1024, 64, 36000)]),
-    "three": lambda: sweep("three", ["due", "copy", *LIMITS, "axum"], [(64, 64, 12000), (64, 64, 24000), (64, 64, 36000), (256, 64, 24000)]),
-    "rare": lambda: rare_at(["due", "copy", *LIMITS], [24000, 36000, 50000, 70000]),
+    "one": lambda: rates("one", FAST + ["axum"], [(256, 1, 0, 65536), (256, 1, 0.6, 98304), (1024, 64, 0, 196608), (64, 64, 0.8, 131072), (1024, 64, 17500, 131072)]),
+    "heavy-one": lambda: heavy("one", FAST, [((15, 1), (0,)), ((50, 1), (0,)), ((100, 20), (0,)), ((1000, 500), (0,))], [(64, (0,)), (256, (0,))], []),
 }
 PARTS[PART]()
