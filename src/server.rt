@@ -336,11 +336,7 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
     }
     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
     pool.enable_deferred(limits.queue_capacity);
-    // Workers beyond the number of CPUs take turns. Without a count nobody does.
-    let spare = match thread::available_parallelism() {
-        Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
-        Err(_) => 0,
-    };
+    let spare = fit_to_cpus(&mut pool, limits.workers);
     thread::scope(|scope| {
         for _ in 0..limits.workers {
             if let Err(error) = thread::Builder::new().spawn_scoped(scope, || pool.work(spare)) {
@@ -355,6 +351,14 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
         pool.close();
         result
     })
+}
+
+/// On few CPUs the workers may call each other on demand. Returns how many workers there are beyond the
+/// number of CPUs: they take turns. Without this number nobody does any of this.
+pub(super) fn fit_to_cpus(pool: &mut Pool, workers: usize) -> usize {
+    let Ok(cpus) = thread::available_parallelism() else { return 0 };
+    pool.call_on_demand(cpus.get(), workers);
+    workers.saturating_sub(cpus.get())
 }
 
 fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
@@ -1394,6 +1398,83 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         for mut client in pending { assert_unanswered(&mut client); }
         assert_eq!(completed.load(Ordering::Acquire), 1);
     });
+}
+
+#[test]
+fn a_busy_server_runs_the_handler_that_another_one_waits_for() {
+    use crate::{App, Response};
+    use std::io::{Read, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    fn ask(address: SocketAddr, request: &[u8]) -> TcpStream {
+        let mut client = TcpStream::connect(address).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        client.write_all(request).unwrap();
+        client
+    }
+
+    fn reply(mut client: TcpStream) {
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+    }
+
+    for _ in 0..3 {
+        let is_waiting = Arc::new(AtomicBool::new(false));
+        let has_run = Arc::new(AtomicBool::new(false));
+        let count = Arc::new(AtomicUsize::new(0));
+        let mut app = App::new();
+        let short = count.clone();
+        app.get(b"/short", move |_, _| {
+            short.fetch_add(1, Ordering::Release);
+            Response::text("ok")
+        }).unwrap();
+        let (waits, run) = (is_waiting.clone(), has_run.clone());
+        app.get(b"/wait", move |_, _| {
+            waits.store(true, Ordering::Release);
+            wait_for_test_flag(&run);
+            Response::text("ok")
+        }).unwrap();
+        let signal = has_run.clone();
+        app.get(b"/signal", move |_, _| {
+            signal.store(true, Ordering::Release);
+            Response::text("ok")
+        }).unwrap();
+        let router = app.into_router().unwrap();
+        let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
+        let address = server.local_addr().unwrap();
+        let (stop, is_over) = (AtomicBool::new(false), AtomicBool::new(false));
+        thread::scope(|scope| {
+            let (stop, is_over, router) = (&stop, &is_over, &router);
+            let served = scope.spawn(move || server.run_concurrent(router, stop,
+                ConcurrentConfig { workers: 2, queue_capacity: 64, drain_timeout: Duration::ZERO }));
+            // Requests that come during the step of a worker let the workers call each other on demand on few CPUs.
+            let mut clients = Vec::new();
+            for _ in 0..4 {
+                clients.push(scope.spawn(move || {
+                    while !is_over.load(Ordering::Acquire) { reply(ask(address, b"GET /short HTTP/1.0\r\n\r\n")); }
+                }));
+            }
+            let start = Instant::now();
+            while count.load(Ordering::Acquire) < 1_000 {
+                assert!(start.elapsed() < Duration::from_secs(20), "the server is too slow");
+                thread::sleep(Duration::from_millis(1));
+            }
+            // This handler is fast at first, so the workers do not expect that it is slow later.
+            has_run.store(true, Ordering::Release);
+            for _ in 0..8 { reply(ask(address, b"GET /wait HTTP/1.0\r\n\r\n")); }
+            for flag in [&has_run, &is_waiting] { flag.store(false, Ordering::Release); }
+            let waiting = ask(address, b"GET /wait HTTP/1.0\r\n\r\n");
+            wait_for_test_flag(&is_waiting);
+            reply(ask(address, b"GET /signal HTTP/1.0\r\n\r\n"));
+            reply(waiting);
+            is_over.store(true, Ordering::Release);
+            for client in clients { client.join().unwrap(); }
+            stop.store(true, Ordering::Release);
+            served.join().unwrap().unwrap();
+        });
+    }
 }
 
 #[test]

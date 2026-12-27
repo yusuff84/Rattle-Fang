@@ -81,11 +81,13 @@ jobs:
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:protocol_test //tests:exchange_loopback_test
-      # On one CPU the workers accept connections themselves.
-      - name: Test protocol and loopback exchanges on one CPU
+      # On one CPU the workers accept connections themselves. On at most three they call each other on demand.
+      - name: Test protocol and loopback exchanges on one, two and three CPUs
         run: |
-          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
-            --run_under='/usr/bin/taskset -c 0' //:protocol_test //tests:exchange_loopback_test
+          for cpus in 0 0,1 0-2; do
+            bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
+              --run_under="/usr/bin/taskset -c $cpus" //:protocol_test //tests:exchange_loopback_test
+          done
 
   consumer:
     needs: changes
