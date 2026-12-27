@@ -131,7 +131,7 @@ impl Pace {
     }
 
     /// A worker has come back. Returns how many may wait for reports now.
-    fn places(&self, worker: &mut OnDemand) -> usize {
+    fn places(&mut self, worker: &mut OnDemand) -> usize {
         // The one that waits for reports has not taken any since this worker found one in its place.
         let stands_in = worker.stands_in == Some(self.departures);
         if !stands_in { worker.stands_in = None; } else { self.patrols[2] += 1; }
