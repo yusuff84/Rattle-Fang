@@ -334,7 +334,8 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
     }
     let run = match (crew, &decision) {
-        (Some(crew), Progress::Complete(_, request)) if limits.is_none() => crew.begin(request, dispatched),
+        (Some(crew), Progress::Complete(_, request)) if limits.is_none() =>
+            crew.begin(request.method(), request.path(), dispatched),
         _ => None,
     };
     let mut body = match limits {

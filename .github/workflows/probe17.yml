@@ -1,4 +1,4 @@
-name: Calls before slow work in the weak cells
+name: Weak cells with calls before slow work
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,12 +16,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: due, revision: e73dc6015ee43fdd2f98493002d4f1e2d7fb0c73, kind: bin}
-          - {name: cover, revision: 59f1ccc071dbfd25cae1105fe8586600d67695b0, kind: bin}
-          - {name: due, revision: e73dc6015ee43fdd2f98493002d4f1e2d7fb0c73, kind: echo}
-          - {name: flow, revision: a5eb7b8bcebca4bff5fd11dd71b4e607c97dbab6, kind: echo}
-          - {name: over, revision: 22ba3824e8fca8c86cd3e0867182a759529c4e34, kind: echo}
-          - {name: cover, revision: 59f1ccc071dbfd25cae1105fe8586600d67695b0, kind: echo}
+          - {name: cover, revision: 157f652225e2b791f918dac18c6c55d67bd65e77, kind: bin}
+          - {name: cover, revision: 157f652225e2b791f918dac18c6c55d67bd65e77, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -90,6 +86,22 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/echoes
+      # The current base and the other servers for slow requests.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          run-id: 52129368120
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-*
+          run-id: 52129368120
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # This run builds the new version.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: bin-*

@@ -6,7 +6,7 @@
 use crate::body_budget::BodyBudget;
 use crate::readiness::{self, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
 use crate::server::{retry_accept, CompletionConfig, ServerConfig};
-use crate::protocol::{CompletionFields, Request};
+use crate::protocol::CompletionFields;
 use crate::ApplicationError;
 use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_in_time, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
@@ -320,9 +320,9 @@ impl<'a> Pool<'a> {
 
     /// A handler is about to run. If it may be slow, another worker has to wait for reports.
     #[inline(never)]
-    pub(super) fn begin(&self, request: &Request, now: Instant) -> Option<Run> {
+    pub(super) fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run> {
         let habits = self.habits.as_ref()?;
-        let kind = Habits::kind(request.method(), request.path());
+        let kind = Habits::kind(method, path);
         let is_covered = habits.may_be_slow(kind);
         if !is_covered { return Some(Run { kind, start: now, is_covered }); }
         self.cover();
