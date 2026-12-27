@@ -711,9 +711,9 @@ fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
 }
 
 /// A pool whose workers keep the times of their steps, and a client that has sent these bytes.
-fn timed<'a>(routes: &'a [crate::Route], config: &'a ServerConfig, stop: &'a AtomicBool, bytes: &[u8]) -> (Pool<'a>, TcpStream) {
+fn timed<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool, bytes: &[u8]) -> (Pool<'a>, TcpStream) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut pool = Pool::new(1, Service::Exact(routes, &[]), config, stop, 1).unwrap();
+    let mut pool = Pool::new(1, service, config, stop, 1).unwrap();
     pool.enable_deferred(1);
     pool.enable_websockets(1);
     pool.call_on_demand(1);
@@ -748,6 +748,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
     ];
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
+    let middleware: [crate::Middleware; 0] = [];
     let buffered: &[u8] = b"GET / HTTP/1.1\r\nHost:x\r\n\r\n";
     let stream: &[u8] = b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n";
     let deferred: &[u8] = b"GET /later HTTP/1.1\r\nHost:x\r\n\r\n";
@@ -755,7 +756,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
     let hello: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
     // What the client sends after the first step. The second one then runs the handler.
     for (request, later) in [(buffered, None), (stream, None), (deferred, Some(&b""[..])), (socket, Some(hello))] {
-        let (pool, mut client) = timed(&routes, &config, &stop, request);
+        let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, request);
         let mut worker = Worker::new();
         assert!(pool.step_in(&mut worker, &mut input()));
         if let Some(bytes) = later {
@@ -773,9 +774,10 @@ fn the_time_of_a_handler_ends_before_a_client_reads_the_response() {
     // The socket buffers cannot hold this response.
     const SIZE: usize = 16 << 20;
     let routes = [Route::new(b"GET", b"/", |_| Ok(Response::new(Status::Ok, vec![0; SIZE]).unwrap())).unwrap()];
+    let middleware: [crate::Middleware; 0] = [];
     let config = ServerConfig { response_body_limit: SIZE, ..ServerConfig::default() };
     let stop = AtomicBool::new(false);
-    let (pool, mut client) = timed(&routes, &config, &stop, FIRST_REQUEST);
+    let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, FIRST_REQUEST);
     let mut worker = Worker::new();
     thread::scope(|scope| {
         let reader = scope.spawn(move || {
