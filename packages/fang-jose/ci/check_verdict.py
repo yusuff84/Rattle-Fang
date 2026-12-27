@@ -2116,6 +2116,7 @@ FANG_SOURCE_PATHS = [
     "src/lib.rt",
     "src/mime.rt",
     "src/pool.rt",
+    "src/pool/completion.rt",
     "src/pool/due_policy.rt",
     "src/pool/extra_budget.rt",
     "src/pool/extra_budget/extra_policy.rt",
@@ -3802,6 +3803,7 @@ def controls(value, provider, target, ledger, head):
                        "src/pool/extra_budget.rt",
                        "src/pool/extra_budget/extra_policy.rt",
                        "src/pool/extra_tests.rt",
+                       "src/pool/completion.rt",
                        "src/pool/pace.rt"):
             sources = [(p, i) for p, i in fang_inputs.items() if p.endswith(suffix)]
             require(len(sources) == 1, "missing exact pool source control: " + suffix)
