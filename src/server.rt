@@ -323,7 +323,7 @@ fn concurrent<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> i
 }
 
 fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
-    shared: Option<Arc<TcpListener>>, accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool,
+    shared: Option<Arc<TcpListener>>, mut accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool,
     limits: ConcurrentConfig, max_requests: usize, completion: Option<CompletionConfig>) -> io::Result<()> {
     if limits.workers == 0 || limits.workers > MAX_WORKERS || limits.queue_capacity == 0
         || limits.queue_capacity > 1024 || limits.drain_timeout > Duration::from_secs(MAX_TIMEOUT_SECONDS) {
@@ -350,6 +350,12 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
         }
         // No worker accepts before all of them have started.
         let shared = shared.map_or(Ok(()), |listener| pool.share(listener));
+        let workers = &pool;
+        let accept = move || {
+            // What the acceptor takes has to wait for a worker, which serves newer connections meanwhile.
+            if workers.takes_arrivals() { return Err(io::ErrorKind::WouldBlock.into()); }
+            accept()
+        };
         let deadline = shared.and_then(|_| admit(accept, poll, &pool, stop, limits.drain_timeout));
         let result = deadline.and_then(|end| pool.await_drain(end));
         pool.close();
@@ -679,6 +685,40 @@ fn a_shared_listener_serves_connections_that_the_acceptor_never_gets() {
         stop.store(true, Ordering::Release);
         served.join().unwrap().unwrap();
     });
+}
+
+#[test]
+fn the_acceptor_looks_for_connections_once_no_worker_accepts() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::AtomicUsize;
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let looks = AtomicUsize::new(0);
+    let mut seen = Vec::new();
+    concurrent_sharing(Some(listener), || {
+        looks.fetch_add(1, Ordering::Relaxed);
+        Err(io::ErrorKind::WouldBlock.into())
+    }, || {
+        seen.push(looks.load(Ordering::Relaxed));
+        if seen.len() == 1 {
+            // Only a worker can accept this connection.
+            let mut client = TcpStream::connect(address)?;
+            client.set_read_timeout(Some(Duration::from_secs(5)))?;
+            client.write_all(b"GET / HTTP/1.0\r\n\r\n")?;
+            let mut wire = Vec::new();
+            client.read_to_end(&mut wire)?;
+            assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
+        }
+        if seen.len() == 3 { stop.store(true, Ordering::Release); }
+        Ok(false)
+    }, &config, &router, &stop, ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO },
+        1, None).unwrap();
+    // The acceptor leaves the time after an accept to the workers.
+    assert_eq!(seen, [1, 1, 2]);
 }
 
 #[test]
