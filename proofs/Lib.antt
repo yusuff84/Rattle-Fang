@@ -8,14 +8,16 @@ pub mod Routing
 use Rattle.fang.crate.needs as needs
 from RattleSpecs.SystemCalls use next_entry, no_entries
 from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+from std.Logic use inl, inr
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
+from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use drop, drop-drop, length, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
-from Rattle.fang.crate.proofs.Routing use by_method_is_total, conflict_is_not_unique, first_of_name, first_part, last_piece,
-    length_of_values, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
+from Rattle.fang.crate.proofs.Routing use by_method_is_total, capture_step, conflict_is_not_unique, first_of_name, first_part, last_piece,
+    length_of_values, literal_step, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
+from Rattle.fang.specs.Routing use pieces, values
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
 from Rattle.core.specs.Sequences.Slice use HasAt
@@ -132,3 +134,29 @@ pub ruleset routing-pattern-default_tactic = (auto, byte_copy, first_of_name, fi
 
 pub ruleset routing-table-default_tactic = (auto, append-nil, append_assoc, conflict_is_not_unique, take-append_of_le,
     take-length, unique_appended)
+
+pub routing-pattern-compile-part-preserved {𝓁} : needs.routing-pattern-compile-part-preserved-goal {𝓁}
+routing-pattern-compile-part-preserved known =
+    let path = known.args.path.now in
+    let rest = known.part.rest.now in
+    let part = known.split_at-part.result.0.now in
+    let tail = known.split_at-part.result.1.now in
+    let offset : ℕ = length path - length rest in
+    let more : 0 < length rest = grind only (known.part-test.is, known.is_empty.ensures.value) in
+    let split : pieces rest ≡ part ∷ pieces tail =
+      grind only (pieces_of_rest rest more, known.index-text.ensures.value, known.part_length.ensures.parts,
+        known.split_at-part.ensures.front, known.split_at-part.ensures.rest) in
+    let sizes : (length rest ≡ suc (length part) + length tail) =
+      grind (more, known.index-text.ensures.value, known.part_length.ensures.value, known.split_at-part.ensures.front,
+        known.split_at-part.ensures.rest) in
+    let bound : length rest ≤ length path = known.part.invariant.0 in
+    let next : length path - length tail ≡ offset + suc (length part) = omega only (sizes, bound) in
+    let literal = literal_step known.args.literal offset (length path - length tail) (values known.part.names)
+      known.part.segments part (pieces tail) (pieces rest) split next in
+    let captured = capture_step known.args.literal offset (length path - length tail) (values known.part.names)
+      known.part.segments part (pieces tail) (pieces rest) split next in
+    (omega only (sizes, bound),
+      elim known.after-if-offset-literal.branch [
+        | inl way ↦ grind (literal, known.part.invariant.1)
+        | inr way ↦ grind (captured, known.part.invariant.1)
+      ])
