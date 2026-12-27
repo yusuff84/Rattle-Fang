@@ -100,7 +100,8 @@ def peer(cpus, case):
 
 
 def rates(place, names, cells):
-    commands = {name: f"{BINARIES}/{name}" for name in names}
+    # The slower of the first server and Axum sets the rate of a cell.
+    commands = {name: f"{BINARIES}/{name}" for name in (*names, "axum")}
     shares = {cell[:2] for cell in cells if 0 < cell[2] < 1}
     found = {key: capacity(commands, ("due", "axum"), place, *key) for key in sorted(shares)}
     for repetition in range(REPETITIONS):
