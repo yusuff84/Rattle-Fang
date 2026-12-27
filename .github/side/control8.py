@@ -8,7 +8,7 @@ TAKE = "            let taken = self.take_slot();\n            let Some(place) =
 ACCEPT = "            let accepted = listener.accept();\n"
 LEAVE = "        room.free.push(index);\n        if let Some(linger) = evicted { room.lingering.push_front(linger); }\n"
 STEP = "            Ok(Some(LISTENER)) => self.serve_arrival(input),\n"
-ENROLL = "                    if !self.enroll(&mut lease) { return self.release(lease); }\n"
+ENROLL = "        if !self.enroll(&mut lease) { return self.release(lease); }\n"
 SHARE = "                    if first.is_none() { first = Some(lease); } else { self.park(lease); }\n"
 LOOP = "        for _ in 0..ARRIVALS {\n"
 FIRST, BOUND, STOPS = "a_worker_serves_the_first_new_connection", "a_worker_accepts_a_bounded_number", "no_worker_accepts_after"
@@ -30,9 +30,9 @@ CONTROLS = {
     "accept-before-slot": (POOL, [(TAKE + ACCEPT, ACCEPT + TAKE)], "a_worker_leaves_a_connection_without_a_free_slot"),
     "late-clock": (POOL, [("let lease = self.occupy(place, stream, Some(peer), now);\n", "let lease = self.occupy(place, stream, Some(peer), now.checked_add(self.config.read_timeout).unwrap());\n")],
                    "a_silent_connection_expires"),
-    "suspend-unregistered": (POOL, [("                Next::Deferred(reply) => {\n" + ENROLL, "                Next::Deferred(reply) => {\n")], SOON),
-    "upgrade-unregistered": (POOL, [("                Next::Upgrade(head, handler) => {\n" + ENROLL, "                Next::Upgrade(head, handler) => {\n")], SOON),
-    "completion-unregistered": (POOL, [("                Next::Completion(reply) => {\n" + ENROLL, "                Next::Completion(reply) => {\n")],
+    "suspend-unregistered": (POOL, [("reply: Box<crate::suspend::Reply>) {\n" + ENROLL, "reply: Box<crate::suspend::Reply>) {\n")], SOON),
+    "upgrade-unregistered": (POOL, [("handler: EventHandler) {\n" + ENROLL, "handler: EventHandler) {\n")], SOON),
+    "completion-unregistered": (POOL, [("reply: Box<completion::Reply>) {\n" + ENROLL, "reply: Box<completion::Reply>) {\n")],
                                 "a_connection_can_wait_for_a_completion_before"),
     "unregistered": (POOL, [("if is_http && connection.registered && connection.drained && !missed {", "if is_http && connection.drained && !missed {")],
                      "a_connection_can_wait_for_the_first_time"),
