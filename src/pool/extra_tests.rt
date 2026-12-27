@@ -408,7 +408,7 @@ pub(super) fn dial(listener: &TcpListener, bytes: &[u8]) -> TcpStream {
 }
 
 /// No test lasts longer.
-const LONG_TURN: Duration = Duration::from_secs(60);
+fn long_turn() -> Duration { Duration::from_secs(60) }
 
 /// Work without waiting for a report until the condition holds.
 fn drive<F: FnMut() -> bool>(pool: &Pool<'_>, mut is_done: F) {
@@ -482,7 +482,7 @@ fn a_worker_serves_every_new_connection_at_its_turn() {
         let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         early.write_all(FIRST_REQUEST).unwrap();
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, LONG_TURN, &mut input());
+        pool.serve_arrivals(&mut InAdvance, long_turn(), &mut input());
         // The other request came after the new connections, so it is the next one.
         assert!(waits(&pool, 2));
         let are_answered = pool.room.lock().unwrap().lingering.len() == clients.len();
@@ -594,7 +594,7 @@ fn a_worker_takes_new_connections_until_its_turn_ends() {
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(4, Service::Fixed, &config, &stop);
     let _clients = [dial(&listener, b""), dial(&listener, b""), dial(&listener, b""), dial(&listener, b"")];
-    for (turn, left) in [(Duration::ZERO, 3), (Duration::ZERO, 2), (LONG_TURN, 0)] {
+    for (turn, left) in [(Duration::ZERO, 3), (Duration::ZERO, 2), (long_turn(), 0)] {
         // Nothing else arrives, so the others need the report that the worker asks for.
         assert_eq!(ready(&pool), LISTENER);
         pool.serve_arrivals(&mut InAdvance, turn, &mut input());
@@ -631,7 +631,7 @@ fn workers_keep_up_if_they_find_no_more_connections() {
         let (pool, listener) = sharing(slots, Service::Fixed, &config, &stop);
         let _clients = [dial(&listener, b""), dial(&listener, b"")];
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, LONG_TURN, &mut input());
+        pool.serve_arrivals(&mut InAdvance, long_turn(), &mut input());
         assert_eq!(pool.keeps_up(), keeps_up);
         // That says nothing about later connections.
         assert!(!pool.keeps_up());
@@ -1419,7 +1419,7 @@ fn a_worker_that_goes_on_with_new_connections_is_not_away() {
         let mut clients = Vec::new();
         for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut worker, LONG_TURN, &mut input());
+        pool.serve_arrivals(&mut worker, long_turn(), &mut input());
         pool.watch.lock().unwrap().resting = 1;
         assert_eq!((count, pool.look_after(pace::later(now, 200))), (count, millis));
     }
