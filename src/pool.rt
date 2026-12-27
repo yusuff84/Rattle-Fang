@@ -207,7 +207,7 @@ impl<'a> Pool<'a> {
     /// Let the workers call each other on demand while the acceptor looks after them.
     /// Select this before starting any worker.
     pub(super) fn call_on_demand(&mut self, cpus: usize) {
-        self.watch.lock().unwrap().pace = Some(Pace::with_rule(cpus, self.config.listen_backlog.saturating_sub(4096)));
+        self.watch.lock().unwrap().pace = Some(Pace::new(cpus));
         self.is_paced = true;
     }
 
@@ -226,7 +226,7 @@ impl<'a> Pool<'a> {
     /// The acceptor does not come back, so the workers always call in advance from now on.
     fn stop_looking(&self) {
         let mut watch = self.watch.lock().unwrap();
-        if let Some(pace) = watch.pace.take() { pace.print(); }
+        watch.pace = None;
         let is_called = watch.watchers == 0 && watch.call();
         drop(watch);
         if is_called { self.call.notify_one(); }
