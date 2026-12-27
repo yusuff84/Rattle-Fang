@@ -46,8 +46,45 @@ const BEHIND_MICROS: u64 = 100;
 /// busy anyway, or they are not because handlers wait.
 const STUCK_MICROS: u64 = 1_000;
 
+/// Diagnostics: the limits above, one of them changed.
+struct Limits { slow: u64, slow_factor: u64, long: u64, long_factor: u64, behind: u64, stuck: u64, away: u64, reports: u32 }
+
+fn limits(rule: u32) -> Limits {
+    let mut limits = Limits {
+        slow: SLOW_MICROS, slow_factor: SLOW_FACTOR, long: LONG_MICROS, long_factor: LONG_FACTOR,
+        behind: BEHIND_MICROS, stuck: STUCK_MICROS, away: AWAY_MICROS, reports: BUSY_REPORTS,
+    };
+    if rule == 1 || rule == 3 { limits.stuck = u64::MAX; }
+    if rule == 2 || rule == 3 { limits.long = u64::MAX; }
+    if rule == 10 { limits.slow = 10; }
+    if rule == 11 { limits.slow = 40; }
+    if rule == 12 { limits.slow_factor = 64; }
+    if rule == 13 { limits.slow_factor = 1024; }
+    if rule == 14 { limits.long = 100; }
+    if rule == 15 { limits.long = 400; }
+    if rule == 16 { limits.long_factor = 16; }
+    if rule == 17 { limits.long_factor = 256; }
+    if rule == 18 { limits.behind = 50; }
+    if rule == 19 { limits.behind = 200; }
+    if rule == 20 { limits.stuck = 500; }
+    if rule == 21 { limits.stuck = 2_000; }
+    if rule == 22 { limits.away = 250; }
+    if rule == 23 { limits.away = 1_000; }
+    if rule == 24 { limits.reports = 5; }
+    if rule == 25 { limits.reports = 80; }
+    limits
+}
+
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
+    limits: Limits,
+    /// Diagnostics. 0: every rule, 1: without the free CPU, 2: without long steps, 3: only slow
+    /// handlers, 9: always in advance. The others change one limit.
+    rule: u32,
+    looked: Option<Instant>,
+    watched: Duration,
+    on_demand: Duration,
+    counts: [u64; 4],
     cpus: usize,
     /// The workers call on demand until then.
     on_demand_until: Option<Instant>,
@@ -69,6 +106,7 @@ struct Step {
     began: Option<Instant>,
     /// Reports that the worker has waited for since the acceptor counted them.
     taken: u32,
+    count: u64,
 }
 
 impl Pace {
@@ -76,7 +114,22 @@ impl Pace {
         Self {
             cpus, on_demand_until: None, in_advance_until: None, counted: None, is_busy: false,
             steps: Vec::new(), away: 0,
+            limits: limits(0), rule: 0, looked: None, watched: Duration::ZERO, on_demand: Duration::ZERO, counts: [0; 4],
         }
+    }
+
+    pub(super) fn with_rule(cpus: usize, rule: u32) -> Self {
+        let mut pace = Self::new(cpus);
+        pace.rule = rule;
+        pace.limits = limits(rule);
+        pace
+    }
+
+    pub(super) fn print(&self) {
+        let steps: u64 = self.steps.iter().map(|step| step.count).sum();
+        println!("PROBE {{\"rule\":{},\"watched_us\":{},\"on_demand_us\":{},\"steps\":{},\"helped\":{},\"slow\":{},\"long\":{},\"stuck\":{}}}",
+            self.rule, self.watched.as_micros() as u64, self.on_demand.as_micros() as u64,
+            steps, self.counts[0], self.counts[1], self.counts[2], self.counts[3]);
     }
 
     /// A worker leaves the watch with a report, while others still wait for reports or rest.
@@ -85,20 +138,23 @@ impl Pace {
         let step = self.step(worker);
         step.began = worker.began;
         step.taken = step.taken.saturating_add(1);
+        step.count += 1;
         if watchers != 0 { return false; }
         let (Some(now), Some(since)) = (worker.began, worker.busy_since) else { return true };
         if !self.is_on_demand(now) { return true; }
         let busy = micros(now, since);
-        if busy < BEHIND_MICROS { return false; }
+        if busy < self.limits.behind { return false; }
         // Every other worker is in a step.
         let active = self.steps.len().saturating_sub(resting);
         if active.saturating_sub(self.away) < self.cpus {
             // The called worker needs time to wake up and help.
             worker.busy_since = Some(now);
+            self.counts[0] += 1;
             return true;
         }
-        if busy < STUCK_MICROS { return false; }
-        self.call_in_advance(now, busy, LONG_FACTOR);
+        if busy < self.limits.stuck { return false; }
+        self.counts[3] += 1;
+        self.call_in_advance(now, busy, self.limits.long_factor);
         true
     }
 
@@ -106,8 +162,14 @@ impl Pace {
     pub(super) fn end_step(&mut self, worker: &mut Worker) {
         if let (Some(began), Some(ended)) = (worker.began, worker.ended) {
             let (handlers, step) = (worker.handlers.as_micros() as u64, micros(ended, began));
-            if handlers >= SLOW_MICROS { self.call_in_advance(ended, handlers, SLOW_FACTOR); }
-            if step >= LONG_MICROS { self.call_in_advance(ended, step, LONG_FACTOR); }
+            if handlers >= self.limits.slow {
+                self.counts[1] += 1;
+                self.call_in_advance(ended, handlers, self.limits.slow_factor);
+            }
+            if step >= self.limits.long {
+                self.counts[2] += 1;
+                self.call_in_advance(ended, step, self.limits.long_factor);
+            }
         }
         // It may find the next report at once.
         self.step(worker).began = worker.ended;
@@ -126,10 +188,16 @@ impl Pace {
     pub(super) fn look(&mut self, now: Instant) -> bool {
         let mut is_away = false;
         self.away = 0;
+        if let Some(last) = self.looked {
+            let time = passed(now, last);
+            self.watched += time;
+            if self.on_demand_until.is_some() { self.on_demand += time; }
+        }
+        self.looked = Some(now);
         for step in &self.steps {
             let Some(began) = step.began else { continue };
             let time = micros(now, began);
-            if time < AWAY_MICROS { continue; }
+            if time < self.limits.away { continue; }
             self.away += 1;
             is_away = is_away || time < GONE_MICROS;
         }
@@ -139,10 +207,10 @@ impl Pace {
                 taken = taken.saturating_add(step.taken);
                 step.taken = 0;
             }
-            self.is_busy = taken >= BUSY_REPORTS;
+            self.is_busy = taken >= self.limits.reports;
             self.counted = Some(now);
         }
-        let is_allowed = self.is_busy && !is_away && self.in_advance_until.map_or(true, |until| now >= until);
+        let is_allowed = self.rule != 9 && self.is_busy && !is_away && self.in_advance_until.map_or(true, |until| now >= until);
         self.on_demand_until = if is_allowed { now.checked_add(Duration::from_millis(LEASE_MILLIS)) } else { None };
         is_allowed
     }
@@ -162,7 +230,7 @@ impl Pace {
         let place = match worker.place {
             Some(place) => place,
             None => {
-                self.steps.push(Step { began: None, taken: 0 });
+                self.steps.push(Step { began: None, taken: 0, count: 0 });
                 self.steps.len() - 1
             }
         };
