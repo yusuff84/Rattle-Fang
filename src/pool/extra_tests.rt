@@ -881,8 +881,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
             client.write_all(bytes).unwrap();
             assert!(pool.step_in(&mut worker, &mut input()));
         }
-        let (start, end) = worker.handlers.unwrap();
-        assert!(end.duration_since(start) >= Duration::from_millis(WORK_MILLIS));
+        assert!(Duration::from_nanos(worker.handlers) >= Duration::from_millis(WORK_MILLIS));
     }
 }
 
@@ -917,7 +916,6 @@ fn the_time_of_a_handler_includes_neither_the_request_nor_the_response() {
             time
         });
         assert!(pool.step_in(&mut worker, &mut input()));
-        let (start, end) = worker.handlers.unwrap();
-        assert!(end.duration_since(start) <= peer.join().unwrap());
+        assert!(Duration::from_nanos(worker.handlers) <= peer.join().unwrap());
     });
 }
