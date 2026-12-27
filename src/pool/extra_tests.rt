@@ -886,13 +886,18 @@ fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
     }
 }
 
-/// Let two workers call each other on demand for the rest of the test. Every kind of request has been
-/// fast. One CPU has no room for help, so a worker calls the other one only before slow work.
+/// Let two workers call each other on demand until a surprise. Every kind of request has been fast. One
+/// CPU has no room for help, so a worker calls the other one only before slow work.
 fn on_demand(pool: &mut Pool<'_>) {
     // The next count of reports starts an hour later.
     let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 3_600_000_000));
     pool.watch.lock().unwrap().pace = Some(pace);
     pool.habits = Some(Habits::fast());
+}
+
+/// The workers expect that such a request is slow for the rest of the test, so it is no surprise.
+fn expect_slow(pool: &Pool<'_>, path: &[u8]) {
+    pool.habits.as_ref().unwrap().remember(Habits::kind(b"GET", path), u64::MAX);
 }
 
 fn admit_next(pool: &Pool<'_>, listener: &TcpListener) {
@@ -925,6 +930,8 @@ fn settle(pool: &Pool<'_>) {
 
 /// Run two workers that call on demand. When `act` begins, one of them waits and the other one rests.
 fn with_two_workers<F: FnOnce(&Pool<'_>)>(pool: Pool<'_>, listener: &TcpListener, act: F) {
+    // The kernel can stop any handler for a while.
+    expect_slow(&pool, b"/second");
     let pool = &pool;
     thread::scope(|scope| {
         for _ in 0..2 { scope.spawn(|| pool.work(0)); }
@@ -1041,14 +1048,14 @@ fn another_worker_serves_requests_while_one_runs_code_of_the_application() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let prepared = || {
+    // Of all these requests the workers expect only this one to be slow.
+    let prepared = |path: &[u8]| {
         meeting.reset();
         let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 2).unwrap();
         pool.enable_deferred(1);
         pool.enable_websockets(1);
         on_demand(&mut pool);
-        // Of all these requests the workers expect only this one to be slow.
-        pool.habits.as_ref().unwrap().remember(Habits::kind(b"GET", b"/handler"), 10_000);
+        expect_slow(&pool, path);
         pool
     };
     let upgrade = |path: &[u8]| {
@@ -1059,19 +1066,21 @@ fn another_worker_serves_requests_while_one_runs_code_of_the_application() {
         request
     };
     let hello: &'static [u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
-    let cases = [
-        (b"GET /handler HTTP/1.0\r\n\r\n".to_vec(), Then::Nothing),
-        (b"POST /reader HTTP/1.0\r\nContent-Length: 1\r\n\r\na".to_vec(), Then::Nothing),
-        (b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n".to_vec(), Then::Nothing),
-        (b"GET /later HTTP/1.0\r\n\r\n".to_vec(), Then::Report),
+    // If the code runs in a later step, the first one must not be a surprise.
+    let cases: [(Vec<u8>, &[u8], Then); 8] = [
+        (b"GET /handler HTTP/1.0\r\n\r\n".to_vec(), b"/handler", Then::Nothing),
+        (b"POST /reader HTTP/1.0\r\nContent-Length: 1\r\n\r\na".to_vec(), b"", Then::Nothing),
+        (b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n".to_vec(), b"", Then::Nothing),
+        (b"GET /later HTTP/1.0\r\n\r\n".to_vec(), b"/later", Then::Report),
         // The client has not read the first response when it leaves.
-        (b"GET /second HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n".to_vec(), Then::Leave),
-        (upgrade(b"/open"), Then::Nothing),
-        (upgrade(b"/message"), Then::Send(hello)),
-        (upgrade(b"/leave"), Then::Leave),
+        (b"GET /second HTTP/1.1\r\nHost:x\r\n\r\nGET /never HTTP/1.1\r\nHost:x\r\n\r\n".to_vec(), b"/never",
+            Then::Leave),
+        (upgrade(b"/open"), b"", Then::Nothing),
+        (upgrade(b"/message"), b"/message", Then::Send(hello)),
+        (upgrade(b"/leave"), b"/leave", Then::Leave),
     ];
-    for (request, then) in cases {
-        with_two_workers(prepared(), &listener, |pool| {
+    for (request, path, then) in cases {
+        with_two_workers(prepared(path), &listener, |pool| {
             let mut client = dial(&listener, &request);
             admit_next(pool, &listener);
             if !matches!(then, Then::Nothing) {
@@ -1095,7 +1104,7 @@ fn another_worker_serves_requests_while_one_runs_code_of_the_application() {
         });
     }
     // Without room for another deferred response its value goes at once.
-    with_two_workers(prepared(), &listener, |pool| {
+    with_two_workers(prepared(b""), &listener, |pool| {
         let _permit = pool.reserve_deferred().unwrap();
         let _client = dial(&listener, b"GET /never HTTP/1.0\r\n\r\n");
         admit_next(pool, &listener);
@@ -1156,22 +1165,35 @@ fn another_worker_serves_requests_while_one_waits_for_a_client() {
 }
 
 #[test]
-fn fast_requests_on_demand_leave_another_worker_at_rest() {
+fn only_requests_that_may_be_slow_call_another_worker() {
+    use crate::{App, Response};
+    let meeting = Arc::new(Meeting { begun: AtomicBool::new(false), served: AtomicBool::new(false) });
+    let guest = meeting.clone();
+    let mut app = App::new();
+    app.get(b"/second", |_, _| Response::text("ok")).unwrap();
+    app.get(b"/", move |_, _| {
+        guest.attend();
+        Response::text("ok")
+    }).unwrap();
+    let router = app.into_router().unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    // The kernel can stop a handler for so long that the worker takes it for a slow one.
-    let is_at_rest = (0..20).any(|_| {
-        let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 2).unwrap();
+    for (is_slow, left) in [(false, 1), (true, 0)] {
+        meeting.reset();
+        let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 2).unwrap();
         on_demand(&mut pool);
-        let mut is_at_rest = false;
+        if is_slow { expect_slow(&pool, b"/"); }
         with_two_workers(pool, &listener, |pool| {
-            for _ in 0..10 { assert_another_served(pool, &listener); }
-            is_at_rest = resting(pool) == 1;
+            let mut client = dial(&listener, FIRST_REQUEST);
+            admit_next(pool, &listener);
+            // The handler runs until the test allows it to end.
+            wait_for_test_flag(&meeting.begun);
+            assert_eq!((is_slow, resting(pool)), (is_slow, left));
+            meeting.served.store(true, Ordering::Release);
+            assert_answered(&mut client);
         });
-        is_at_rest
-    });
-    assert!(is_at_rest);
+    }
 }
 
 #[test]
