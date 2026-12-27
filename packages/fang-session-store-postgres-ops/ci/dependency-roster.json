@@ -154,7 +154,7 @@
     {
       "path": "packages/fang-postgres-secure/BUILD.bazel",
       "mode": "100644",
-      "sha": "c3e79b36182afbc597b135670b7175d33e7ef17b"
+      "sha": "d5d7d320f16cb60c23f30937ebbf3c0f9e8892ea"
     },
     {
       "path": "packages/fang-postgres-secure/MODULE.bazel",
@@ -162,14 +162,69 @@
       "sha": "37da7a419423e06d5fbf501eff1144d256750649"
     },
     {
+      "path": "packages/fang-postgres-secure/proofs/Base64.antt",
+      "mode": "100644",
+      "sha": "3972091311de07e6018d4271263f3fdfe2a73a3b"
+    },
+    {
+      "path": "packages/fang-postgres-secure/proofs/Exchange.antt",
+      "mode": "100644",
+      "sha": "eb069837e22371c0659a7469c12f217cd1aad614"
+    },
+    {
+      "path": "packages/fang-postgres-secure/proofs/Invariants.antt",
+      "mode": "100644",
+      "sha": "e8fa79b10224763b54062cfe037be8262fc09fce"
+    },
+    {
+      "path": "packages/fang-postgres-secure/proofs/Lib.antt",
+      "mode": "100644",
+      "sha": "be6bf5205568b622c4afb10d0b21c685085b055c"
+    },
+    {
+      "path": "packages/fang-postgres-secure/proofs/Messages.antt",
+      "mode": "100644",
+      "sha": "8e59ee45ea4e2887eac1597cc31b32f9768b86ef"
+    },
+    {
+      "path": "packages/fang-postgres-secure/specs/Base64.antt",
+      "mode": "100644",
+      "sha": "d22fa7eb9b361a0c4f077b444949f0f076410452"
+    },
+    {
+      "path": "packages/fang-postgres-secure/specs/Exchange.antt",
+      "mode": "100644",
+      "sha": "ec08fd3fc353b3c0a0e3c53b159880613c94c5fa"
+    },
+    {
+      "path": "packages/fang-postgres-secure/specs/Lib.antt",
+      "mode": "100644",
+      "sha": "b614d193fed52f2725811605577ea2c62459d50d"
+    },
+    {
+      "path": "packages/fang-postgres-secure/specs/Messages.antt",
+      "mode": "100644",
+      "sha": "ee4cd7b241b12518cda844ff64889871dd3727b5"
+    },
+    {
+      "path": "packages/fang-postgres-secure/src/base64.rt",
+      "mode": "100644",
+      "sha": "b971ce804267a75ecc82b4cc0978dca9b9c7d603"
+    },
+    {
       "path": "packages/fang-postgres-secure/src/lib.rt",
       "mode": "100644",
-      "sha": "3e96b5e472e8cc8d5788220d0eb929cc8135c073"
+      "sha": "c2f2ee6af9907644761170e864c188dc161e7bb8"
+    },
+    {
+      "path": "packages/fang-postgres-secure/src/messages.rt",
+      "mode": "100644",
+      "sha": "b25d7f6f5699e55d32ce5dacd7a99df9eed69a44"
     },
     {
       "path": "packages/fang-postgres-secure/src/scram.rt",
       "mode": "100644",
-      "sha": "1e1aaa81a06b7e2d53847116d0bb84b0473eae8f"
+      "sha": "040abedb83fba676768919c014956b268624144b"
     },
     {
       "path": "packages/fang-postgres/.bazelversion",
@@ -244,7 +299,7 @@
     {
       "path": "packages/fang-session-store-postgres/ci/check_authority_graph.py",
       "mode": "100644",
-      "sha": "4a3c64176c8bebe9cd32ac5d2f6001ecac38e272"
+      "sha": "fac8d3d31eb13c30228e83733548ed8cf22bdef2"
     },
     {
       "path": "packages/fang-session-store-postgres/ci/check_hosted.py",

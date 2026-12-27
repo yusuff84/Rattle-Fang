@@ -1,0 +1,41 @@
+-- The only way to the last stage.
+from Prim.Native.Nat use ℕ
+from Rattle.fang_postgres_secure.specs.Exchange use code, next_stage, run
+from Rattle.fang_postgres_secure.types use scram-Stage as Stage
+from RattleGenerated.Prelude use Ok
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+four_zeros : (body : List ℕ) → next_stage Stage.AuthOk body ≡ Ok Stage.Done → body ≡ 0 ∷ 0 ∷ 0 ∷ 0 ∷ []
+four_zeros [] is = absurd (grind only is)
+four_zeros (_ ∷ []) is = absurd (grind only is)
+four_zeros (_ ∷ _ ∷ []) is = absurd (grind only is)
+four_zeros (_ ∷ _ ∷ _ ∷ []) is = absurd (grind only is)
+four_zeros (a ∷ b ∷ c ∷ d ∷ []) is = grind
+four_zeros (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is = absurd (grind only is)
+
+pub record Complete (bodies : List (List ℕ)) : Type 0 where
+  pub mechanisms : List ℕ
+  pub challenge : List ℕ
+  pub verifier : List ℕ
+  pub spells : bodies ≡ mechanisms ∷ challenge ∷ verifier ∷ (0 ∷ 0 ∷ 0 ∷ 0 ∷ []) ∷ []
+  pub offers : code mechanisms ≡ 10
+  pub challenges : code challenge ≡ 11
+  pub verifies : code verifier ≡ 12
+
+-- An exchange completes after exactly one message of each kind, in order. The last is the bare AuthenticationOk.
+pub completes_in_order : (bodies : List (List ℕ)) → run Stage.Initial bodies ≡ Ok Stage.Done → Complete bodies
+completes_in_order [] is = absurd (grind only is)
+completes_in_order (_ ∷ []) is = absurd (grind only is)
+completes_in_order (_ ∷ _ ∷ []) is = absurd (grind only is)
+completes_in_order (_ ∷ _ ∷ _ ∷ []) is = absurd (grind only is)
+completes_in_order (a ∷ b ∷ c ∷ d ∷ []) is = record {
+  mechanisms = a;
+  challenge = b;
+  verifier = c;
+  spells = grind (four_zeros d);
+  offers = grind only is;
+  challenges = grind only is;
+  verifies = grind only is;
+}
+completes_in_order (_ ∷ _ ∷ _ ∷ _ ∷ _ ∷ _) is = absurd (grind only is)

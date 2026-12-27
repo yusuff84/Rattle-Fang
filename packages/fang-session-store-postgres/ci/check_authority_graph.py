@@ -90,7 +90,8 @@ store.DEPENDENCIES={
     "fang_tls_openssl":(("core","std"),("crypto","ffi","lib"),(),(),False),
     "fang_postgres":(("core","std"),("accounting","connection","dml","lib","pool","protocol","slots","wire"),
                      ("Lib",),("Invariants","Lib"),True),
-    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("lib","scram"),(),(),False),
+    "fang_postgres_secure":(("core","fang_postgres","fang_tls_openssl","std"),("base64","lib","messages","scram"),
+                            ("Base64","Exchange","Lib","Messages"),("Base64","Exchange","Invariants","Lib","Messages"),False),
 }
 Graph, RATTLE=store.Graph,store.RATTLE
 MALLOC=store.MALLOC
