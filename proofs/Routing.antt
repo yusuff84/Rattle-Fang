@@ -442,6 +442,37 @@ allow_lists_exactly accepts entries method have =
           (grind only (listed_after accepts [] entries i entry at accepted,
             nothing_is_listed entry.method (have i entry at)))
 
+joined_is_empty : (list : List (List ℕ)) → first_is_some list → joined list ≡ [] → list ≡ []
+joined_is_empty [] _ _ = refl
+joined_is_empty ([] ∷ _) some _ = absurd (omega only some)
+joined_is_empty ((_ ∷ _) ∷ _) _ empty = absurd (grind only empty)
+
+nothing_accepted : (accepts : Entry → Bool) (last : List ℕ) (entries : List Entry)
+    → ((i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false)
+    → methods accepts last entries ≡ []
+nothing_accepted _ _ [] _ = refl
+nothing_accepted accepts last (first ∷ later) none =
+    grind only (none 0 first refl, nothing_accepted accepts last later λ i. none (suc i))
+
+-- The value is empty just if no entry is accepted.
+pub allow_is_empty : (accepts : Entry → Bool) (entries : List Entry) → HaveMethods entries
+    → (allow accepts entries ≡ []) ↔ ((i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false)
+allow_is_empty accepts entries have =
+    (none_accepted, λ none. ap (joined_onto []) (nothing_accepted accepts [] entries none))
+  where
+    none_accepted : allow accepts entries ≡ []
+        → (i : ℕ) (entry : Entry) → HasAt entries i entry → accepts entry ≡ false
+    none_accepted empty i entry at = by_answer (accepts entry) refl
+      where
+        nothing : methods accepts [] entries ≡ []
+        nothing = joined_is_empty (methods accepts [] entries) (methods_are_some accepts [] entries have)
+          (sym (allow_is_joined accepts entries have) ∙ empty)
+        by_answer : (answer : Bool) → accepts entry ≡ answer → accepts entry ≡ false
+        by_answer false refused = refused
+        by_answer true accepted =
+            absurd (grind only (nothing, (allow_lists_exactly accepts entries entry.method have).1
+              (i, entry, at, accepted, refl)))
+
 -- ---- The order of the methods
 
 abbrev order : IsTotalOrder (list_cmp nat_cmp)

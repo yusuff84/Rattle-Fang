@@ -16,6 +16,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[1]
 PATTERN = "src/routing/pattern.rt"
 TABLE = "src/routing/table.rt"
+ROUTING = "src/routing.rt"
 ANSWERS = "proofs/Lib.antt"
 
 # `python3 -I` leaves this directory out of the path, so load the shared build helpers by file.
@@ -42,6 +43,13 @@ DEFECTS = (
      "other.0.method.as_slice().cmp(one.0.method.as_slice())", "methods in descending order"),
     (TABLE, "allowed_methods", "last != entry.method.as_slice() && ", "", "method listed twice"),
     (TABLE, "allowed_methods", 'value.extend_from_bytes(b", ");', 'value.extend_from_bytes(b",");', "another separator"),
+    (ROUTING, "compose_path", "    path.extend_from_slice(local);\n", "", "pattern left out of the path"),
+    (ROUTING, "compile_entry", "compile(&path, literal)?", "compile(&path, 0)?", "prefix read as a pattern"),
+    (ROUTING, "compile_entry", "method.len() > key_limit() - path.len()", "method.len() > key_limit()", "key too long"),
+    (ROUTING, "impl-RouterBuilder-add", "compile_entry(method, path, prefix.len(), ", "compile_entry(method, path, 0, ",
+     "markers of a group read as captures"),
+    (ROUTING, "impl-RouterBuilder-mount", "if self.table.insert_all(mounted) { Ok(()) }", "if !self.table.insert_all(mounted) { Ok(()) }",
+     "error after the table has changed"),
 )
 
 EQUIVALENT = (
@@ -53,7 +61,8 @@ EQUIVALENT = (
 
 def contract_of(source, function, answers):
     """The contract of the function rejects, or a step of the answer written for that contract."""
-    name = f"routing-{Path(source).stem}-{function}"
+    module = "routing" if source == ROUTING else "routing-" + Path(source).stem
+    name = f"{module}-{function}"
     message = f"`{name}` has goals that its tactic doesn't prove"
 
     def accepted(found, path, line):
@@ -71,7 +80,7 @@ def main():
         work = Path(directory)
         with tarfile.open(fileobj=io.BytesIO(snapshot), mode="r:") as archive:
             archive.extractall(work, filter="data")
-        originals = {source: (work / source).read_bytes().decode("utf-8") for source in (PATTERN, TABLE)}
+        originals = {source: (work / source).read_bytes().decode("utf-8") for source in (PATTERN, TABLE, ROUTING)}
         answers = (work / ANSWERS).read_bytes().decode("utf-8")
 
         def plant(source, old, new):
