@@ -1,4 +1,4 @@
-name: Weak cells with calls before slow work, second version
+name: One request per connection on one CPU
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,8 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: cover, revision: d0b88e86e97d17a60bc27cede8f857dbe3ebb3bb, kind: bin}
-          - {name: cover, revision: d0b88e86e97d17a60bc27cede8f857dbe3ebb3bb, kind: echo}
+          - {name: fresh, revision: e4d7ed06cdee483043573b14736ebc937f90023a, kind: bin}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -56,8 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [one, split, quiet, rare, sleep, heavy-one, heavy-split]
-        sample: [1, 2, 3]
+        part: [new]
+        sample: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -78,14 +77,6 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      # Two helpers in C. The builds of this run replace its servers.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: echo-*
-          run-id: 52101904268
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/echoes
       # The current base and the other servers for slow requests.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -96,33 +87,26 @@ jobs:
           path: ${{ runner.temp }}/bin
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: echo-*
-          run-id: 52129368120
+          pattern: bin-cover
+          run-id: 52132197576
           github-token: ${{ github.token }}
           merge-multiple: true
-          path: ${{ runner.temp }}/echoes
+          path: ${{ runner.temp }}/bin
       # This run builds the new version.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           pattern: bin-*
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: echo-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/echoes
       - name: Measure in a separate network namespace
         run: |
-          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          mkdir -p "$RUNNER_TEMP/echoes"; chmod +x "$RUNNER_TEMP"/bin/*
           cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
-          cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
-          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
-          test -x "$RUNNER_TEMP/echoes/echo" && test -x "$RUNNER_TEMP/echoes/peer"
+          sha256sum "$RUNNER_TEMP"/bin/*
           grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
           sudo ip netns add side
           sudo ip -n side link set lo up
           case "${{ matrix.part }}" in heavy-one) rounds=6;; split) rounds=5;; *) rounds=4;; esac
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/probe16.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} $rounds ${{ matrix.sample }}
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/probe19.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} $rounds ${{ matrix.sample }}

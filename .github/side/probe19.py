@@ -1,4 +1,4 @@
-"""Variants of the two changes in the cells where the last comparison found weak spots. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
+"""Connections with one request each on one CPU. Arguments: binaries, echo binaries, part, repetitions, number of this runner."""
 import json, socket, statistics, subprocess, sys, threading
 from pathlib import Path
 
@@ -127,15 +127,7 @@ def heavy(place, names, spins, echoes, late):
 
 
 PARTS = {
-    "one": lambda: rates("one", ["due", "copy", "flow", "over", "cover", "axum"],
-                         [(1024, 64, 17500, 131072), (64, 64, 0.8, 131072), (256, 1, 0.6, 98304), (256, 1, 0, 65536), (1024, 64, 0, 196608), (16, 64, 0, 65536)]),
-    "split": lambda: rates("split", ["due", "copy", "over", "cover", "axum"],
-                           [(64, 64, 0.5, 262144), (64, 64, 0.8, 262144), (256, 64, 0.8, 262144), (1024, 64, 0.65, 262144), (1024, 64, 0.8, 262144), (64, 1, 0.6, 98304), (64, 64, 0, 196608),
-                            (256, 1, 0, 65536)]),
-    "quiet": lambda: quiet(["due", "copy", "flow", "over", "cover", "axum"]),
-    "rare": lambda: rare(["due", "copy", "flow", "over", "cover"]),
-    "sleep": lambda: asleep(["due", "copy", "flow", "over", "cover"]),
-    "heavy-one": lambda: heavy("one", ["due", "copy", "flow", "over", "cover"], [((15, 1), (0,)), ((50, 1), (0,)), ((100, 20), (0,)), ((1000, 500), (0,))], [(64, (0,)), (256, (0,))], []),
-    "heavy-split": lambda: heavy("split", ["due", "copy", "over", "cover"], [((15, 1), (0.4, 0.7, 0)), ((1000, 500), (0.4, 0.7, 0))], [(64, (0.7, 0))], [("late", 100, 500), ("late", 1000, 3)]),
+    "new": lambda: rates("one", ["due", "copy", "flow", "cover", "fresh", "axum"],
+                         [(256, 1, 0.3, 65536), (256, 1, 0.6, 98304), (256, 1, 0.8, 98304), (256, 1, 0, 65536), (64, 1, 0.6, 98304), (1024, 64, 17500, 131072), (64, 64, 0.8, 131072)]),
 }
 PARTS[PART]()

@@ -1337,15 +1337,15 @@ fn the_acceptor_ends_calls_on_demand_only_if_a_worker_rests() {
 fn a_worker_that_goes_on_with_new_connections_is_not_away() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let (mut pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let (mut pool, listener) = sharing(2, Service::Fixed, &config, &stop);
     let now = Instant::now();
     pool.call_on_demand(1, 2);
     let (pace, _) = pace::allowed(1, 2, now);
     pool.watch.lock().unwrap().pace = Some(pace);
-    let _client = dial(&listener, FIRST_REQUEST);
+    let _clients = (dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST));
     assert_eq!(ready(&pool), LISTENER);
     pool.serve_arrivals(&mut input());
-    // Without this connection nobody would have come back for 200 microseconds.
+    // Without the second connection nobody would have come back for 200 microseconds.
     pool.watch.lock().unwrap().resting = 1;
     assert_eq!(pool.look_after(pace::later(now, 200)), LOOK_MILLIS);
 }
