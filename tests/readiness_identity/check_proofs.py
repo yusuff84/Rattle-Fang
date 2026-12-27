@@ -443,6 +443,7 @@ NATIVE_NAMES = (
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
     "fang::server::the_acceptor_accepts_only_what_has_waited_since_its_last_look",
+    "fang::server::the_workers_accept_only_on_a_single_cpu",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
