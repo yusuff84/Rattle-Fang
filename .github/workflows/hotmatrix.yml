@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: step, revision: 6e83f76ff0019c987756684528aa6dabf8d0d218 }
-          - { name: light2, revision: 024da864ef5948b00b270ddbea0b805b43b6002e }
+          - { name: step, revision: 45675c946bc313c8f919cb81bb07c7784d1b45e2 }
+          - { name: light2, revision: ee81e8aef893961e5d0cb7f743ce7ce2f3dd01ef }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
