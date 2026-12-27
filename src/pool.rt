@@ -30,8 +30,8 @@ const TURN_MICROS: u64 = 100;
 const WATCHERS: usize = 2;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
-/// Names the listener. Its turn is the exhausted one, which no connection token has.
-const LISTENER: u64 = 0xffff_ffff_0000_0000;
+/// Names the listener. No slot has this index, so `claim` finds nothing.
+const LISTENER: u64 = 0xffff_ffff_1fff_ffff;
 /// A worker accepts this many connections before it serves requests that are ready.
 const ARRIVALS: usize = 64;
 
@@ -147,7 +147,8 @@ struct UpgradedSession {
 struct Slot {
     /// Tells a report about this connection from a late one about an earlier connection.
     turn: u32,
-    /// A report came while a worker owned the connection.
+    /// Bytes may wait that nobody has seen: a report came while a worker owned the
+    /// connection, or it has no registration yet.
     missed: bool,
     parked: Option<Connection>,
 }
@@ -196,8 +197,6 @@ struct AdaptiveWorkers {
 
 pub(super) struct Pool<'a> {
     readiness: Readiness,
-    /// The listener, if the workers accept connections too, until admission ends.
-    arrivals: RwLock<Option<Arc<TcpListener>>>,
     watch: Mutex<Watch>,
     call: Condvar,
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
@@ -228,6 +227,8 @@ pub(super) struct Pool<'a> {
     defer_limit: usize,
     /// Only allocated before serving when either extra-owner kind is enabled.
     extra: Option<ExtraBudget>,
+    /// The listener, if the workers accept connections too, until admission ends.
+    arrivals: RwLock<Option<Arc<TcpListener>>>,
 }
 
 impl<'a> Pool<'a> {
@@ -242,7 +243,6 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
-            arrivals: RwLock::new(None),
             watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
@@ -264,6 +264,7 @@ impl<'a> Pool<'a> {
             upgrade_limit: 0,
             defer_limit: 0,
             extra: None,
+            arrivals: RwLock::new(None),
         })
     }
 
@@ -455,7 +456,6 @@ impl<'a> Pool<'a> {
     pub(super) fn step(&self, input: &mut Input) -> bool {
         match self.next_report() {
             Ok(Some(BELL)) => return false,
-            Ok(Some(LISTENER)) => self.serve_arrival(input),
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -466,7 +466,7 @@ impl<'a> Pool<'a> {
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
                     } else { self.serve(lease, input); }
-                }
+                } else if token == LISTENER { self.serve_arrival(input); }
             }
             Ok(None) => (),
             Err(error) => {
@@ -544,10 +544,12 @@ impl<'a> Pool<'a> {
     fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
-        let turn = self.slots[index].lock().unwrap().turn;
+        let mut slot = self.slots[index].lock().unwrap();
+        // Without a registration nobody sees what arrives, so `park` has to register the connection.
+        slot.missed = true;
         Lease {
             index,
-            turn,
+            turn: slot.turn,
             connection: Connection { stream, peer, since: now, served: 0, registered: false, ended: false, drained: false,
                 session: None, deferred: None },
         }
@@ -602,7 +604,7 @@ impl<'a> Pool<'a> {
             let missed = mem::replace(&mut slot.missed, false);
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
-            if is_http && connection.registered && connection.drained && !missed {
+            if is_http && connection.drained && !missed {
                 self.expect(&slot, &connection);
                 slot.parked = Some(connection);
                 return;
