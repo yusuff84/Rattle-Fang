@@ -7,7 +7,7 @@ HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import gap_common as g
 
-SERVERS = ("due", "flow", "flowy", "fresh", "freshy", "axum")
+SERVERS = ("due", "flow", "fair", "full", "axum")
 
 
 def tracer(cpu, spare):

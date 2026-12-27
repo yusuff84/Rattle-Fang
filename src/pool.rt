@@ -28,8 +28,6 @@ const TURN_MICROS: u64 = 100;
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
 const LISTENER: u64 = 0xffff_ffff_1fff_ffff;
-/// A worker serves this many new connections before it looks for other requests.
-const ARRIVALS: usize = 64;
 
 mod identity;
 mod due_policy;
@@ -209,18 +207,19 @@ impl Watch {
     }
 }
 
-/// How long a worker may go on before it lets others run.
-struct Turn {
-    /// The workers beyond the number of CPUs.
-    spare: usize,
-    /// Nobody knows this without a clock. Then every turn is over at once.
-    end: Option<Instant>,
-}
+/// When the turn of a worker ends. Nobody knows this without a clock. Then every turn is over at once.
+struct Turn(Option<Instant>);
 
 impl Turn {
-    fn new(spare: usize) -> Self {
-        let end = Instant::try_now().ok().and_then(|now| now.checked_add(Duration::from_micros(TURN_MICROS)));
-        Self { spare, end }
+    fn new() -> Self {
+        Self(Instant::try_now().ok().and_then(|now| now.checked_add(Duration::from_micros(TURN_MICROS))))
+    }
+
+    fn is_over(&self, now: Option<Instant>) -> bool {
+        match (self.0, now) {
+            (Some(end), Some(now)) => now >= end,
+            _ => true,
+        }
     }
 }
 
@@ -264,6 +263,8 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
     /// The listener, if the workers accept connections too, until admission ends.
     arrivals: RwLock<Option<Arc<TcpListener>>>,
+    /// Whether a worker has accepted a connection since the acceptor looked for one.
+    has_accepted: AtomicBool,
     /// Only for workers that may call each other on demand.
     habits: Option<Habits>,
 }
@@ -306,6 +307,7 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
             arrivals: RwLock::new(None),
+            has_accepted: AtomicBool::new(false),
             habits: None,
         })
     }
@@ -405,7 +407,10 @@ impl<'a> Pool<'a> {
         let Some(place) = taken else { return None };
         let accepted = listener.accept();
         let arrived = match (accepted, Instant::try_now()) {
-            (Ok((stream, peer)), Ok(now)) => Some(self.occupy(place, stream, Some(peer), now)),
+            (Ok((stream, peer)), Ok(now)) => {
+                self.has_accepted.store(true, Ordering::Relaxed);
+                Some(self.occupy(place, stream, Some(peer), now))
+            }
             (Err(error), _) if retry_accept(&error) => {
                 self.leave_slot(place);
                 None
@@ -419,6 +424,12 @@ impl<'a> Pool<'a> {
         // take it while the handler of this one runs.
         let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER);
         arrived
+    }
+
+    /// Whether the workers take new connections without help: one of them has accepted since the
+    /// last call, and there is a slot for the next connection.
+    pub(super) fn takes_arrivals(&self) -> bool {
+        self.has_accepted.swap(false, Ordering::Relaxed) && !self.room.lock().unwrap().free.is_empty()
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -550,24 +561,15 @@ impl<'a> Pool<'a> {
     #[inline(never)]
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-        let mut turn = Turn::new(spare);
-        while self.step_as(worker, &mut turn, &mut input) {
+        let mut turn = Turn::new();
+        while self.step_as(worker, &turn, &mut input) {
             let now = Instant::try_now().ok();
             worker.finish(now);
-            self.give_way(&mut turn, now);
+            if !turn.is_over(now) { continue; }
+            // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
+            if self.is_crowded(spare) { thread::yield_now(); }
+            turn = Turn::new();
         }
-    }
-
-    /// Between two requests, let other workers run if this one has had its turn.
-    fn give_way(&self, turn: &mut Turn, now: Option<Instant>) {
-        let is_over = match (turn.end, now) {
-            (Some(end), Some(now)) => now >= end,
-            _ => true,
-        };
-        if !is_over { return; }
-        // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-        if self.is_crowded(turn.spare) { thread::yield_now(); }
-        *turn = Turn::new(turn.spare);
     }
 
     /// Whether more workers are busy than there are CPUs.
@@ -580,12 +582,12 @@ impl<'a> Pool<'a> {
         watch.watchers + watch.resting < spare
     }
 
-    /// Act on one report like a worker that calls in advance and has a CPU of its own.
+    /// Act on one report like a worker that calls in advance.
     #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(&mut InAdvance, &mut Turn::new(0), input) }
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_as(&mut InAdvance, &Turn::new(), input) }
 
     /// Take one report and act on it. False means that this worker is done.
-    fn step_as<W: Worker>(&self, worker: &mut W, turn: &mut Turn, input: &mut Input) -> bool {
+    fn step_as<W: Worker>(&self, worker: &mut W, turn: &Turn, input: &mut Input) -> bool {
         match self.next_report(worker) {
             Ok(Some(BELL)) => return false,
             Ok(Some(token)) => {
@@ -611,13 +613,14 @@ impl<'a> Pool<'a> {
 
     /// Accept the connections that have arrived and serve each one at once. Its first request has
     /// usually arrived too, and has waited for this turn. In a slot it would wait for another one.
-    fn serve_arrivals<W: Worker>(&self, worker: &mut W, turn: &mut Turn, input: &mut Input) {
-        for number in 0..ARRIVALS {
-            let arrived = self.arrive();
-            let Some(lease) = arrived else { return };
-            if number != 0 { self.go_on(worker, lease.connection.since); }
+    /// At the end of the turn, what became ready earlier than the next connection comes first.
+    fn serve_arrivals<W: Worker>(&self, worker: &mut W, turn: &Turn, input: &mut Input) {
+        let mut next = self.arrive();
+        while let Some(lease) = next {
             self.serve(lease, input);
-            self.give_way(turn, Instant::try_now().ok());
+            if turn.is_over(Instant::try_now().ok()) { return; }
+            next = self.arrive();
+            if let Some(lease) = &next { self.go_on(worker, lease.connection.since); }
         }
     }
 
