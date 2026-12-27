@@ -24,12 +24,12 @@ pub(crate) const LOOK_MILLIS: u64 = 1;
 const LEASE_MILLIS: u64 = 4;
 /// It counts the reports of this time, and allows calls on demand if there are enough.
 const COUNT_NANOS: u64 = 10_000_000;
-const BUSY_REPORTS: u32 = 20;
+const BUSY_REPORTS: u32 = 1;
 /// Requests that arrive during a handler this slow should not have to wait for its end.
-const SLOW_NANOS: u64 = 20_000;
+const SLOW_NANOS: u64 = 1_000_000_000_000;
 /// The same if nobody has waited for reports for this long. The handler may still run, or the
 /// kernel lets other threads run.
-const AWAY_NANOS: u64 = 200_000;
+const AWAY_NANOS: u64 = 1_000_000_000_000;
 /// After such a time the workers call in advance for this many times as long, so few requests
 /// have to wait: less than one in 256.
 const ADVANCE_FACTOR: u64 = 256;
