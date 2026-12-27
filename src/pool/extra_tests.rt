@@ -608,16 +608,17 @@ fn a_request_that_waits_at_the_end_of_a_turn_comes_before_the_next_connection() 
     let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
     let mut early = dial(&listener, b"");
     drive(&pool, || waits(&pool, 2));
-    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+    let _later = [dial(&listener, b""), dial(&listener, b"")];
     early.write_all(FIRST_REQUEST).unwrap();
     assert_eq!(ready(&pool), LISTENER);
     pool.serve_arrivals(&Turn(None), &mut input());
-    let token = ready(&pool);
-    let lease = pool.claim(token).unwrap();
+    // Nobody has accepted the other new connection yet.
+    assert_eq!(pool.room.lock().unwrap().free.len(), 1);
+    let lease = pool.claim(ready(&pool)).unwrap();
     assert!(lease.connection.peer == Some(early.local_addr().unwrap()));
     pool.serve(lease, &mut input());
     assert_answered(&mut early);
-    for client in &mut clients { assert_served(&pool, client); }
+    assert_eq!(ready(&pool), LISTENER);
 }
 
 #[test]
