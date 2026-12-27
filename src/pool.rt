@@ -25,7 +25,7 @@ const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
 /// While no new connections come, the workers look for them only once in so many turns.
-const MOST_TURNS: usize = 8;
+const MOST_TURNS: usize = 1;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
