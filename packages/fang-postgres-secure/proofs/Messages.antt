@@ -91,9 +91,9 @@ from_parts client bytes nonce salt_text count_text salt it is_nonce is_salt deco
     let continues = begins_with_it nonce.0.now client (grind only new) in
     record {
       count = count_text.0.now;
-      spells = grind only (attribute_is_its_bytes _ bytes nonce.0 nonce.1 is_nonce,
-        attribute_is_its_bytes _ nonce.1.now salt_text.0 salt_text.1 is_salt,
-        attribute_is_its_bytes _ salt_text.1.now count_text.0 count_text.1 is_count,
+      spells = grind only (attribute_is_its_bytes (114 ∷ 61 ∷ []) bytes nonce.0 nonce.1 is_nonce,
+        attribute_is_its_bytes (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now salt_text.0 salt_text.1 is_salt,
+        attribute_is_its_bytes (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now count_text.0 count_text.1 is_count,
         canonical, same, kept, ends, append-nil);
       counts = counted;
       in_range = count_is_in_range 0 count_text.0.now it.iterations omega (grind only counted);
