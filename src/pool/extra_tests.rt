@@ -729,28 +729,27 @@ fn work() { thread::sleep(Duration::from_millis(WORK_MILLIS)); }
 
 #[test]
 fn the_time_of_a_handler_counts_for_every_kind_of_response() {
-    use crate::{Response, Route, Status};
-    let routes = [
-        Route::new(b"GET", b"/", |_| {
-            work();
-            Ok(Response::new(Status::Ok, b"ok".to_vec()).unwrap())
-        }).unwrap(),
-        Route::new(b"GET", b"/stream", |_| Ok(Response::stream(|_| {
-            work();
-            Ok(())
-        }))).unwrap(),
-        Route::new(b"GET", b"/later", |_| Ok(Response::defer_after(Duration::from_millis(1), || {
-            work();
-            Ok(b"ok".to_vec())
-        }).unwrap())).unwrap(),
-        Route::new(b"GET", b"/socket", |_| Ok(Response::websocket(None, |_, _| {
-            work();
-            Ok(())
-        }).unwrap())).unwrap(),
-    ];
+    use crate::{App, Response};
+    let mut app = App::new();
+    app.get(b"/", |_, _| {
+        work();
+        Response::text("ok")
+    }).unwrap();
+    app.get(b"/stream", |_, _| Ok(Response::stream(|_| {
+        work();
+        Ok(())
+    }))).unwrap();
+    app.get(b"/later", |_, _| Response::defer_after(Duration::from_millis(1), || {
+        work();
+        Ok(b"ok".to_vec())
+    })).unwrap();
+    app.websocket(b"/socket", |_, _| Response::websocket(None, |_, _| {
+        work();
+        Ok(())
+    })).unwrap();
+    let router = app.into_router().unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let middleware: [crate::Middleware; 0] = [];
     let buffered: &[u8] = b"GET / HTTP/1.1\r\nHost:x\r\n\r\n";
     let stream: &[u8] = b"GET /stream HTTP/1.1\r\nHost:x\r\n\r\n";
     let deferred: &[u8] = b"GET /later HTTP/1.1\r\nHost:x\r\n\r\n";
@@ -758,7 +757,7 @@ fn the_time_of_a_handler_counts_for_every_kind_of_response() {
     let hello: &[u8] = &[0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58];
     // What the client sends after the first step. The second one then runs the handler.
     for (request, later) in [(buffered, None), (stream, None), (deferred, Some(&b""[..])), (socket, Some(hello))] {
-        let (pool, mut client) = timed(Service::Exact(&routes, &middleware), &config, &stop, request);
+        let (pool, mut client) = timed(Service::Compiled(&router), &config, &stop, request);
         let mut worker = Worker::new();
         assert!(pool.step_in(&mut worker, &mut input()));
         if let Some(bytes) = later {
