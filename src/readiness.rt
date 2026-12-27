@@ -64,9 +64,6 @@ impl Readiness {
         self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
     }
 
-    /// Register a socket whose bytes are of no interest yet. Only a failure reports.
-    pub(super) fn add_silent(&self, fd: RawFd, token: u64) -> io::Result<()> { self.register(fd, ONE_SHOT, token) }
-
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));
