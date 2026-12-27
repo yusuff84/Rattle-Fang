@@ -1,4 +1,4 @@
-name: Direct check of the latest tests
+name: Direct check of the corrected tests
 on:
   push:
     branches: [chore/425-sweep]
@@ -15,8 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: b830e3dd8a2ce8831ddea85040291442517fddd4, cpus: '0-3 0,1 0'}
-          - {revision: 77f0eb877b7e0445fa00184e28311e7d01ff75d9, cpus: '0-3 0-2 0,1 0'}
+          - {revision: 1cb032fb979e952985558d933733ce7812545b7c, cpus: '0-3 0-2 0,1 0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -51,17 +50,3 @@ jobs:
           }
           for repetition in 1 2 3; do for cpus in ${{ matrix.cpus }}; do run --run_under="/usr/bin/taskset -c $cpus"; done; done
           exit "$failed"
-  profiler:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - name: Prepare the profiler copy and check the impact rules
-        run: |
-          python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
-          python3 -I tools/fang-prof/prepare_core.py --source . --destination "$RUNNER_TEMP/core"
-          grep -n -B3 'SOCKET_WRITE' "$RUNNER_TEMP/core/src/lib.rt"
-          grep -n 'WORKER_WAIT\|WATCH_JOIN\|WATCH_LEAVE\|ACCEPT_CALL\|ADMISSION' "$RUNNER_TEMP/core/src/pool.rt" "$RUNNER_TEMP/core/src/server.rt"
-          python3 -I scripts/test-ci-impact.py 2>&1 | tail -5

@@ -1247,6 +1247,7 @@ fn a_worker_that_is_called_finds_a_report_that_has_left_the_kernel() {
     thread::scope(|scope| {
         let called = scope.spawn(|| {
             let mut worker = OnDemand::new(pool.epoch);
+            worker.finish(Some(Instant::now()));
             let duty = pool.rest(&mut worker);
             (matches!(duty, Ok(Duty::Act(_))), worker.arrival())
         });
