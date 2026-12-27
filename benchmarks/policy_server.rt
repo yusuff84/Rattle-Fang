@@ -1,0 +1,72 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Cors, Request, RequestError, RequestValues, Response, Server,
+    ServerConfig, TrustedProxies};
+use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+fn cors() -> Result<Cors, RequestError> {
+    // The client sends the second origin, and names both headers in another letter case.
+    Cors::new()
+        .allow_origin(b"http://localhost:3000")?
+        .allow_origin(b"https://app.example")?
+        .allow_method(b"PUT")?
+        .allow_method(b"DELETE")?
+        .allow_header(b"Content-Type")?
+        .allow_header(b"X-Token")?
+        .expose_header(b"X-Total")?
+        .allow_credentials()?
+        .max_age(600)
+}
+
+fn proxies() -> Result<TrustedProxies, RequestError> {
+    TrustedProxies::new().trust(b"127.0.0.1")?.trust(b"10.0.0.0/8")
+}
+
+fn invalid(reason: RequestError) -> io::Error { io::Error::new(io::ErrorKind::InvalidInput, reason) }
+
+fn client(request: &Request, _: &mut RequestValues) -> Result<Response, ApplicationError> {
+    Response::text(&request.client_ip().ok_or(ApplicationError::BadRequest)?.to_string())
+}
+
+/// Serve the policy workloads of the controlled comparison with at most one active policy.
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/cors/listed", |_, _| Response::text("Hello, World!"))?;
+    app.put(b"/cors/preflight", |_, _| Response::text("Hello, World!"))?;
+    app.get(b"/proxies/short", client)?;
+    app.get(b"/proxies/long", client)?;
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    if let Some(option) = args.next_bytes() {
+        if option == b"--policy=cors" {
+            app.enable_cors(cors().map_err(invalid)?);
+        } else if option == b"--policy=proxies" {
+            app.trust_proxies(proxies().map_err(invalid)?);
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    if args.next_bytes().is_some() { return Err(io::ErrorKind::InvalidInput.into()); }
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            // The supervisor closes stdin after all clients disconnect.
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, ConcurrentConfig {
+            workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO,
+        });
+        control.join().unwrap()?;
+        served
+    })
+}

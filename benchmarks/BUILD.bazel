@@ -9,6 +9,16 @@ rattle_binary(
 )
 
 rattle_binary(
+    name = "policy_server",
+    root = "policy_server.rt",
+    srcs = ["policy_server.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+    # A comparison of two builds must not hide one that only a weaker build could finish.
+    fallback = False,
+)
+
+rattle_binary(
     name = "h2_server",
     root = "h2_server.rt",
     srcs = ["h2_server.rt"],

@@ -14,6 +14,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -40,8 +41,64 @@ func lookup(name string) (workload, bool) {
 		return workload{"/json", "application/json", `{"message":"Hello, World!"}`}, true
 	case "mixed":
 		return workload{}, true // Each worker alternates the two validated workloads.
+	case "cors-listed":
+		return workload{"/cors/listed", "text/plain; charset=utf-8", "Hello, World!"}, true
+	case "cors-preflight":
+		return workload{"/cors/preflight", "", ""}, true
+	case "proxies-short":
+		return workload{"/proxies/short", "text/plain; charset=utf-8", "203.0.113.7"}, true
+	case "proxies-long":
+		return workload{"/proxies/long", "text/plain; charset=utf-8", "203.0.113.77"}, true
 	default:
 		return workload{}, false
+	}
+}
+
+// policyCase is what a request needs for a policy of policy_server.rt to act on it, and how the response shows that it did.
+type policyCase struct {
+	method string
+	fields string // Complete request field lines.
+	status int
+	answer map[string]string // Every CORS and Vary field of the response.
+}
+
+var corsListed = policyCase{"GET", "Origin: https://app.example\r\n", 200, map[string]string{
+	"Access-Control-Allow-Origin":      "https://app.example",
+	"Access-Control-Allow-Credentials": "true",
+	"Access-Control-Expose-Headers":    "X-Total",
+	"Vary":                             "Origin",
+}}
+
+var corsPreflight = policyCase{"OPTIONS", "Origin: https://app.example\r\n" +
+	"Access-Control-Request-Method: PUT\r\nAccess-Control-Request-Headers: content-type,x-token\r\n", 204, map[string]string{
+	"Access-Control-Allow-Origin":      "https://app.example",
+	"Access-Control-Allow-Credentials": "true",
+	"Access-Control-Allow-Methods":     "GET, HEAD, POST, PUT, DELETE",
+	"Access-Control-Allow-Headers":     "Content-Type, X-Token",
+	"Access-Control-Max-Age":           "600",
+	"Vary":                             "Origin, Access-Control-Request-Method, Access-Control-Request-Headers",
+}}
+
+// The server trusts its peer and 10.0.0.0/8. The body names the last entry outside them. The first entry is only a claim.
+var proxiesShort = policyCase{"GET", "X-Forwarded-For: 198.51.100.9, 203.0.113.7, 10.1.2.3\r\n", 200, nil}
+
+var proxiesLong = policyCase{"GET", "X-Forwarded-For: 198.51.100.9, 203.0.113.77, " +
+	"10.0.0.1, 10.0.0.2, 10.0.0.3, 10.0.0.4, 10.0.0.5, 10.0.0.6, 10.0.0.7, " +
+	"10.0.0.8, 10.0.0.9, 10.0.0.10, 10.0.0.11, 10.0.0.12, 10.0.0.13, 10.0.0.14\r\n", 200, nil}
+
+// policyOf returns nil for a workload without a policy.
+func policyOf(want workload) *policyCase {
+	switch want.path {
+	case "/cors/listed":
+		return &corsListed
+	case "/cors/preflight":
+		return &corsPreflight
+	case "/proxies/short":
+		return &proxiesShort
+	case "/proxies/long":
+		return &proxiesLong
+	default:
+		return nil
 	}
 }
 
@@ -111,6 +168,9 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return err
 	}
+	if policy := policyOf(want); policy != nil {
+		return policy.exchange(conn, reader, address, want, data, closeAfter)
+	}
 	request := "GET " + want.path + " HTTP/1.1\r\nHost: " + address + "\r\n"
 	if closeAfter {
 		request += "Connection: close\r\n"
@@ -135,6 +195,49 @@ func exchange(conn net.Conn, reader *bufio.Reader, address string, want workload
 	}
 	if string(data) != want.body || response.Close != closeAfter {
 		return fmt.Errorf("unexpected body or connection policy (close=%t)", response.Close)
+	}
+	return nil
+}
+
+// exchange sends the request of a policy and checks the complete decision, so that a server without the policy fails.
+func (policy *policyCase) exchange(conn net.Conn, reader *bufio.Reader, address string, want workload, data []byte, closeAfter bool) error {
+	head := policy.method + " " + want.path + " HTTP/1.1\r\nHost: " + address + "\r\n" + policy.fields
+	if closeAfter {
+		head += "Connection: close\r\n"
+	}
+	if _, err := io.WriteString(conn, head+"\r\n"); err != nil {
+		return err
+	}
+	answer, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		return err
+	}
+	if answer.Proto != "HTTP/1.1" || answer.StatusCode != policy.status ||
+		answer.Header.Get("Content-Type") != want.contentType || answer.ContentLength != int64(len(want.body)) {
+		return fmt.Errorf("unexpected policy response: %s %s, type %q, length %d",
+			answer.Proto, answer.Status, answer.Header.Get("Content-Type"), answer.ContentLength)
+	}
+	found := 0
+	for name, values := range answer.Header {
+		if name != "Vary" && !strings.HasPrefix(name, "Access-Control-") {
+			continue
+		}
+		if value, ok := policy.answer[name]; !ok || len(values) != 1 || values[0] != value {
+			return fmt.Errorf("unexpected policy field %s: %q", name, values)
+		}
+		found++
+	}
+	if found != len(policy.answer) {
+		return fmt.Errorf("the response has %d of %d policy fields", found, len(policy.answer))
+	}
+	if _, err := io.ReadFull(answer.Body, data); err != nil {
+		return err
+	}
+	if err := answer.Body.Close(); err != nil {
+		return err
+	}
+	if string(data) != want.body || answer.Close != closeAfter {
+		return fmt.Errorf("unexpected policy body %q or connection policy (close=%t)", data, answer.Close)
 	}
 	return nil
 }
@@ -481,7 +584,7 @@ func main() {
 	clients := flag.Int("clients", 1, "simultaneous sequential clients")
 	perClient := flag.Int("requests", 1, "requests per client")
 	batch := flag.Int("batch", 1, "maximum requests per connection")
-	name := flag.String("workload", "plaintext", "plaintext, static JSON, or alternating mixed workload")
+	name := flag.String("workload", "plaintext", "plaintext, json, alternating mixed, or a policy workload")
 	trace := flag.Bool("trace", false, "record diagnostic worker timelines")
 	stagger := flag.Duration("stagger", 0, "spread worker starts across this interval")
 	rate := flag.Int("rate", 0, "requests per second offered by all clients together; zero sends each request after the last response")

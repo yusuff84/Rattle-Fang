@@ -13,6 +13,74 @@ import (
 	"time"
 )
 
+func TestPolicyWorkloadsRequireTheCompleteDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name, workload string
+		change         func(header http.Header, status *int, body *string)
+		passes         bool
+	}{
+		{"listed", "cors-listed", nil, true},
+		{"preflight", "cors-preflight", nil, true},
+		{"short", "proxies-short", nil, true},
+		{"long", "proxies-long", nil, true},
+		{"no policy", "cors-listed", func(h http.Header, _ *int, _ *string) { clear(h) }, false},
+		{"no origin", "cors-listed", func(h http.Header, _ *int, _ *string) { h.Del("Access-Control-Allow-Origin") }, false},
+		{"any origin", "cors-listed", func(h http.Header, _ *int, _ *string) { h.Set("Access-Control-Allow-Origin", "*") }, false},
+		{"no vary", "cors-preflight", func(h http.Header, _ *int, _ *string) { h.Del("Vary") }, false},
+		{"repeated", "cors-preflight", func(h http.Header, _ *int, _ *string) { h.Add("Access-Control-Max-Age", "600") }, false},
+		{"other field", "cors-preflight", func(h http.Header, _ *int, _ *string) { h.Set("Access-Control-Expose-Headers", "X-Total") }, false},
+		{"handled preflight", "cors-preflight", func(_ http.Header, status *int, _ *string) { *status = 200 }, false},
+		{"peer", "proxies-short", func(_ http.Header, _ *int, body *string) { *body = "127.0.0.1" }, false},
+		{"claim", "proxies-long", func(_ http.Header, _ *int, body *string) { *body = "198.51.100.9" }, false},
+		{"unexpected CORS", "proxies-long", func(h http.Header, _ *int, _ *string) { h.Set("Vary", "Origin") }, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, ok := lookup(tc.workload)
+			policy := policyOf(want)
+			if !ok || policy == nil {
+				t.Fatal("not a policy workload")
+			}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var fields string
+				for _, name := range []string{"Origin", "Access-Control-Request-Method", "Access-Control-Request-Headers", "X-Forwarded-For"} {
+					for _, value := range r.Header.Values(name) {
+						fields += name + ": " + value + "\r\n"
+					}
+				}
+				if r.Method != policy.method || r.URL.Path != want.path || fields != policy.fields {
+					http.NotFound(w, r)
+					return
+				}
+				for name, value := range policy.answer {
+					w.Header().Set(name, value)
+				}
+				status, body := policy.status, want.body
+				if tc.change != nil {
+					tc.change(w.Header(), &status, &body)
+				}
+				if want.contentType != "" {
+					w.Header().Set("Content-Type", want.contentType)
+				}
+				w.WriteHeader(status)
+				io.WriteString(w, body)
+			}))
+			defer server.Close()
+			got := measure(server.Listener.Addr().String(), want, 2, 5, 4, false, 0, 0)
+			if tc.passes && (len(got.LatencyNS) != 10 || len(got.Errors) != 0 || got.Connections != 4) {
+				t.Fatalf("a correct decision failed: %+v", got)
+			}
+			if !tc.passes && (len(got.LatencyNS) != 0 || len(got.Errors) != 2) {
+				t.Fatalf("a wrong decision passed: %+v", got)
+			}
+		})
+	}
+	for _, name := range []string{"plaintext", "json", "mixed"} {
+		if want, _ := lookup(name); policyOf(want) != nil {
+			t.Fatalf("%s has a policy", name)
+		}
+	}
+}
+
 func TestMeasureConnectionPolicies(t *testing.T) {
 	for _, tc := range []struct {
 		name        string

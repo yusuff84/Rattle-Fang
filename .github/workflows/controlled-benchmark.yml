@@ -13,6 +13,11 @@ on:
         description: Full commit hash of the head
         type: string
         required: true
+      policy:
+        description: Measure requests with this active policy, on the harness's own server
+        type: choice
+        options: [none, cors, proxies]
+        default: none
 
 permissions:
   contents: read
@@ -39,6 +44,7 @@ jobs:
       CGO_ENABLED: '0'
       BASE: ${{ inputs.base || github.event.pull_request.base.sha }}
       CANDIDATE: ${{ inputs.head || github.event.pull_request.head.sha }}
+      POLICY: ${{ inputs.policy || 'none' }}
     defaults:
       run:
         shell: bash
@@ -57,6 +63,7 @@ jobs:
           fi
       # Only the harness comes from here. On a pull request this is its merge with the base branch, like this
       # workflow, so the harness is there even if the branch is older. Both servers are built from BASE and CANDIDATE.
+      # With a policy, only the library comes from them, and the server source is the harness's own.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           ref: ${{ github.sha }}
@@ -99,6 +106,7 @@ jobs:
             go build -trimpath -o "$RUNNER_TEMP/controlled-bin/client" benchmarks/client/main.go
           } > "$log" 2>&1
       - name: Build the proof-enabled O3 server of both commits
+        if: env.POLICY == 'none'
         run: |
           log="$RUNNER_TEMP/controlled-output/fang-build.log"
           exec 3>&1
@@ -121,15 +129,50 @@ jobs:
             done
             sha256sum "$RUNNER_TEMP/controlled-bin/"*
           } > "$log" 2>&1
+      - name: Build the proof-enabled O3 policy server against both commits
+        if: env.POLICY != 'none'
+        run: |
+          log="$RUNNER_TEMP/controlled-output/fang-build.log"
+          exec 3>&1
+          trap 'cat "$log" >&3' EXIT
+          {
+            tree="$RUNNER_TEMP/revision"
+            git worktree add --detach "$tree" HEAD
+            for revision in "$BASE" "$CANDIDATE"; do
+              git fetch --no-tags --depth=1 origin "$revision"
+              git -C "$tree" checkout --detach "$revision"
+              test "$(git -C "$tree" rev-parse HEAD)" = "$revision"
+              test -z "$(git -C "$tree" status --porcelain --untracked-files=all)"
+              (
+                cd benchmarks
+                test "$(cat .bazelversion)" = "$(cat "$tree/.bazelversion")"
+                test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+                # Both libraries lie at the same path, one after the other, so each build has an output base of its own.
+                bazel=(bazel --batch "--output_base=$RUNNER_TEMP/policy-bazel/$revision")
+                overrides=("--override_module=rattle=$RATTLE_WORKSPACE" "--override_module=fang=$tree")
+                # Stop if the module file's own path for Fang won, because both servers would have the harness's library.
+                "${bazel[@]}" mod show_repo "${overrides[@]}" @fang | tee "$RUNNER_TEMP/controlled-output/$revision-fang.txt"
+                grep -qF "\"$tree\"" "$RUNNER_TEMP/controlled-output/$revision-fang.txt"
+                "${bazel[@]}" build "${overrides[@]}" "--disk_cache=$HOME/.cache/rattle-proofs" \
+                  --sandbox_default_allow_network=false //:policy_server
+                test ! -e bazel-bin/policy_server.verdict.axioms
+                test ! -L bazel-bin/policy_server.verdict.axioms
+                install -m 755 bazel-bin/policy_server "$RUNNER_TEMP/controlled-bin/$revision"
+              )
+            done
+            sha256sum benchmarks/policy_server.rt benchmarks/BUILD.bazel "$RUNNER_TEMP/controlled-bin/"*
+          } > "$log" 2>&1
       - name: Run the balanced samples in an isolated loopback namespace
         run: |
           set -o pipefail
+          options=()
+          if [[ "$POLICY" != none ]]; then options=(--policy "$POLICY"); fi
           sudo ip netns add controlled
           sudo ip -n controlled link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
-              --base "$BASE" --head "$CANDIDATE" \
+              --base "$BASE" --head "$CANDIDATE" "${options[@]}" \
               --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
               2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
       - name: Publish the step summary
