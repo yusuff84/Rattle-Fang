@@ -62,6 +62,17 @@ pub(super) struct Pace {
     /// When the acceptor counted the reports, and whether there were enough.
     counted: Option<Instant>,
     is_busy: bool,
+    /// Diagnosis: first and last look, time on demand, delays and their time, absences and their time, time off.
+    seen: Option<(Instant, Instant)>,
+    stats: [u64; 6],
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        let total = self.seen.map_or(0, |(first, last)| nanos(last, first));
+        if let (Some((_, last)), Some(allowed)) = (self.seen, self.allowed) { self.stats[0] += nanos(last, allowed); }
+        println!("pace {} {} {} {} {} {} {}", total, self.stats[0], self.stats[1], self.stats[2], self.stats[3], self.stats[4], self.stats[5]);
+    }
 }
 
 impl Pace {
@@ -70,7 +81,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, workers, overlaps: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
-            in_advance_until: None, counted: None, is_busy: false,
+            in_advance_until: None, counted: None, is_busy: false, seen: None, stats: [0; 6],
         })
     }
 
@@ -103,6 +114,8 @@ impl Pace {
     fn places(&mut self, worker: &OnDemand) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
         if worker.delayed >= SLOW_NANOS {
+            self.stats[1] += 1;
+            self.stats[2] += worker.delayed;
             self.call_in_advance(now, worker.delayed);
             return WATCHERS;
         }
@@ -112,9 +125,14 @@ impl Pace {
     /// The acceptor comes back. Returns whether the workers may call on demand until the
     /// next time. If not, somebody has to wait for reports from now on.
     pub(super) fn look(&mut self, now: Instant, watchers: usize) -> bool {
+        self.seen = Some((self.seen.map_or(now, |(first, _)| first), now));
         if self.on_demand_until.is_some() && watchers == 0 {
             let away = self.left.map_or(0, |left| nanos(now, left));
-            if away >= AWAY_NANOS { self.call_in_advance(now, away); }
+            if away >= AWAY_NANOS {
+                self.stats[3] += 1;
+                self.stats[4] += away;
+                self.call_in_advance(now, away);
+            }
         }
         if self.counted.map_or(true, |since| nanos(now, since) >= COUNT_NANOS) {
             self.is_busy = self.overlaps >= MANY_OVERLAPS;
@@ -127,6 +145,7 @@ impl Pace {
             if self.allowed.is_none() { self.allowed = Some(now); }
             self.on_demand_until = now.checked_add(Duration::from_millis(LEASE_MILLIS));
         } else {
+            if let Some(allowed) = self.allowed { self.stats[0] += nanos(now, allowed); }
             self.on_demand_until = None;
             self.allowed = None;
         }
@@ -142,6 +161,8 @@ impl Pace {
         let lasted = self.allowed.map_or(0, |allowed| nanos(now, allowed));
         let again = if lasted < self.advance { self.advance.saturating_mul(2) } else { 0 };
         self.advance = waited.saturating_mul(ADVANCE_FACTOR).max(again).min(MAX_ADVANCE_NANOS);
+        self.stats[0] += lasted;
+        self.stats[5] += self.advance;
         self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
         self.on_demand_until = None;
         self.allowed = None;
