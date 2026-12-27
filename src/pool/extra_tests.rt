@@ -1274,7 +1274,7 @@ fn a_call_before_slow_work_is_no_call_to_save() {
         let mut worker = OnDemand::new();
         // Just enough reports come while nobody else waits.
         for _ in 0..20 {
-            assert!(pool.join_watch(&worker, false));
+            assert!(pool.join_watch(&mut worker, false));
             leave(&pool, &mut worker, now);
         }
         for _ in 0..covers { pool.call_cover(); }
@@ -1499,8 +1499,8 @@ fn workers_serve_the_requests_that_an_expired_connection_waits_for() {
         let (pool, listener) = (&pool, &listener);
         thread::scope(|scope| {
             let mut other = OnDemand::new();
-            assert!(pool.join_watch(&worker, false));
-            assert!(pool.join_watch(&other, false));
+            assert!(pool.join_watch(&mut worker, false));
+            assert!(pool.join_watch(&mut other, false));
             // Every place is taken, so these workers rest.
             for _ in 0..2 { scope.spawn(|| pool.work(0)); }
             let start = Instant::now();
