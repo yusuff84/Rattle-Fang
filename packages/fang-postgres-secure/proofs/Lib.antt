@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from native.List use elements, length-eq-zero_iff
+from std.List use append-nil, append_assoc
+
+pub ruleset base64-default_tactic = (with_elements, append_assoc, append-nil, length-eq-zero_iff)
+pub ruleset messages-default_tactic = (with_lists, length-eq-zero_iff)
+pub ruleset messages-mask-default_tactic = (auto, elements)
+pub ruleset scram-default_tactic = (with_lists, length-eq-zero_iff)

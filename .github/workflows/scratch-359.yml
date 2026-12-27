@@ -1,0 +1,37 @@
+name: Scratch 359
+on:
+  push:
+    branches: ['control/359']
+permissions:
+  contents: read
+concurrency:
+  group: scratch-359
+  cancel-in-progress: true
+jobs:
+  prove:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - run: bash packages/fang-tls-openssl/ci/install-openssl.sh
+      - name: Prove the library
+        id: prove
+        working-directory: packages/fang-postgres-secure
+        run: bazel build -k --color=no --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=system" --sandbox_default_allow_network=false //:fang_postgres_secure
+      - name: Tests
+        if: always()
+        working-directory: packages/fang-postgres-secure
+        run: bazel test --color=no --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=system" --sandbox_default_allow_network=false --test_output=errors //:scram_test

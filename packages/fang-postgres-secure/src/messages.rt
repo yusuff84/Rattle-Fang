@@ -1,0 +1,171 @@
+#![dialect(Rattle)]
+
+//! The SCRAM-SHA-256 message grammar: what the client sends and what it accepts.
+
+use crate::base64::decode64;
+use fang_postgres::Error;
+
+const MAX_USER: usize = 63;
+const MAX_PASSWORD: usize = 1024;
+const MAX_NONCE: usize = 256;
+pub(crate) const MAX_CHALLENGE: usize = 1024;
+const MIN_SALT: usize = 8;
+const MAX_SALT: usize = 64;
+const MIN_ITERATIONS: u32 = 4096;
+const MAX_ITERATIONS: u32 = 200000;
+
+#[total]
+fn printable(bytes: &[u8], least: u8) -> bool
+    ensures { result ≡ specs.printable least bytes.now }
+{
+    for &byte in bytes {
+        if byte < least || byte > 0x7e { return false; }
+    }
+    true
+}
+
+#[total]
+pub(crate) fn validate_credentials(user: &str, password: &[u8]) -> Result<(), Error>
+    ensures {
+        result ≡ cond (specs.credentials user.now password.now)
+            (Ok tt) (Err Rattle.fang_postgres.types.Error.InvalidInput)
+    }
+{
+    let user = user.as_bytes();
+    if user.is_empty() || user.len() > MAX_USER || password.is_empty() || password.len() > MAX_PASSWORD {
+        return Err(Error::InvalidInput);
+    }
+    // This subset avoids silently applying an incomplete SASLprep algorithm.
+    // Printable ASCII is unchanged by normalization. No password is logged.
+    if !printable(user, 0x21) || !printable(password, 0x20) { return Err(Error::InvalidInput); }
+    Ok(())
+}
+
+// The length up to the first comma, or of everything.
+#[total]
+fn value_length(bytes: &[u8]) -> usize
+    ensures { result ≡ specs.value_length bytes.now }
+    ensures { result ≤ length bytes.now }
+{
+    let mut count = 0;
+    for &byte in bytes {
+        if byte == b',' { break; }
+        count += 1;
+    }
+    count
+}
+
+#[total]
+pub(crate) fn nonce_valid(bytes: &[u8]) -> bool
+    ensures { result ≡ specs.nonce_valid bytes.now }
+{
+    if bytes.is_empty() || bytes.len() > MAX_NONCE { return false; }
+    for &byte in bytes {
+        if byte < 0x21 || byte > 0x7e || byte == b',' { return false; }
+    }
+    true
+}
+
+#[total]
+pub(crate) fn first_bare(user: &str, nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.first_bare user.now nonce.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"n=");
+    for &byte in user.as_bytes() {
+        match byte {
+            b',' => out.extend_from_bytes(b"=2C"),
+            b'=' => out.extend_from_bytes(b"=3D"),
+            _ => out.push(byte),
+        }
+    }
+    out.extend_from_bytes(b",r=");
+    out.extend_from_bytes(nonce);
+    out
+}
+
+// One attribute's nonempty value, and what follows it.
+#[total]
+fn attribute<'a>(bytes: &'a [u8], name: &[u8]) -> Result<(&'a [u8], &'a [u8]), Error>
+    ensures { result ≡ specs.attribute name.now bytes.now }
+{
+    let Some(text) = bytes.strip_prefix(name) else { return Err(Error::AuthenticationFailed); };
+    let count = value_length(text);
+    if count == 0 { return Err(Error::AuthenticationFailed); }
+    Ok(text.split_at(count))
+}
+
+#[total]
+fn iterations(bytes: &[u8]) -> Result<u32, Error>
+    ensures { result ≡ specs.iterations bytes.now }
+{
+    if bytes.is_empty() || bytes.starts_with(b"0") || bytes.len() > 6 { return Err(Error::AuthenticationFailed); }
+    let mut number = 0;
+    for &byte in bytes {
+        if byte < b'0' || byte > b'9' { return Err(Error::AuthenticationFailed); }
+        number = number * 10 + (byte - b'0') as u32;
+        if number > MAX_ITERATIONS { return Err(Error::Limit); }
+    }
+    if number < MIN_ITERATIONS { return Err(Error::AuthenticationFailed); }
+    Ok(number)
+}
+
+#[derive(Drop)]
+pub(crate) struct Challenge<'a> {
+    pub(crate) nonce: &'a [u8],
+    pub(crate) salt: Vec<u8>,
+    pub(crate) iterations: u32,
+}
+
+/// Exactly one nonce, salt and iteration count, in this order and with no extension.
+/// The nonce has to go on after the client's own one.
+#[total]
+pub(crate) fn challenge<'a>(bytes: &'a [u8], client: &[u8]) -> Result<Challenge<'a>, Error>
+    ensures { result ≡ specs.challenge client.now bytes.now }
+{
+    if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+    let (nonce, rest) = attribute(bytes, b"r=")?;
+    let (text, rest) = attribute(rest, b",s=")?;
+    let salt = decode64(text, MAX_SALT)?;
+    let (text, rest) = attribute(rest, b",i=")?;
+    let iterations = iterations(text)?;
+    if !rest.is_empty() || !nonce_valid(nonce) || nonce.len() <= client.len()
+        || !nonce.starts_with(client) || salt.len() < MIN_SALT { return Err(Error::AuthenticationFailed); }
+    Ok(Challenge { nonce, salt, iterations })
+}
+
+#[total]
+pub(crate) fn final_bare(nonce: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.final_bare nonce.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(b"c=biws,r=");
+    out.extend_from_bytes(nonce);
+    out
+}
+
+/// What both signatures are computed over: the three messages as sent and received.
+#[total]
+pub(crate) fn auth_message(first: &[u8], challenge: &[u8], last: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.auth_message first.now challenge.now last.now }
+{
+    let mut out = Vec::new();
+    out.extend_from_bytes(first);
+    out.push(b',');
+    out.extend_from_bytes(challenge);
+    out.push(b',');
+    out.extend_from_bytes(last);
+    out
+}
+
+/// Turns the client key into the client proof, in place.
+#[total]
+pub(crate) fn mask(key: &mut [u8; 32], signature: &[u8; 32])
+    ensures {
+        (i : ℕ) → i < 32 → get_or key.new i 0 ≡ bit_xor (get_or key.old i 0) (get_or signature.now i 0)
+    }
+{
+    for i in 0..32 {
+        key[i] ^= signature[i];
+    }
+}

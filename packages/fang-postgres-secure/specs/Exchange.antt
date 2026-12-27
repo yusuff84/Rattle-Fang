@@ -1,0 +1,36 @@
+from Rattle.core.specs.Numbers.Bits use of_big_endian
+from Rattle.fang_postgres.types use Error, connection-AuthResponse as AuthResponse
+from Rattle.fang_postgres_secure.types use scram-Stage as Stage
+from RattleGenerated.Prelude use
+    Err, List, Ok, Result, [], cond, drop, eqb, length, ltb, take, ℕ, ⊤, ⊥, ◌&&◌, ◌≡◌, ◌∷◌
+
+abbrev pub code : List ℕ → ℕ
+code body = of_big_endian (take 4 body)
+
+abbrev pub only : ℕ → List ℕ → Stage → Result Stage Error
+only expected body next = cond (eqb (code body) expected) (Ok next) (Err Error.AuthenticationFailed)
+
+-- AuthenticationSASL, SASLContinue, SASLFinal, then an AuthenticationOk of just its four bytes.
+abbrev pub accepted : Stage → List ℕ → Result Stage Error
+accepted Stage.Initial body = only 10 body Stage.ServerFirst
+accepted Stage.ServerFirst body = only 11 body Stage.ServerFinal
+accepted Stage.ServerFinal body = only 12 body Stage.AuthOk
+accepted Stage.AuthOk body =
+    cond (eqb (code body) 0 && eqb (length body) 4) (Ok Stage.Done) (Err Error.AuthenticationFailed)
+accepted Stage.Done _ = Err Error.AuthenticationFailed
+
+abbrev pub next_stage : Stage → List ℕ → Result Stage Error
+next_stage stage body = cond (ltb (length body) 4) (Err Error.Protocol) (accepted stage body)
+
+-- What the client answers on reaching a stage. Only the last one completes.
+abbrev pub Answers : Stage → AuthResponse → Type 0
+Answers Stage.Initial _ = ⊥
+Answers Stage.ServerFirst reply = (payload : List ℕ) × (reply ≡ AuthResponse.Reply payload)
+Answers Stage.ServerFinal reply = (payload : List ℕ) × (reply ≡ AuthResponse.Reply payload)
+Answers Stage.AuthOk reply = reply ≡ AuthResponse.AwaitNext
+Answers Stage.Done reply = reply ≡ AuthResponse.Complete
+
+-- The stage after a run of messages, each of them accepted.
+abbrev pub run : Stage → List (List ℕ) → Result Stage Error
+run stage [] = Ok stage
+run stage (body ∷ rest) = elim (next_stage stage body) [ Err reason ↦ Err reason | Ok next ↦ run next rest ]
