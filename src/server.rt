@@ -355,7 +355,7 @@ fn concurrent_sharing<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMu
     let spare = match thread::available_parallelism() {
         Ok(cpus) => {
             // A single worker has nobody to call.
-            if limits.workers > 1 { pool.call_on_demand(cpus.get(), limits.workers); }
+            if limits.workers > MAX_WORKERS { pool.call_on_demand(cpus.get(), limits.workers); }
             limits.workers.saturating_sub(cpus.get())
         }
         Err(_) => 0,
