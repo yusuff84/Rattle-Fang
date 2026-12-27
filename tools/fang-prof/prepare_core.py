@@ -185,11 +185,11 @@ HANDLERS = {
 
 # The workers accept as well. Their calls share the stage of the acceptor's call.
 WORKER_ACCEPT = {
-    "            let accepted = listener.accept();":
-        "            let accepted = {\n"
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
-        "                listener.accept()\n"
-        "            };",
+    "        let accepted = listener.accept();":
+        "        let accepted = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
+        "            listener.accept()\n"
+        "        };",
 }
 
 # End the old request's span before handing ownership to another protocol or
