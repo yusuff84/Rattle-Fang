@@ -1,4 +1,4 @@
-name: Controlled comparisons of the final parts
+name: Controlled comparisons after PR 573
 
 on:
   push:
@@ -14,12 +14,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: accept, sample: 3, base: ecd7c2f5ea676e6acfb48ed7104b92ce7abae981, head: 664f674ec6a16d690e1b0719ae6dc2537910106e}
-          - {part: demand, sample: 3, base: 664f674ec6a16d690e1b0719ae6dc2537910106e, head: 07abec4b370c8c2eb45eda86440d25325ba75adf}
-          - {part: accept, sample: 4, base: ecd7c2f5ea676e6acfb48ed7104b92ce7abae981, head: 664f674ec6a16d690e1b0719ae6dc2537910106e}
-          - {part: demand, sample: 4, base: 664f674ec6a16d690e1b0719ae6dc2537910106e, head: 07abec4b370c8c2eb45eda86440d25325ba75adf}
-          - {part: accept, sample: 5, base: ecd7c2f5ea676e6acfb48ed7104b92ce7abae981, head: 664f674ec6a16d690e1b0719ae6dc2537910106e}
-          - {part: accept, sample: 6, base: ecd7c2f5ea676e6acfb48ed7104b92ce7abae981, head: 664f674ec6a16d690e1b0719ae6dc2537910106e}
+          - {part: sweep, sample: 1, base: f53edd131e83fccac5c1baabbbca638aebdd1400, head: dfc063418e30ed2caa9b7eda6111ff49b2c7db02}
+          - {part: accept, sample: 1, base: dfc063418e30ed2caa9b7eda6111ff49b2c7db02, head: cc250088ec62f09d4ac6700eea03c8ef9219c25c}
+          - {part: demand, sample: 1, base: cc250088ec62f09d4ac6700eea03c8ef9219c25c, head: 310abfca434309d91720ff91225f417aa6308ba7}
+          - {part: sweep, sample: 2, base: f53edd131e83fccac5c1baabbbca638aebdd1400, head: dfc063418e30ed2caa9b7eda6111ff49b2c7db02}
+          - {part: accept, sample: 2, base: dfc063418e30ed2caa9b7eda6111ff49b2c7db02, head: cc250088ec62f09d4ac6700eea03c8ef9219c25c}
+          - {part: demand, sample: 2, base: cc250088ec62f09d4ac6700eea03c8ef9219c25c, head: 310abfca434309d91720ff91225f417aa6308ba7}
+          - {part: accept, sample: 3, base: dfc063418e30ed2caa9b7eda6111ff49b2c7db02, head: cc250088ec62f09d4ac6700eea03c8ef9219c25c}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:

@@ -1,4 +1,4 @@
-name: Request path of several revisions
+name: Request path after PR 573
 
 on:
   push:
@@ -15,10 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: single, revision: 664f674ec6a16d690e1b0719ae6dc2537910106e }
-          - { name: light, revision: 07abec4b370c8c2eb45eda86440d25325ba75adf }
-          - { name: single573, revision: cc250088ec62f09d4ac6700eea03c8ef9219c25c }
-          - { name: light573, revision: 310abfca434309d91720ff91225f417aa6308ba7 }
+          - { name: base573, revision: f53edd131e83fccac5c1baabbbca638aebdd1400 }
+          - { name: due573, revision: dfc063418e30ed2caa9b7eda6111ff49b2c7db02 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
