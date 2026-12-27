@@ -16,10 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: fair, revision: 1b0d344d2de6704b1d2184a993f6eecc7a945232, kind: bin}
-          - {name: fair, revision: 1b0d344d2de6704b1d2184a993f6eecc7a945232, kind: echo}
-          - {name: full, revision: a33b2480e1ebfe0347fa73c8b50cbfa1c7bcec57, kind: bin}
-          - {name: full, revision: a33b2480e1ebfe0347fa73c8b50cbfa1c7bcec57, kind: echo}
+          - {name: turn, revision: 8315e50a62c13f1d2b28d884732cabe949a25797, kind: bin}
+          - {name: fair, revision: fdf98f394471655d627a38781078b1899f3f0e3b, kind: bin}
+          - {name: fair, revision: fdf98f394471655d627a38781078b1899f3f0e3b, kind: echo}
+          - {name: full, revision: 39e5396c7df4383dde1a9ce5664474645a5e3559, kind: bin}
+          - {name: full, revision: 39e5396c7df4383dde1a9ce5664474645a5e3559, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

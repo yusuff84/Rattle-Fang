@@ -407,8 +407,8 @@ pub(super) fn dial(listener: &TcpListener, bytes: &[u8]) -> TcpStream {
     client
 }
 
-/// A turn that no test outlasts.
-fn long_turn() -> Turn { Turn(Instant::now().checked_add(Duration::from_secs(60))) }
+/// No test lasts longer.
+const LONG_TURN: Duration = Duration::from_secs(60);
 
 /// Work without waiting for a report until the condition holds.
 fn drive<F: FnMut() -> bool>(pool: &Pool<'_>, mut is_done: F) {
@@ -482,7 +482,7 @@ fn a_worker_serves_every_new_connection_at_its_turn() {
         let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         early.write_all(FIRST_REQUEST).unwrap();
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, &long_turn(), &mut input());
+        pool.serve_arrivals(&mut InAdvance, LONG_TURN, &mut input());
         // The other request came after the new connections, so it is the next one.
         assert!(waits(&pool, 2));
         let are_answered = pool.room.lock().unwrap().lingering.len() == clients.len();
@@ -594,10 +594,10 @@ fn a_worker_takes_new_connections_until_its_turn_ends() {
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(4, Service::Fixed, &config, &stop);
     let _clients = [dial(&listener, b""), dial(&listener, b""), dial(&listener, b""), dial(&listener, b"")];
-    for (turn, left) in [(Turn(None), 3), (Turn(None), 2), (long_turn(), 0)] {
+    for (turn, left) in [(Duration::ZERO, 3), (Duration::ZERO, 2), (LONG_TURN, 0)] {
         // Nothing else arrives, so the others need the report that the worker asks for.
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut InAdvance, &turn, &mut input());
+        pool.serve_arrivals(&mut InAdvance, turn, &mut input());
         assert_eq!(pool.room.lock().unwrap().free.len(), left);
     }
 }
@@ -609,33 +609,33 @@ fn a_request_that_waits_at_the_end_of_a_turn_comes_before_the_next_connection() 
     let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
     let mut early = dial(&listener, b"");
     drive(&pool, || waits(&pool, 2));
-    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+    let _later = [dial(&listener, b""), dial(&listener, b"")];
     early.write_all(FIRST_REQUEST).unwrap();
     assert_eq!(ready(&pool), LISTENER);
-    pool.serve_arrivals(&mut InAdvance, &Turn(None), &mut input());
-    let token = ready(&pool);
-    let lease = pool.claim(token).unwrap();
+    pool.serve_arrivals(&mut InAdvance, Duration::ZERO, &mut input());
+    // Nobody has accepted the other new connection yet.
+    assert_eq!(pool.room.lock().unwrap().free.len(), 1);
+    let lease = pool.claim(ready(&pool)).unwrap();
     assert!(lease.connection.peer == Some(early.local_addr().unwrap()));
     pool.serve(lease, &mut input());
     assert_answered(&mut early);
-    for client in &mut clients { assert_served(&pool, client); }
+    assert_eq!(ready(&pool), LISTENER);
 }
 
 #[test]
-fn the_acceptor_has_to_look_when_no_worker_accepts_or_no_slot_is_free() {
+fn workers_keep_up_if_they_find_no_more_connections() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let (pool, listener) = sharing(2, Service::Fixed, &config, &stop);
-    assert!(!pool.takes_arrivals());
-    let _first = dial(&listener, b"");
-    drive(&pool, || waits(&pool, 1));
-    assert!(pool.takes_arrivals());
-    // No worker has accepted since then.
-    assert!(!pool.takes_arrivals());
-    let _second = dial(&listener, b"");
-    drive(&pool, || waits(&pool, 0));
-    // A third connection has to be refused.
-    assert!(!pool.takes_arrivals());
+    // Without a free slot no worker looks for the next connection.
+    for (slots, keeps_up) in [(2, false), (3, true)] {
+        let (pool, listener) = sharing(slots, Service::Fixed, &config, &stop);
+        let _clients = [dial(&listener, b""), dial(&listener, b"")];
+        assert_eq!(ready(&pool), LISTENER);
+        pool.serve_arrivals(&mut InAdvance, LONG_TURN, &mut input());
+        assert_eq!(pool.keeps_up(), keeps_up);
+        // That says nothing about later connections.
+        assert!(!pool.keeps_up());
+    }
 }
 
 #[test]
@@ -794,6 +794,7 @@ fn a_worker_leaves_a_failed_listener_to_the_acceptor() {
     assert_eq!(std::os::linux::shutdown(listener.as_raw_fd() as u32, 0), 0);
     assert!(pool.arrive().is_none());
     assert!(pool.is_empty());
+    assert!(!pool.keeps_up());
     assert_eq!(listener.accept().unwrap_err().raw_os_error(), Some(22));
 }
 
@@ -1383,7 +1384,7 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
             let (stream, _) = listener.accept().unwrap();
             // The connection is much older than the first step of a worker.
             pool.admit(stream, None, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(pool.step_as(&mut OnDemand::new(), &Turn::new(), &mut input()));
+            assert!(pool.step_as(&mut OnDemand::new(), &mut input()));
             assert_answered(&mut client);
             pool.habits.as_ref().unwrap().may_be_slow(Habits::kind(b"GET", b"/"))
         });
@@ -1418,7 +1419,7 @@ fn a_worker_that_goes_on_with_new_connections_is_not_away() {
         let mut clients = Vec::new();
         for _ in 0..count { clients.push(dial(&listener, FIRST_REQUEST)); }
         assert_eq!(ready(&pool), LISTENER);
-        pool.serve_arrivals(&mut worker, &long_turn(), &mut input());
+        pool.serve_arrivals(&mut worker, LONG_TURN, &mut input());
         pool.watch.lock().unwrap().resting = 1;
         assert_eq!((count, pool.look_after(pace::later(now, 200))), (count, millis));
     }

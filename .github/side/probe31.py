@@ -141,9 +141,9 @@ def rare_at(names, rates):
                 one(name, f"{BINARIES}/{name} --wait-ms=1 --mixed", "split", "split-rare1", 256, 64, rate, rate, rate * 6, repetition, slow_requests(0.3))
 
 
-FAST = ["due", "copy", "flow", "fair", "fresh", "full"]
+FAST = ["due", "copy", "flow", "turn", "fair", "fresh", "full"]
 PARTS = {
     "one": lambda: rates("one", FAST + ["axum"], [(256, 1, 0, 65536), (256, 1, 0.6, 98304), (64, 1, 0.6, 98304), (1024, 64, 0, 196608), (64, 64, 0.8, 131072), (1024, 64, 17500, 131072)]),
-    "heavy-one": lambda: heavy("one", FAST, [((15, 1), (0,)), ((50, 1), (0,)), ((100, 20), (0,)), ((1000, 500), (0,))], [(64, (0,)), (256, (0,))], []),
+    "heavy-one": lambda: heavy("one", [name for name in FAST if name != "turn"], [((15, 1), (0,)), ((50, 1), (0,)), ((100, 20), (0,)), ((1000, 500), (0,))], [(64, (0,)), (256, (0,))], []),
 }
 PARTS[PART]()

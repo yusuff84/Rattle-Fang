@@ -15,10 +15,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: 1b0d344d2de6704b1d2184a993f6eecc7a945232, cpus: '0-3'}
-          - {revision: 1b0d344d2de6704b1d2184a993f6eecc7a945232, cpus: '0'}
-          - {revision: a33b2480e1ebfe0347fa73c8b50cbfa1c7bcec57, cpus: '0-3'}
-          - {revision: a33b2480e1ebfe0347fa73c8b50cbfa1c7bcec57, cpus: '0'}
+          - {revision: fdf98f394471655d627a38781078b1899f3f0e3b, cpus: '0-3'}
+          - {revision: fdf98f394471655d627a38781078b1899f3f0e3b, cpus: '0'}
+          - {revision: 39e5396c7df4383dde1a9ce5664474645a5e3559, cpus: '0-3'}
+          - {revision: 39e5396c7df4383dde1a9ce5664474645a5e3559, cpus: '0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
