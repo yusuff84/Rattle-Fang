@@ -181,7 +181,7 @@ formed_from : (literal offset : ℕ) (names : List (List ℕ)) (done : List Segm
 formed_from literal offset names done [] segments (are, valid, differ, few, none) given =
     let same : done ≡ segments = grind only given in
     grind only (same, are, valid, differ, few, without_wildcard_ends done none)
-formed_from literal offset names done (part ∷ later) segments open given =
+formed_from literal offset names done (part ∷ later) segments kept given =
     by_literal (ltb offset literal || is_plain part) refl
   where
     by_marker : (wild : Bool) → starts 42 part ≡ wild
@@ -190,7 +190,7 @@ formed_from literal offset names done (part ∷ later) segments open given =
     by_marker false marker other taken =
         formed_from literal (offset + suc (length part)) (names ++ (drop 1 part ∷ []))
           (done ++ (Segment.Param (drop 1 part) ∷ [])) later segments
-          (open_after_param names done (drop 1 part) (grind only taken) (grind only taken) (grind only taken) open)
+          (open_after_param names done (drop 1 part) (grind only taken) (grind only taken) (grind only taken) kept)
           (grind only (given, other, taken, marker))
     by_marker true marker other taken = ends later refl
       where
@@ -199,7 +199,7 @@ formed_from literal offset names done (part ∷ later) segments open given =
             let same : done ++ (Segment.Wild (drop 1 part) ∷ []) ≡ segments =
               grind only (given, other, taken, marker, is_end) in
             subst_formed same (formed_after_wildcard names done (drop 1 part) (grind only taken) (grind only taken)
-              (grind only taken) open)
+              (grind only taken) kept)
         ends (_ ∷ _) goes_on = absurd (not_both part marker (grind only (taken, goes_on)))
     by_capture : (taken : Bool) → is_capture names part later ≡ taken
         → (ltb offset literal || is_plain part) ≡ false
@@ -209,7 +209,7 @@ formed_from literal offset names done (part ∷ later) segments open given =
     by_literal : (plain : Bool) → (ltb offset literal || is_plain part) ≡ plain → IsWellFormed segments
     by_literal true plain =
         formed_from literal (offset + suc (length part)) names (done ++ (Segment.Literal part ∷ [])) later segments
-          (open_after_literal names done part open) (grind only (given, plain))
+          (open_after_literal names done part kept) (grind only (given, plain))
     by_literal false other = by_capture (is_capture names part later) refl other
 
 -- Every accepted pattern has valid distinct capture names, at most 16 of them, and a wildcard only at its end.
