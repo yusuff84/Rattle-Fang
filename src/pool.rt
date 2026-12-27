@@ -33,7 +33,7 @@ const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
 const LISTENER: u64 = 0xffff_ffff_1fff_ffff;
 /// A worker accepts this many connections before it serves requests that are ready.
-const ARRIVALS: usize = 64;
+const ARRIVALS: usize = 16;
 
 mod identity;
 mod due_policy;
