@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use bit_xor, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 use Rattle.fang_postgres_secure.crate.given as given
 from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, encode
 from Rattle.fang_postgres_secure.specs.Messages use
@@ -19,7 +19,8 @@ base64-encode64 = record {
 
 abbrev pub base64-decode64 {𝓁} : given.base64-decode64-given {𝓁, _}
 base64-decode64 = record {
-  groups = λ now. decode_from now.limit now.out now.rest.now ≡ decode now.limit now.bytes.now;
+  groups = λ now.
+      (decode_from now.limit now.out now.rest.now ≡ decode now.limit now.bytes.now) × (length now.rest.now % 4 ≡ 0);
   groups-measure = λ now. length now.rest;
 }
 

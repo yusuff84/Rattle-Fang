@@ -199,6 +199,7 @@ fn rejects_auth_downgrade_and_malformed_challenges() {
 
 #[test]
 fn base64_padding_and_identity() {
+    use crate::base64::decode64;
     assert_eq!(encode64(b"abc"), b"YWJj");
     assert_eq!(decode64(b"YQ==", 1), Ok(b"a".to_vec()));
     assert_eq!(decode64(b"YWI=", 2), Ok(b"ab".to_vec()));
