@@ -463,3 +463,63 @@ fn explicit_nested_writer_checks_parent_not_child_budget() {
     for _ in 1..DEPTH_LIMIT { inner = JsonArray::with_limits(limits).array(inner).unwrap(); }
     assert!(matches!(JsonWriter::with_limits(limits).array("a", inner), Err(JsonError::TooDeep)));
 }
+
+#[test]
+fn optional_integers_keep_the_errors_of_required_ones() {
+    let accepted: &[(&[u8], i64)] = &[(b"{\"x\":0}", 0), (b"{\"x\":-0}", 0), (b"{\"y\":[],\"\\u0078\": 7 }", 7),
+        (b"{\"x\":-9223372036854775808}", i64::MIN), (b"{\"x\":9223372036854775807}", i64::MAX)];
+    for &(text, expected) in accepted {
+        assert_eq!(object(text).optional_integer("x").unwrap(), Some(expected));
+        assert_eq!(object(text).integer("x").unwrap(), expected);
+    }
+    for text in [b"{\"x\":1.0}".as_slice(), b"{\"x\":1e3}", b"{\"x\":99999999999999999999.5}", b"{\"x\":\"1\"}",
+        b"{\"x\":true}", b"{\"x\":[1]}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::WrongType("x"))));
+        assert!(matches!(object(text).integer("x"), Err(JsonRecordError::WrongType("x"))));
+    }
+    for text in [b"{\"x\":9223372036854775808}".as_slice(), b"{\"x\":-9223372036854775809}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::OutOfRange("x"))));
+    }
+    for text in [b"{\"x\":null,\"x\":1}".as_slice(), b"{\"x\":1,\"x\":null}", b"{\"x\":\"a\",\"\\u0078\":1}"] {
+        assert!(matches!(object(text).optional_integer("x"), Err(JsonRecordError::Duplicate("x"))));
+    }
+    assert!(matches!(object(b"[]").optional_integer("x"), Err(JsonRecordError::NotObject)));
+}
+
+#[test]
+fn full_containers_refuse_more_text() {
+    // `["` and `"]` take 4 bytes.
+    let full = || JsonArray::new().string(&vec![b'x'; BODY_LIMIT - 4]).unwrap();
+    assert_eq!(full().finish().len(), BODY_LIMIT);
+    assert!(matches!(full().string(&vec![b'x'; BODY_LIMIT - 2]), Err(JsonError::TooLarge)));
+    assert!(matches!(full().string(b""), Err(JsonError::TooLarge)));
+    // Text that fits an empty document is checked for UTF-8 before the space that is left.
+    assert!(matches!(full().string(b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 2]), Err(JsonError::Invalid)));
+    assert!(matches!(full().string(&vec![0xff; BODY_LIMIT - 1]), Err(JsonError::TooLarge)));
+    let small = JsonLimits::new(8).unwrap();
+    assert!(matches!(JsonWriter::with_limits(small).string("long name", b"\xff"), Err(JsonError::Invalid)));
+    assert!(matches!(JsonWriter::with_limits(small).string("long name", b""), Err(JsonError::TooLarge)));
+}
+
+#[cfg(test)]
+fn escaped_object(max_bytes: usize) -> Result<JsonWriter, JsonError> {
+    JsonWriter::with_limits(JsonLimits::new(max_bytes).unwrap())
+        .string("\x01", b"\"\xc3\xa9")?.string("\\", b"\x02")?.integer("\n", 7)
+}
+
+#[cfg(test)]
+fn escaped_array(max_bytes: usize) -> Result<JsonArray, JsonError> {
+    JsonArray::with_limits(JsonLimits::new(max_bytes).unwrap()).string(b"\x01\xc3\xa9")?.null()?.string(b"\\")
+}
+
+#[test]
+fn escapes_in_names_and_values_share_one_budget() {
+    let text = b"{\"\\u0001\":\"\\\"\xc3\xa9\",\"\\\\\":\"\\u0002\",\"\\u000a\":7}";
+    assert_eq!(escaped_object(text.len()).unwrap().finish().as_slice(), text);
+    for max_bytes in 2..text.len() { assert!(matches!(escaped_object(max_bytes), Err(JsonError::TooLarge))); }
+
+    let text = b"[\"\\u0001\xc3\xa9\",null,\"\\\\\"]";
+    assert_eq!(escaped_array(text.len()).unwrap().finish().as_slice(), text);
+    for max_bytes in 2..text.len() { assert!(matches!(escaped_array(max_bytes), Err(JsonError::TooLarge))); }
+}
