@@ -1,8 +1,47 @@
 name: Fang optional HS256 JWT profile
 
 on:
+  pull_request:
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -21,11 +60,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: ${{ github.sha }}
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -51,7 +90,7 @@ jobs:
         working-directory: packages/fang-jose
         env:
           MODE: ${{ matrix.provider }}
-          PR_BASE: ${{ 'dfc063418e30ed2caa9b7eda6111ff49b2c7db02' }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           bash ci/check-provider.sh "$MODE" jose_test_harness
@@ -64,7 +103,7 @@ jobs:
         working-directory: packages/fang-jose/consumer
         env:
           MODE: ${{ matrix.provider }}
-          PR_BASE: ${{ 'dfc063418e30ed2caa9b7eda6111ff49b2c7db02' }}
+          PR_BASE: ${{ github.event.pull_request.base.sha || '' }}
         run: |
           set -euo pipefail
           bash ../ci/check-provider.sh "$MODE" consumer

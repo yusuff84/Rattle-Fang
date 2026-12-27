@@ -1065,6 +1065,8 @@ fn the_time_that_a_worker_waits_for_a_client_counts() {
                 pool.admit(stream, None, Instant::now());
                 let mut input = asking();
                 for _ in 1..steps { step_delay(&pool, &mut input); }
+                // The completion has expired, because the kernel stopped the worker for too long.
+                if pool.is_empty() { return false; }
                 let delay = step_delay(&pool, &mut input);
                 assert!(pool.is_empty());
                 delay >= limit / 2

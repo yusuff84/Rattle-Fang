@@ -144,7 +144,7 @@ impl Input {
         may_read: &F) -> Option<()> {
         if self.next < self.end { return Some(()); }
         if !may_read() { return None; }
-        // The client has sent only a part of its request.
+        // This is not the first read: a part of the request is missing, or it is longer than the buffer.
         pool::start_delay(&mut self.delay);
         self.fill(stream, remaining(start, config.read_timeout, config.idle_timeout)?)
     }

@@ -188,7 +188,7 @@ pub(super) struct OnDemand {
     /// For how many nanoseconds that step was delayed.
     delayed: u64,
     /// For how many nanoseconds it has found every report almost at once, while it alone waited
-    /// for reports on demand.
+    /// for reports on demand. Reports that it takes in another way do not change this.
     busy: u64,
 }
 
@@ -227,8 +227,8 @@ impl Worker for OnDemand {
 }
 
 /// For how long handlers and clients delay a step. This is the only time in a step that has no
-/// short limit: code of the application runs, or the worker waits for a client that has sent a
-/// part of its request or does not read its response.
+/// short limit: code of the application runs, or the worker reads the rest of a request that is long
+/// or late, or it waits for a client that does not read its response.
 pub(crate) struct Delay {
     nanos: u64,
     /// The time from then on counts too.

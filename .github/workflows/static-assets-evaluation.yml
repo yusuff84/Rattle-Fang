@@ -1,8 +1,43 @@
 name: Embedded static assets evaluation
 
 on:
+  pull_request:
+    paths:
+      - 'tools/fang-assets/**'
+      - 'tests/static-assets/**'
+      - '.github/workflows/static-assets-evaluation.yml'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/lib.rt'
+      - 'src/app.rt'
+      - 'src/mime.rt'
+      - 'src/protocol.rt'
+      - 'src/protocol/**'
+      - 'src/routing.rt'
+      - 'src/server.rt'
+      - 'proofs/**'
+      - 'specs/**'
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+    paths:
+      - 'tools/fang-assets/**'
+      - 'tests/static-assets/**'
+      - '.github/workflows/static-assets-evaluation.yml'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/lib.rt'
+      - 'src/app.rt'
+      - 'src/mime.rt'
+      - 'src/protocol.rt'
+      - 'src/protocol/**'
+      - 'src/routing.rt'
+      - 'src/server.rt'
+      - 'proofs/**'
+      - 'specs/**'
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -18,11 +53,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Finite build-only generation controls
         env:
-          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
@@ -43,7 +78,7 @@ jobs:
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Compare exact proof-enabled application profiles and actual wire behavior
         env:
-          EXPECTED_COMMIT: ${{ github.sha }}
+          EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
           STANDARD_CACHE_HIT: ${{ steps.standard.outputs.cache-hit }}
           STANDARD_CACHE_PRIMARY: ${{ steps.standard.outputs.cache-primary-key }}
           STANDARD_CACHE_MATCHED: ${{ steps.standard.outputs.cache-matched-key }}

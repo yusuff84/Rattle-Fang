@@ -1,8 +1,22 @@
 name: Fang HTTP/2 pilot
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/http2_*'
+      - 'tests/BUILD.bazel'
+      - 'tests/consumer/http2_fixture.rt'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel*'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/http2-pilot.yml'
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -17,11 +31,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: ${{ github.sha }}
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
