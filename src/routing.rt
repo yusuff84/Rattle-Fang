@@ -9,7 +9,7 @@ use crate::pool::{CompletionAdmission, completion};
 use crate::CompletionSender;
 use crate::{ApplicationError, BodyLimits, BodyReader, ReferrerPolicy, RequestValues, TrustedProxies};
 use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, RequestLogSink};
-use pattern::{Segment, compile};
+use pattern::{Segment, compile, same_shape};
 use table::{Table, allowed_methods};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -512,25 +512,42 @@ impl RouterBuilder {
     /// route already registered here, or an invalid prefix or key, rejects the whole module
     /// and leaves this builder unchanged.
     pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError>
-        ensures { elim result [ Err _ ↦ self.new.table.routes ≡ self.old.table.routes | Ok _ ↦ ⊤ ] }
+        ensures {
+            elim result [
+                Err _ ↦ self.new.table.routes ≡ self.old.table.routes
+              | Ok _ ↦ specs.routing.Mounts prefix.now module.table.routes self.old.table.routes self.new.table.routes
+            ]
+        }
     {
         if !prefix.is_empty() { compose_path(&[], prefix)?; }
         let RouterBuilder { table, global_layers, policies, .. } = module;
         let mut outer = Vec::new();
         append_layers(&mut outer, layers);
         append_layers(&mut outer, &global_layers);
-        let mut mounted: Vec<(Entry, Origin)> = Vec::new();
-        for (entry, origin) in table.into_routes() {
-            let Entry { websocket, method, segments: _, middleware, handler } = entry;
-            let Origin { path, literal, on_error } = origin;
+        let before = self.table.len();
+        let mounted = self.add_below(prefix, &outer, table.into_routes(), policies.on_error);
+        if mounted.is_err() { self.table.truncate(before); }
+        mounted
+    }
+
+    /// Add the routes of a module in order. Those before the first refused one stay.
+    fn add_below(&mut self, prefix: &[u8], outer: &[Step], routes: Vec<(Entry, Origin)>, policy: Option<ErrorPolicy>)
+        -> Result<(), RequestError>
+        ensures kept { take (length self.old.table.routes) self.new.table.routes ≡ self.old.table.routes }
+        ensures added {
+            elim result [ Err _ ↦ ⊤ | Ok _ ↦ specs.routing.Mounts prefix.now routes self.old.table.routes self.new.table.routes ]
+        }
+    {
+        for route in routes {
+            let (Entry { websocket, method, segments: _, middleware, handler }, Origin { path, literal, on_error }) = route;
             let mut full = prefix.to_vec();
             full.extend_from_slice(&path);
-            let mut steps = outer.as_slice().to_vec();
+            let mut steps = outer.to_vec();
             steps.extend_from_slice(&middleware);
-            mounted.push(compile_entry(&method, full, prefix.len() + literal, handler, steps,
-                on_error.or(policies.on_error), websocket)?);
+            let route = compile_entry(&method, full, prefix.len() + literal, handler, steps, on_error.or(policy), websocket)?;
+            if !self.table.insert(route) { return Err("duplicate route shape"); }
         }
-        if self.table.insert_all(mounted) { Ok(()) } else { Err("duplicate route shape") }
+        Ok(())
     }
 
     /// Reject configurations whose combined distinct method list exceeds 2048 bytes.
@@ -671,7 +688,7 @@ impl Router {
         }
     }
 
-    // Use the same winner as dispatch, and find its index by its address. This
+    // Use the same winner and route-shape uniqueness rule as dispatch. This
     // extra lookup is performed only for an explicitly enabled observer.
     fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> RequestLogRoute<'a> {
         if self.cors.is_some() && cors::is_preflight(request)
@@ -681,7 +698,7 @@ impl Router {
         if let Some(selected) = self.winner(request) {
             if selected.websocket != request.upgrade { return RequestLogRoute::InvalidUpgrade; }
             for (index, entry) in self.entries.iter().enumerate() {
-                if core::ptr::eq(entry, selected) {
+                if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
                     if let Some(pattern) = patterns.get(index) {
                         return RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() };
                     }

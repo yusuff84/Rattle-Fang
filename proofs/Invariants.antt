@@ -5,12 +5,12 @@ from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌
 from Rattle.fang.crate.given use content_length-decode-given, hpack_context-impl-Table-evict_to-given,
     protocol-head_lines-impl-Lines-run-given, routing-pattern-compile-given, routing-pattern-has-given,
     routing-pattern-is_name-given, routing-pattern-is_plain-given, routing-pattern-part_length-given,
-    routing-pattern-same_shape-given, routing-table-allowed_methods-given, routing-table-impl-Table-conflicts-given,
-    routing-table-impl-Table-insert_all-given
+    routing-impl-RouterBuilder-add_below-given, routing-pattern-same_shape-given, routing-table-allowed_methods-given,
+    routing-table-impl-Table-conflicts-given
 from Rattle.fang.specs use capped_decimal, hpack_trim
 from Rattle.fang.specs.HeadLines use plain
-from Rattle.fang.specs.Routing use Answers, allow, compiled, compiled_from, conflicts, has, is_plain, is_word, joined_onto, methods,
-    part_length, pieces, same_shape, values
+from Rattle.fang.specs.Routing use Answers, allow, compiled, compiled_from, conflicts, has, is_plain, is_word, joined_onto,
+    keys, keys_below, methods, part_length, pieces, same_shape, values
 from Rattle.fang.types use MAX_STREAM_LIMIT, routing-Entry
 from native.List use length, take
 from std.Bool use Bool, true
@@ -86,14 +86,13 @@ routing-table-impl-Table-conflicts = record {
       conflicts now.route-iterator now.entry.now ≡ conflicts now.self.now.routes now.entry.now;
 }
 
--- The routes that were there come first, and those that are left complete the longer table.
-abbrev pub routing-table-impl-Table-insert_all {𝓁} : routing-table-impl-Table-insert_all-given {𝓁, _}
-routing-table-impl-Table-insert_all = record {
+-- The routes that were there come first, and the keys that are left complete the longer table.
+abbrev pub routing-impl-RouterBuilder-add_below {𝓁} : routing-impl-RouterBuilder-add_below-given {𝓁, _}
+routing-impl-RouterBuilder-add_below = record {
   loop-route = λ now.
-      (now.before ≡ length now.args.self.old.routes)
-      × (now.before ≤ length now.self.old.routes)
-      × (take now.before now.self.old.routes ≡ now.args.self.old.routes)
-      × (now.self.old.routes ++ now.route-iterator ≡ now.args.self.old.routes ++ now.args.routes);
+      (take (length now.args.self.old.table.routes) now.self.old.table.routes ≡ now.args.self.old.table.routes)
+      × (keys now.self.old.table.routes ++ keys_below now.prefix.now now.route-iterator
+          ≡ keys now.args.self.old.table.routes ++ keys_below now.prefix.now now.args.routes);
 }
 
 -- The methods that are left, after those in the value, complete it.

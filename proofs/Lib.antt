@@ -11,15 +11,16 @@ from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
 from std.Logic use inl, inr
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from Prim.Native.Nat use min, suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
-from native.List use drop, drop-drop, length, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
+from native.List use drop, drop-drop, length, length-append, length-drop, length-take_of_le, take, take-append-drop, take-append_of_le, take-length
 from native.Bool use ltb
 from std.Bool use false, true, ◌||◌
 from Rattle.core.specs.Lemmas.Auto use auto
 from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.core.specs.Traits.Cmp use IsSorted
 from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
-from Rattle.fang.crate.proofs.Routing use by_method_is_total, capture_step, conflict_is_not_unique, first_of_name, first_part, last_piece,
-    length_of_values, literal_step, marked_is_nonempty, pieces_of_rest, starts_with, unique_appended, unique_moved, values_appended
+from Rattle.fang.crate.proofs.Routing use by_method_is_total, capture_step, first_of_name, first_part, keys_appended, last_piece, length_of_values,
+    literal_step, marked_is_nonempty, pieces_of_rest, same_shape_same_length, starts_with, unique_appended, unique_moved,
+    unique_taken, values_appended
 from Rattle.fang.specs.Routing use by_method, capture, is_capture, is_plain, pieces, values
 from Rattle.fang.specs use decimal, hpack_buffered, hpack_join, hpack_sum, hpack_trim, hpack_width
 from Rattle.fang.types use hpack-Header
@@ -133,13 +134,13 @@ pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
 
-pub ruleset routing-default_tactic = (auto, byte_copy)
+pub ruleset routing-default_tactic = (auto, append-nil, append_assoc, byte_copy, keys_appended, length-append, length-take_of_le,
+    take-append_of_le, take-length)
 
 pub ruleset routing-pattern-default_tactic = (auto, byte_copy, first_of_name, first_part, last_piece, length_of_values,
-    marked_is_nonempty, pieces_of_rest, starts_with, values_appended)
+    marked_is_nonempty, pieces_of_rest, same_shape_same_length, starts_with, values_appended)
 
-pub ruleset routing-table-default_tactic = (auto, append-nil, append_assoc, conflict_is_not_unique, take-append_of_le,
-    take-length, unique_appended)
+pub ruleset routing-table-default_tactic = (auto, append-nil, append_assoc, unique_appended, unique_taken)
 
 pub routing-pattern-compile-part-preserved {𝓁} : needs.routing-pattern-compile-part-preserved-goal {𝓁}
 routing-pattern-compile-part-preserved known =

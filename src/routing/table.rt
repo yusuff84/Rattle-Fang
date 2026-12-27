@@ -48,19 +48,17 @@ impl Table {
         true
     }
 
-    /// Append all `routes`, or none of them if one conflicts with the table or an earlier one.
-    pub(super) fn insert_all(&mut self, routes: Vec<Registration>) -> bool
-        ensures { result ≡ unique (self.old.routes ++ routes) }
-        ensures routes { self.new.routes ≡ cond result (self.old.routes ++ routes) self.old.routes }
+    pub(super) fn len(&self) -> usize
+        ensures { result ≡ length self.now.routes }
     {
-        let before = self.routes.len();
-        for route in routes {
-            if !self.insert(route) {
-                self.routes.truncate(before);
-                return false;
-            }
-        }
-        true
+        self.routes.len()
+    }
+
+    /// Remove the routes after the first `count`.
+    pub(super) fn truncate(&mut self, count: usize)
+        ensures { self.new.routes ≡ take count self.old.routes }
+    {
+        self.routes.truncate(count);
     }
 
     #[cfg(test)]
