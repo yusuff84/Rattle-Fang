@@ -82,6 +82,12 @@ jobs:
           test -s bazel-bin/secure_backend_test.verdict.axioms
           cat bazel-bin/secure_backend_test.verdict.axioms
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=${{ matrix.provider }}" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+      - name: Reject defects planted in the SCRAM exchange
+        # The proofs do not depend on the provider.
+        if: matrix.provider == 'system'
+        env:
+          PROVIDER: ${{ matrix.provider }}
+        run: python3 -I packages/fang-postgres-secure/tests/check_scram_proofs.py
       - name: Verify the exact conditional scoped-lease proof chain
         working-directory: packages/fang-postgres-secure
         env:
