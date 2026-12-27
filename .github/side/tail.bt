@@ -1,0 +1,56 @@
+/* The server at port $1, whose only CPU is $2. S: a thread switch on this CPU. Y: a thread there gives the CPU up. N: a response has been read;
+   when in nanoseconds the connection was open, the request had arrived, was accepted, was received, the response was sent, had arrived and was read,
+   and the threads that accepted the connection, received the request and answered it. */
+BEGIN { printf("READY\n"); }
+tracepoint:sched:sched_switch
+/cpu == $2/
+{ printf("S %ld %d %d %d %s\n", nsecs, args->prev_pid, args->prev_state != 0, args->next_pid, args->next_comm); }
+tracepoint:syscalls:sys_enter_sched_yield
+/cpu == $2/
+{ printf("Y %ld %d\n", nsecs, tid); }
+tracepoint:sock:inet_sock_set_state
+/args->sport == $1 && args->newstate == 1/
+{ @e[args->dport] = nsecs; }
+kprobe:sock_def_readable
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1) {
+    if (@e[$far] && !@d[$far]) { @d[$far] = nsecs; }
+  } else if ($far == $1) {
+    if (@w[$near] && !@c[$near]) { @c[$near] = nsecs; }
+  }
+}
+kretprobe:inet_csk_accept
+/retval != 0/
+{
+  $sk = (struct sock *)retval;
+  if ($sk->__sk_common.skc_num == $1) {
+    $far = (uint16)bswap($sk->__sk_common.skc_dport);
+    @a[$far] = nsecs; @at[$far] = tid;
+  }
+}
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1) {
+    if (@d[$far] && !@r[$far]) { @r[$far] = nsecs; @rt[$far] = tid; }
+  } else if ($far == $1) {
+    if (@c[$near]) {
+      printf("N %ld %ld %ld %ld %ld %ld %ld %d %d %d\n", @e[$near], @d[$near], @a[$near], @r[$near], @w[$near], @c[$near], nsecs, @at[$near], @rt[$near], @wt[$near]);
+      delete(@e[$near]); delete(@d[$near]); delete(@a[$near]); delete(@r[$near]); delete(@w[$near]); delete(@c[$near]);
+    }
+  }
+}
+kprobe:tcp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    $far = (uint16)bswap($sk->__sk_common.skc_dport);
+    if (@r[$far] && !@w[$far]) { @w[$far] = nsecs; @wt[$far] = tid; }
+  }
+}
+END { clear(@e); clear(@d); clear(@a); clear(@r); clear(@w); clear(@c); clear(@at); clear(@rt); clear(@wt); }

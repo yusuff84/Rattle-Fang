@@ -862,6 +862,8 @@ fn resting_workers_take_over_if_the_others_are_late_or_do_not_come_back() {
                 meeting.assert_served(pool, &listener);
                 assert_answered(&mut client);
                 pool.close();
+                // A late one sees the end too. Until then, a worker that rests may wait for its call.
+                if is_late { leave(pool, worker, now); }
             });
         }
     }
