@@ -309,6 +309,8 @@ impl<'a> Pool<'a> {
     /// The pool itself, if its workers may call each other on demand.
     fn crew(&self) -> Option<&Self> { if self.habits.is_some() { Some(self) } else { None } }
 
+    // Not inlined, because it is called from many places.
+    #[inline(never)]
     fn call_cover(&self) {
         let mut watch = self.watch.lock().unwrap();
         if let Some(pace) = &mut watch.pace { pace.cover(); }
