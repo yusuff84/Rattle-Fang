@@ -95,6 +95,8 @@ struct Ready {
 }
 
 impl Ready {
+    fn new() -> Self { Self { reports: [0; MANY_REPORTS], next: 0, end: 0 } }
+
     fn take(&mut self) -> Option<u64> {
         if self.next == self.end { return None; }
         self.next += 1;
@@ -142,7 +144,7 @@ impl Pace {
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
-            cpus, ready: Ready { reports: [0; MANY_REPORTS], next: 0, end: 0 }, overlaps: 0, next_count: 1,
+            cpus, ready: Ready::new(), overlaps: 0, next_count: 1,
             on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0, departures: 0,
             is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
@@ -701,9 +703,9 @@ fn a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_reste
     // How many reports it has found without a rest, how many others wait, and whether the workers call on demand.
     for (streak, watchers, is_on_demand, takes_many) in [(8, 0, true, true), (7, 0, true, false), (8, 1, true, false),
         (8, 0, false, false)] {
-        let (mut pace, mut one, mut other) = (busy(1, now), worker(), worker());
+        let (mut pace, mut one, mut other) = (busy(1, now), OnDemand::tireless(Instant::now()), worker());
         let (readiness, _sources) = reports(3);
-        // The first one comes after a rest.
+        // The first one comes after a rest, so earlier ones do not count.
         for step in 0..=streak {
             takes(&mut pace, &mut one, after(now, 10 * step));
             comes_back(&mut pace, &mut one, after(now, 10 * step + 10));
@@ -718,6 +720,18 @@ fn a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_reste
         pace.on_demand_from = u64::MAX;
         let second = pace.next(&mut other, 0, &readiness).unwrap();
         assert_eq!((second, other.answer(&mut Some(pace))), if takes_many { (Some(1), Some(2)) } else { (None, None) });
+    }
+}
+
+#[test]
+fn every_report_that_has_left_the_kernel_is_taken_once_and_in_order() {
+    let mut ready = Ready::new();
+    // Later there can be fewer of them.
+    for count in [3, 2, 0] {
+        let (readiness, _sources) = reports(count);
+        ready.fill(&readiness).unwrap();
+        for token in 0..count { assert_eq!((count, ready.take()), (count, Some(token))); }
+        assert_eq!((count, ready.take()), (count, None));
     }
 }
 

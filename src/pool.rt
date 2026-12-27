@@ -9,7 +9,8 @@ use crate::server::{retry_accept, CompletionConfig, ServerConfig};
 use crate::protocol::CompletionFields;
 use crate::ApplicationError;
 use crate::worker_policy::Demand;
-use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_in_time, write_response, Input, Next, Service, CLOSE_DRAIN_BYTES};
+use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_in_time, write_response, Input, Next,
+    Service, CLOSE_DRAIN_BYTES};
 use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
 use std::collections::VecDeque;
 use std::io;
@@ -771,13 +772,15 @@ impl<'a> Pool<'a> {
         watch.called -= 1;
         let found = worker.answer(&mut watch.pace);
         let Some(report) = found else { return Ok(Duty::Wait) };
-        watch.watchers -= 1;
-        self.hand_over(watch, worker);
+        self.leave(watch, worker);
         Ok(Duty::Act(report))
     }
 
     fn leave_watch<W: Worker>(&self, worker: &mut W) {
-        let mut watch = self.watch.lock().unwrap();
+        self.leave(self.watch.lock().unwrap(), worker);
+    }
+
+    fn leave<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
         watch.watchers -= 1;
         self.hand_over(watch, worker);
     }
