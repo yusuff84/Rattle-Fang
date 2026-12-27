@@ -1186,7 +1186,7 @@ fn a_worker_calls_another_before_slow_work_only_if_nobody_waits() {
             watch.watchers = watchers;
             watch.resting = 1;
         }
-        pool.cover();
+        pool.call_cover();
         assert_eq!((watchers, resting(&pool)), (watchers, left));
     }
 }
@@ -1205,7 +1205,7 @@ fn a_call_before_slow_work_is_no_call_to_save() {
             assert!(pool.join_watch(&worker, false));
             leave(&pool, &mut worker, now);
         }
-        for _ in 0..covers { pool.cover(); }
+        for _ in 0..covers { pool.call_cover(); }
         assert_eq!((covers, pool.look_after(now)), (covers, millis));
     }
 }

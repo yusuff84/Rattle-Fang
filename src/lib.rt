@@ -333,11 +333,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             admission.set_deadline(deadline, config.read_timeout)?;
         }
     }
-    let run = match (crew, &decision) {
-        (Some(crew), Progress::Complete(_, request)) if limits.is_none() =>
-            crew.begin(request.method(), request.path(), dispatched),
-        _ => None,
-    };
     let mut body = match limits {
         Some(limits) if head.length() > limits.bytes => {
             let is_head = matches!(&decision, Progress::Complete(_, request) if request.method() == b"HEAD");
@@ -352,13 +347,16 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         }
         None => BodyReader::memory(&[]),
     };
-    let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
-        || below_cap && may_continue(), completion.as_ref())?;
+    let wire = match crew {
+        Some(crew) if limits.is_none() => respond_on_demand(crew, dispatched, decision, service,
+            config.response_body_limit, &mut body, || below_cap && may_continue(), completion.as_ref()),
+        _ => response_wire_mode(decision, service, config.response_body_limit, &mut body,
+            || below_cap && may_continue(), completion.as_ref()),
+    }?;
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     let write_start = Instant::try_now().ok()?;
-    if let (Some(crew), Some(run)) = (crew, run) { crew.end(run, write_start); }
     match wire {
         Wire::Buffered(wire, next) => {
             let reuse = write_in_time(stream, &wire, matches!(next, Next::Request), crew,
@@ -378,6 +376,22 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
         Wire::Deferred(reply) => refuse_deferred(stream, &*reply, config),
     }
+}
+
+/// Prepares the response of a worker that may be the only one to take reports. If the handler may be
+/// slow, another worker takes them meanwhile.
+// Not inlined, so that calls on demand stay out of the exchange loop of other servers.
+#[inline(never)]
+fn respond_on_demand<F: Fn() -> bool>(crew: &pool::Pool<'_>, dispatched: Instant, decision: Progress, service: &Service,
+    response_body_limit: usize, body: &mut BodyReader, may_reuse: F,
+    completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
+    let run = match &decision {
+        Progress::Complete(_, request) => crew.begin(request.method(), request.path(), dispatched),
+        _ => None,
+    };
+    let wire = response_wire_mode(decision, service, response_body_limit, body, may_reuse, completion)?;
+    if let Some(run) = run { crew.end(run, Instant::try_now().ok()?); }
+    Some(wire)
 }
 
 // Not inlined, so that streaming stays out of the exchange loop of an ordinary request.

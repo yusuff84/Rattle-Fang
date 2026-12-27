@@ -255,7 +255,7 @@ pub(super) struct Pool<'a> {
 
 /// The worker may not come back soon: it waits for a client or runs code of the application. If the
 /// workers call each other on demand, another one has to wait for reports.
-pub(super) fn cover(crew: Option<&Pool<'_>>) { if let Some(pool) = crew { pool.cover(); } }
+pub(super) fn cover(crew: Option<&Pool<'_>>) { if let Some(pool) = crew { pool.call_cover(); } }
 
 /// When a turn that starts now is over. Nobody knows this without a clock.
 fn turn_end() -> Option<Instant> { Instant::try_now().ok()?.checked_add(Duration::from_micros(TURN_MICROS)) }
@@ -309,29 +309,24 @@ impl<'a> Pool<'a> {
     /// The pool itself, if its workers may call each other on demand.
     fn crew(&self) -> Option<&Self> { if self.habits.is_some() { Some(self) } else { None } }
 
-    // These functions are not inlined, so that they stay out of the loop of a worker that calls in advance.
-
-    #[inline(never)]
-    fn cover(&self) {
+    fn call_cover(&self) {
         let mut watch = self.watch.lock().unwrap();
         if let Some(pace) = &mut watch.pace { pace.cover(); }
         self.fill_watch(watch);
     }
 
     /// A handler is about to run. If it may be slow, another worker has to wait for reports.
-    #[inline(never)]
     pub(super) fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run> {
         let habits = self.habits.as_ref()?;
         let kind = Habits::kind(method, path);
         let is_covered = habits.may_be_slow(kind);
         if !is_covered { return Some(Run { kind, start: now, is_covered }); }
-        self.cover();
+        self.call_cover();
         // On one CPU the other worker may have run first.
         Some(Run { kind, start: Instant::try_now().ok()?, is_covered })
     }
 
     /// The handler has run.
-    #[inline(never)]
     pub(super) fn end(&self, run: Run, now: Instant) {
         let Some(habits) = &self.habits else { return };
         let time = run.time(now);
@@ -348,7 +343,6 @@ impl<'a> Pool<'a> {
     }
 
     /// The worker does not come back yet, but only because it goes on with another connection.
-    #[inline(never)]
     fn go_on(&self) {
         let now = Instant::try_now().ok();
         if let Some(pace) = &mut self.watch.lock().unwrap().pace { pace.go_on(now); }
