@@ -2,19 +2,83 @@
 from Prim.Native.Nat use bit_xor, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
 from Rattle.core.specs.Lemmas.Traits.CmpLists use same_if_list_eq
 from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
-from Rattle.fang_postgres_secure.crate.proofs.Base64 use accepted_text_is_canonical, allowed, found, passed
+from Rattle.fang_postgres.types use Error
+from Rattle.fang_postgres_secure.crate.proofs.Base64 use accepted_text_is_canonical, allowed, either, found, passed
 from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
 from Rattle.fang_postgres_secure.specs.Messages use
-    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, fresh, iterations, nonce_valid, value_length
-from RattleGenerated.Prelude use Ok, Some
+    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, fresh, iterations, length_until, mechanism, nonce_valid, offered, offered_from, same
+from RattleGenerated.Prelude use Err, Ok, Result, Some
+from native.Bool use eqb
 from native.List use drop, elements, get_elem?, get_elem?-eq-get_or, get_or, get_or-eq_default, length, length-drop, length-eq-zero_iff, set, take, take-append-drop
-from std.Bool use true
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
 from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- "biws" says that there is no channel binding.
 pub no_channel_binding : encode (110 ∷ 44 ∷ 44 ∷ []) ≡ 98 ∷ 105 ∷ 119 ∷ 115 ∷ []
 no_channel_binding = refl
+
+-- ---- The mechanisms
+
+-- What the reader does at the end of a name.
+abbrev pub name_ends : Bool → (name rest : List ℕ) → Result Unit Error
+name_ends found name rest = offered_from found name (0 ∷ rest)
+
+abbrev pub at_its_end : Bool → (name tail : List ℕ) → Result Unit Error
+at_its_end _ _ [] = Err Error.Protocol
+at_its_end found name (_ ∷ rest) = name_ends found name rest
+
+name_is_read : (found : Bool) (name bytes : List ℕ)
+    → offered_from found name bytes
+      ≡ at_its_end found (name ++ take (length_until 0 bytes) bytes) (drop (length_until 0 bytes) bytes)
+name_is_read found name [] = refl
+name_is_read found name (b ∷ rest) = grind (name_is_read found (name ++ [ b ]) rest, append_assoc, append-nil)
+
+pub next_name : (found : Bool) (bytes : List ℕ)
+    → offered_from found [] bytes
+      ≡ at_its_end found (take (length_until 0 bytes) bytes) (drop (length_until 0 bytes) bytes)
+next_name found bytes = name_is_read found [] bytes
+
+abbrev pub listed : List (List ℕ) → List ℕ
+listed [] = 0 ∷ []
+listed (name ∷ rest) = name ++ (0 ∷ listed rest)
+
+abbrev pub ours : List (List ℕ) → ℕ
+ours [] = 0
+ours (name ∷ rest) = cond (same name mechanism) 1 0 + ours rest
+
+names_are_listed : (found : Bool) (name bytes : List ℕ)
+    → offered_from found name bytes ≡ Ok tt
+    → (names : List (List ℕ)) × (name ++ bytes ≡ listed names) × (ours names + cond found 1 0 ≡ 1)
+names_are_listed found name [] is = absurd (grind only is)
+names_are_listed found name (b ∷ rest) is = elim (either (eqb b 0) _ _ _ is) [
+    inr (_, goes_on) ↦
+      let (names, spells, once) = names_are_listed found (name ++ [ b ]) rest goes_on in
+      (names, grind only (spells, append_assoc name [ b ] rest), once)
+  | inl (zero, ends) ↦ elim (either (eqb (length name) 0) _ _ _ ends) [
+        inl (empty, last) ↦
+          ([], grind only (zero, empty, last, length-eq-zero_iff name, length-eq-zero_iff rest), grind only last)
+      | inr (_, full) ↦ elim (either (same name mechanism) _ _ _ full) [
+            inl (is_ours, first) ↦
+              let (new, after) = allowed _ _ _ _ first in
+              let (names, spells, once) = names_are_listed true [] rest after in
+              (name ∷ names, grind only (zero, spells), grind only (is_ours, new, once))
+          | inr (other, after) ↦
+              let (names, spells, once) = names_are_listed found [] rest after in
+              (name ∷ names, grind only (zero, spells), grind only (other, once))
+        ]
+    ]
+  ]
+
+-- An accepted offer is a list of names in which ours stands exactly once.
+pub offered_once : (bytes : List ℕ)
+    → offered bytes ≡ Ok tt
+    → (names : List (List ℕ)) × (bytes ≡ listed names) × (ours names ≡ 1)
+offered_once bytes is =
+    let (_, after) = allowed _ _ _ _ is in
+    let (names, spells, once) = names_are_listed false [] bytes after in
+    (names, spells, grind only once)
 
 -- ---- The user's name
 
@@ -57,7 +121,7 @@ attribute_is_its_bytes : (name bytes : List ℕ) (value rest : Slice)
     → attribute name bytes ≡ Ok (value, rest)
     → bytes ≡ name ++ (value.now ++ rest.now)
 attribute_is_its_bytes name bytes value rest is =
-    grind (begins_with_it bytes name, take-append-drop (value_length (drop (length name) bytes)) (drop (length name) bytes))
+    grind (begins_with_it bytes name, take-append-drop (length_until 44 (drop (length name) bytes)) (drop (length name) bytes))
 
 count_is_in_range : (n : ℕ) (text : List ℕ) (count : ℕ)
     → n ≤ 200000 → count_from n text ≡ Ok count → (4096 ≤ count) × (count ≤ 200000)

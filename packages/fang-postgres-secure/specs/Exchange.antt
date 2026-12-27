@@ -1,6 +1,8 @@
 from Rattle.core.specs.Numbers.Bits use of_big_endian
 from Rattle.fang_postgres.types use Error, connection-AuthResponse as AuthResponse
-from Rattle.fang_postgres_secure.types use scram-Stage as Stage
+from Rattle.fang_postgres_secure.types use scram-Scram as Scram, scram-Stage as Stage
+from Rattle.fang_postgres_secure.specs.Messages use
+    Challenge, challenge, final_message, initial_payload, offered, verifier
 from RattleGenerated.Prelude use
     Err, List, Ok, Result, [], cond, drop, eqb, length, ltb, take, ℕ, ⊤, ◌&&◌, ◌≡◌, ◌∷◌
 
@@ -22,13 +24,21 @@ accepted Stage.Done _ = Err Error.AuthenticationFailed
 abbrev pub next_stage : Stage → List ℕ → Result Stage Error
 next_stage stage body = cond (ltb (length body) 4) (Err Error.Protocol) (accepted stage body)
 
--- What the client answers on reaching a stage. Only the last one completes.
-abbrev pub Answers : Stage → AuthResponse → Type 0
-Answers Stage.Initial _ = ⊥
-Answers Stage.ServerFirst reply = (payload : List ℕ) × (reply ≡ AuthResponse.Reply payload)
-Answers Stage.ServerFinal reply = (payload : List ℕ) × (reply ≡ AuthResponse.Reply payload)
-Answers Stage.AuthOk reply = reply ≡ AuthResponse.AwaitNext
-Answers Stage.Done reply = reply ≡ AuthResponse.Complete
+-- What reaching a stage took, and what the client answers to it. `message` is the accepted message without
+-- its code. Only the last stage completes the exchange.
+abbrev pub Answers : (bare nonce message : List ℕ) → Stage → AuthResponse → Type 0
+Answers _ _ _ Stage.Initial _ = ⊥
+Answers bare _ message Stage.ServerFirst reply =
+    (offered message ≡ Ok tt) × (reply ≡ AuthResponse.Reply (initial_payload bare))
+Answers _ nonce message Stage.ServerFinal reply =
+    (it : Challenge) × (proof : List ℕ) × (challenge nonce message ≡ Ok it)
+        × (reply ≡ AuthResponse.Reply (final_message it.nonce.now proof))
+Answers _ _ message Stage.AuthOk reply =
+    (signature : List ℕ) × (verifier message ≡ Ok signature) × (reply ≡ AuthResponse.AwaitNext)
+Answers _ _ _ Stage.Done reply = reply ≡ AuthResponse.Complete
+
+abbrev pub SameClient : (old new : Scram) → Type 0
+SameClient old new = (new.nonce ≡ old.nonce) × (new.bare ≡ old.bare)
 
 -- The stage after a run of messages, each of them accepted.
 abbrev pub run : Stage → List (List ℕ) → Result Stage Error

@@ -39,7 +39,7 @@ pub passed : {A E : Type 0} (test : Bool) (value last : A) (reason : E)
 passed true value last reason is = (refl, grind only is)
 passed false value last reason is = absurd (grind only is)
 
-either : {A : Type 0} (test : Bool) (one other last : A)
+pub either : {A : Type 0} (test : Bool) (one other last : A)
     → cond test one other ≡ last
     → ((test ≡ true) × (one ≡ last)) ⊎ ((test ≡ false) × (other ≡ last))
 either true one other last is = inl (refl, is)

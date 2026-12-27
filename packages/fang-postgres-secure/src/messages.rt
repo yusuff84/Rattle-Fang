@@ -5,10 +5,11 @@
 use crate::base64::decode64;
 use fang_postgres::Error;
 
+pub(crate) const MECHANISM: &[u8] = b"SCRAM-SHA-256";
 const MAX_USER: usize = 63;
 const MAX_PASSWORD: usize = 1024;
 const MAX_NONCE: usize = 256;
-pub(crate) const MAX_CHALLENGE: usize = 1024;
+const MAX_CHALLENGE: usize = 1024;
 const MIN_SALT: usize = 8;
 const MAX_SALT: usize = 64;
 const MIN_ITERATIONS: u32 = 4096;
@@ -38,15 +39,15 @@ pub(crate) fn validate_credentials(user: &str, password: &[u8]) -> Result<(), Er
     Ok(())
 }
 
-// The length up to the first comma, or of everything.
+// The length up to the first `end`, or of everything.
 #[total]
-fn value_length(bytes: &[u8]) -> usize
-    ensures { result ≡ specs.value_length bytes.now }
+fn length_until(end: u8, bytes: &[u8]) -> usize
+    ensures { result ≡ specs.length_until end bytes.now }
     ensures { result ≤ length bytes.now }
 {
     let mut count = 0;
     for &byte in bytes {
-        if byte == b',' { break; }
+        if byte == end { break; }
         count += 1;
     }
     count
@@ -81,13 +82,36 @@ pub(crate) fn first_bare(user: &str, nonce: &[u8]) -> Vec<u8>
     out
 }
 
+/// Exactly one of the offered names is ours. Each ends in a zero byte, and an empty one ends the list.
+#[total]
+pub(crate) fn mechanism_offered(bytes: &[u8]) -> Result<(), Error>
+    ensures { result ≡ specs.offered bytes.now }
+{
+    if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+    let mut found = false;
+    let mut rest = bytes;
+    'names: loop {
+        let (name, tail) = rest.split_at(length_until(0, rest));
+        let [_, after @ ..] = tail else { return Err(Error::Protocol); };
+        if name.is_empty() {
+            if !after.is_empty() { return Err(Error::Protocol); }
+            return if found { Ok(()) } else { Err(Error::AuthenticationRequired) };
+        }
+        if name == MECHANISM {
+            if found { return Err(Error::Protocol); }
+            found = true;
+        }
+        rest = after;
+    }
+}
+
 // One attribute's nonempty value, and what follows it.
 #[total]
 fn attribute<'a>(bytes: &'a [u8], name: &[u8]) -> Result<(&'a [u8], &'a [u8]), Error>
     ensures { result ≡ specs.attribute name.now bytes.now }
 {
     let Some(text) = bytes.strip_prefix(name) else { return Err(Error::AuthenticationFailed); };
-    let count = value_length(text);
+    let count = length_until(b',', text);
     if count == 0 { return Err(Error::AuthenticationFailed); }
     Ok(text.split_at(count))
 }

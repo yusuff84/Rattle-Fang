@@ -5,7 +5,7 @@ from Prim.Native.Nat use bit_xor, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌≤◌
 use Rattle.fang_postgres_secure.crate.given as given
 from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, encode
 from Rattle.fang_postgres_secure.specs.Messages use
-    count_from, escaped, iterations, nonce_bytes, printable, value_length
+    count_from, escaped, iterations, length_until, nonce_bytes, offered, offered_from, printable
 from Rattle.fang_postgres_secure.types use messages-MAX_ITERATIONS
 from native.List use get_or, length
 from std.List use [], ◌++◌, ◌∷◌
@@ -29,10 +29,10 @@ messages-printable = record {
   loop-byte = λ now. printable now.least now.byte-iterator ≡ printable now.least now.bytes.now;
 }
 
-abbrev pub messages-value_length {𝓁} : given.messages-value_length-given {𝓁, _}
-messages-value_length = record {
+abbrev pub messages-length_until {𝓁} : given.messages-length_until-given {𝓁, _}
+messages-length_until = record {
   loop-byte = λ now.
-      (now.count + value_length now.byte-iterator ≡ value_length now.bytes.now)
+      (now.count + length_until now.end now.byte-iterator ≡ length_until now.end now.bytes.now)
       × (now.count + length now.byte-iterator ≡ length now.bytes.now);
 }
 
@@ -51,6 +51,12 @@ messages-iterations = record {
   loop-byte = λ now.
       (count_from now.number now.byte-iterator ≡ iterations now.bytes.now)
       × (now.number ≤ messages-MAX_ITERATIONS);
+}
+
+abbrev pub messages-mechanism_offered {𝓁} : given.messages-mechanism_offered-given {𝓁, _}
+messages-mechanism_offered = record {
+  names = λ now. offered_from now.found [] now.rest.now ≡ offered now.bytes.now;
+  names-measure = λ now. length now.rest;
 }
 
 -- The first `i` bytes are masked, and the others are as they were.

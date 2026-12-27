@@ -1,7 +1,7 @@
 from Prim.Native.Nat use bit_xor
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.core.specs.Sequences.Search use starts_with
-from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
 from Rattle.fang_postgres.types use Error
 from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
 use Rattle.fang_postgres_secure.types as types
@@ -53,6 +53,27 @@ first_bare user nonce = (escaped [ b'n', 61 ] user ++ [ 44, b'r', 61 ]) ++ nonce
 abbrev pub mechanism : Bytes
 mechanism = [ b'S', b'C', b'R', b'A', b'M', b'-', b'S', b'H', b'A', b'-', b'2', b'5', b'6' ]
 
+abbrev pub same : Bytes → Bytes → Bool
+same one other = list_eq (λ x y. is_eq (nat_cmp x y)) one other
+
+-- Reads the offered names, each up to its zero byte, after `name` of the current one.
+abbrev pub offered_from : Bool → Bytes → Bytes → Result Unit Error
+offered_from _ _ [] = Err Error.Protocol
+offered_from found name (b ∷ rest) =
+    cond (eqb b 0)
+        (cond (eqb (length name) 0)
+            (cond (eqb (length rest) 0)
+                (cond found (Ok tt) (Err Error.AuthenticationRequired))
+                (Err Error.Protocol))
+            (cond (same name mechanism)
+                (cond found (Err Error.Protocol) (offered_from true [] rest))
+                (offered_from found [] rest)))
+        (offered_from found (name ++ [ b ]) rest)
+
+abbrev pub offered : Bytes → Result Unit Error
+offered bytes =
+    cond (ltb types.messages-MAX_CHALLENGE (length bytes)) (Err Error.Limit) (offered_from false [] bytes)
+
 -- The mechanism's name, then the first message with its length. "n,," offers no channel binding.
 abbrev pub initial_payload : Bytes → Bytes
 initial_payload bare =
@@ -60,9 +81,9 @@ initial_payload bare =
 
 -- ---- The server's first message
 
-abbrev pub value_length : Bytes → ℕ
-value_length [] = 0
-value_length (b ∷ rest) = cond (eqb b 44) 0 (1 + value_length rest)
+abbrev pub length_until : ℕ → Bytes → ℕ
+length_until _ [] = 0
+length_until end (b ∷ rest) = cond (eqb b end) 0 (1 + length_until end rest)
 
 abbrev pub Slice : Type 0
 Slice = RefValue Bytes
@@ -73,7 +94,7 @@ borrow bytes = record { now = bytes }
 abbrev pub attribute : Bytes → Bytes → Result (Slice × Slice) Error
 attribute name bytes =
     let text = drop (length name) bytes in
-    let count = value_length text in
+    let count = length_until 44 text in
     cond (begins bytes name)
         (cond (eqb count 0) (Err Error.AuthenticationFailed)
             (Ok (borrow (take count text), borrow (drop count text))))
