@@ -70,10 +70,10 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report(&self, worker: &mut Worker) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch(&self, worker: &mut Worker, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
-        ("fn leave_watch(&self, worker: &mut Worker) {", "WATCH_LEAVE", "0"),
-        ("fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
+        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
+        ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
          "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
@@ -82,7 +82,7 @@ INJECTIONS = {
         ("fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {", "SUSPEND", "0"),
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
-        ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {", "RESUME", "0"),
+        ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
         ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
@@ -153,7 +153,7 @@ SPECIAL = {
         "            let start = lease.connection.since;"
     ),
     "RESUME": (
-        "fn resume_deferred(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {\n"
+        "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
         "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, lease.connection.served.saturating_add(1));\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::RESUME, 0);"
     ),
@@ -183,28 +183,19 @@ HANDLERS = {
 }
 
 
-# The workers accept as well. Their calls share the stage of the acceptor's call.
-WORKER_ACCEPT = {
-    "            let accepted = listener.accept();":
-        "            let accepted = {\n"
-        "                let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
-        "                listener.accept()\n"
-        "            };",
-}
-
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
 # during an upgrade, so suppress it before the separate session context.
 TAIL_HANDOFFS = {
-    "                    return self.upgrade(lease, input, head, handler, worker);":
+    "                    return self.upgrade(lease, input, head, handler);":
         "                    drop(_profile);\n"
         "                    drop(_context);\n"
         "                    let _uncorrelated = crate::profile_meter::enter(0, None, 0);\n"
-        "                    return self.upgrade(lease, input, head, handler, worker);",
-    "            self.exchange_from(lease, input, true, worker);":
+        "                    return self.upgrade(lease, input, head, handler);",
+    "            self.exchange_from(lease, input, true);":
         "            drop(_profile);\n"
         "            drop(_context);\n"
-        "            self.exchange_from(lease, input, true, worker);",
+        "            self.exchange_from(lease, input, true);",
 }
 
 
@@ -217,7 +208,6 @@ DEFERRED_LIFECYCLE = {
     "Suspended { active, buffered, registered: false, permit }":
         "Suspended { active, buffered, registered: false, permit, profile_wait: None }",
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
-    "            self.expect(&lease.connection);\n"
     "            slot.parked = Some(lease.connection);":
         "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
         "            if let Some(pending) = &mut lease.connection.deferred {\n"
@@ -225,7 +215,6 @@ DEFERRED_LIFECYCLE = {
         "                wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
         "                pending.profile_wait = Some(wait);\n"
         "            }\n"
-        "            self.expect(&lease.connection);\n"
         "            slot.parked = Some(lease.connection);\n"
         "            crate::profile_meter::note_deferred_publication();",
     "        if !refunded { drop(pending); return self.release(lease); }":
@@ -238,6 +227,73 @@ DEFERRED_LIFECYCLE = {
         "        if let Some(pending) = &mut connection.deferred { drop(pending.profile_wait.take()); }\n"
         "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }",
 }
+
+# The completion-enabled source uses the same legacy Suspended owner in
+# a distinct private Pending variant. Historical exact sources still use
+# the untagged owner. Select the whole coherent layout, never a partial guess.
+# The current layout also publishes the deadline of the wait before the wait.
+DEFERRED_PUBLISH_OLD = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_PUBLISH_NEW = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            self.expect(&lease.connection);\n"
+    "            slot.parked = Some(lease.connection);"
+)
+DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
+DEFERRED_RELEASE_NEW = "                Pending::Legacy(pending) => self.remove_wait(pending),"
+DEFERRED_LAYOUT_NEW = "    deferred: Option<Box<Pending>>,"
+DEFERRED_LAYOUT_OLD = "    deferred: Option<Box<Suspended>>,"
+DEFERRED_COMPLETION_PUBLISH = (
+    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
+    "            if let Some(pending) = &mut lease.connection.deferred {\n"
+    "                if let Pending::Legacy(pending) = &mut **pending {\n"
+    "                    let mut wait = crate::profile_meter::span(&crate::profile_meter::DEFERRED_WAIT, 0);\n"
+    "                    wait.set_completion(crate::profile_meter::Completion::Terminal);\n"
+    "                    pending.profile_wait = Some(wait);\n"
+    "                }\n"
+    "            }\n"
+    "            self.expect(&lease.connection);\n"
+    "            slot.parked = Some(lease.connection);\n"
+    "            crate::profile_meter::note_deferred_publication();"
+)
+DEFERRED_COMPLETION_RELEASE = (
+    "                Pending::Legacy(pending) => {\n"
+    "                    drop(pending.profile_wait.take());\n"
+    "                    self.remove_wait(pending);\n"
+    "                },"
+)
+DISPATCH_MODE = (
+    "pub(super) fn dispatch_mode(&self, request: &mut Request, body: &mut BodyReader, response_limit: usize,\n"
+    "        admission: Option<&CompletionAdmission<'_>>) -> Result<DispatchOutcome, ApplicationError> {"
+)
+
+def dispatch_anchor(text, original):
+    # The formerly direct public(super) entry is now only the no-capability
+    # adapter. Instrument its actual shared dispatch rather than miss HTTP/1.
+    old, new = text.count(original), text.count(DISPATCH_MODE)
+    if old != 1 or new > 1:
+        raise ValueError("ambiguous dispatch source layout")
+    if new == 1:
+        adapter = "match self.dispatch_mode(request, body, response_limit, None)? {"
+        if text.count(adapter) != 1:
+            raise ValueError("incomplete completion dispatch adapter")
+        return DISPATCH_MODE
+    return original
+
+
+def deferred_layout(text):
+    old, new = text.count(DEFERRED_LAYOUT_OLD), text.count(DEFERRED_LAYOUT_NEW)
+    if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
+        return DEFERRED_LIFECYCLE
+    if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
+        return {{DEFERRED_PUBLISH_OLD: DEFERRED_PUBLISH_NEW, DEFERRED_RELEASE_OLD: DEFERRED_RELEASE_NEW}.get(key, key):
+                DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
+                DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
+                for key, value in DEFERRED_LIFECYCLE.items()}
+    raise ValueError("ambiguous deferred owner layout")
+
 
 DEFERRED_CALLBACKS = {
     "                resume()":
@@ -269,8 +325,8 @@ WS_POOL = {
         "            write_response(&mut lease.connection.stream, &head, true,\n"
         "                || remaining(start, self.config.write_timeout, self.config.write_timeout))\n"
         "        };\n        if written != Some(true) {",
-    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {":
-        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {\n"
+    "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {":
+        "    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {\n"
         "        let _ws_context = crate::profile_meter::enter_ws(lease.index, lease.connection.profile_generation);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::WS_TURN, 0);",
     "        let upgraded = connection.session.is_some();":
@@ -1042,6 +1098,8 @@ def transform(root, sample_rate=16, capacity=16384):
                 continue
             if stage == "READINESS":
                 anchor = readiness_anchor(text, anchor)
+            if stage == "DISPATCH":
+                anchor = dispatch_anchor(text, anchor)
             if stage in SPECIAL:
                 replacement = SPECIAL[stage]
             else:
@@ -1075,13 +1133,13 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.extend(WS_SESSION_STAGES)
         if path == "src/pool.rt":
-            for old, new in DEFERRED_LIFECYCLE.items():
+            for old, new in deferred_layout(text).items():
                 text = replace_once(text, old, new)
             stages.append("DEFERRED_WAIT")
             for old, new in WS_POOL.items():
                 text = replace_once(text, old, new)
             stages.extend(WS_POOL_STAGES)
-            for old, new in (WORKER_ACCEPT | TAIL_HANDOFFS).items():
+            for old, new in TAIL_HANDOFFS.items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.
@@ -1090,8 +1148,8 @@ def transform(root, sample_rate=16, capacity=16384):
             text = replace_once(text, "Connection { stream, peer, since: now, served: 0, registered: false,",
                                 "Connection { stream, peer, since: now, served: 0, registered: false, "
                                 "profile_generation: crate::profile_meter::next_generation(),")
-            text = replace_once(text, "            return self.serve_websocket(lease, input, start, worker);\n        }",
-                                "            return self.serve_websocket(lease, input, start, worker);\n        }\n"
+            text = replace_once(text, "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }",
+                                "if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }\n"
                                 "        let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, "
                                 "lease.connection.served.saturating_add(1));")
         for old, new in LOGICAL_COUNTERS.get(path, []):

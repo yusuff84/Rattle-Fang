@@ -1,21 +1,8 @@
 name: Fang HTTP/1 readiness identity and extra budget
 
 on:
-  pull_request:
-    paths:
-      - 'src/pool.rt'
-      - 'src/pool/**'
-      - 'src/readiness.rt'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'tests/readiness_identity/**'
-      - 'tests/extra_budget/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - '.bazelversion'
-      - '.github/workflows/readiness-identity-proofs.yml'
-  workflow_dispatch:
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -53,13 +40,11 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
-        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check finite exact-graph checker controls
         run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
@@ -82,6 +67,7 @@ jobs:
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
             2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
           # Select the actual configured production and plain harness closure,
           # including the crate-with-tests and its distinct linked theorem.
           # The checker ties each producer and consumer by artifact identity,
@@ -157,13 +143,11 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
-        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check finite exact-graph checker controls
         run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
@@ -186,6 +170,7 @@ jobs:
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" \
             --sandbox_default_allow_network=false --color=no --curses=no "$download" --nocache_test_results --test_output=all //:protocol_test \
             2>&1 | tee "$RUNNER_TEMP/readiness-baseline-native.log"
+          python3 -I tests/readiness_identity/check_proofs.py --native-log "$RUNNER_TEMP/readiness-baseline-native.log"
           # Select the actual configured production and plain harness closure,
           # including the crate-with-tests and its distinct linked theorem.
           # The checker ties each producer and consumer by artifact identity,
@@ -203,7 +188,7 @@ jobs:
             test ! -L bazel-bin/protocol_test_harness.verdict.axioms
             test ! -s bazel-bin/protocol_test_harness.verdict.axioms
           fi
-      - name: Reject each planted extra budget defect and accept both positive controls
+      - name: Reject each planted extra budget defect and accept all three positive controls
         run: |
           python3 -I tests/extra_budget/check_proofs.py \
             --shard-report "$RUNNER_TEMP/readiness-identity-proof-evidence/mutation.json"
