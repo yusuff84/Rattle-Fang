@@ -346,8 +346,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     pool::note(handlers, dispatched, write_start);
     match wire {
         Wire::Buffered(wire, next) => {
+            // The write starts now, so its first budget needs no clock.
+            let mut whole = Some(config.write_timeout);
             let reuse = write_response(stream, &wire, matches!(next, Next::Request),
-                || remaining(write_start, config.write_timeout, config.write_timeout))?;
+                || whole.take().or_else(|| remaining(write_start, config.write_timeout, config.write_timeout)))?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
             let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);

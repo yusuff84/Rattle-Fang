@@ -242,6 +242,9 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
 }
 
+/// When a turn that starts now is over. Nobody knows this without a clock.
+fn turn_end() -> Option<Instant> { Instant::try_now().ok()?.checked_add(Duration::from_micros(TURN_MICROS)) }
+
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
         max_requests: usize) -> io::Result<Self> {
@@ -468,17 +471,17 @@ impl<'a> Pool<'a> {
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut worker = Worker::new();
-        let mut start = Instant::try_now().ok();
+        let mut end = turn_end();
         while self.step_in(&mut worker, &mut input) {
             if worker.done.is_none() { worker.done = Instant::try_now().ok(); }
-            let is_over = match (start, worker.done) {
-                (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
+            let is_over = match (end, worker.done) {
+                (Some(end), Some(now)) => now >= end,
                 _ => true,
             };
             if !is_over { continue; }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
-            start = Instant::try_now().ok();
+            end = turn_end();
         }
     }
 
@@ -500,10 +503,7 @@ impl<'a> Pool<'a> {
     fn step_in(&self, worker: &mut Worker, input: &mut Input) -> bool {
         match self.next_report(worker) {
             Ok(Some(BELL)) => return false,
-            Ok(Some(LISTENER)) => {
-                let arrived = self.arrive();
-                if let Some(lease) = arrived { self.serve(lease, input, worker); }
-            }
+            Ok(Some(LISTENER)) => self.serve_arrival(input, worker),
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -523,6 +523,12 @@ impl<'a> Pool<'a> {
             }
         }
         true
+    }
+
+    /// Accept a connection and serve it at once. Its first request has usually arrived.
+    fn serve_arrival(&self, input: &mut Input, worker: &mut Worker) {
+        let arrived = self.arrive();
+        if let Some(lease) = arrived { self.serve(lease, input, worker); }
     }
 
     /// Wait for a report. When enough other workers do that already, take one that
