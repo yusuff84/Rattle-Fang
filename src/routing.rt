@@ -123,7 +123,7 @@ pub(super) fn dispatch(routes: &[Route], middleware: &[Middleware], request: &Re
     not_found()
 }
 
-fn key_limit() -> usize ensures { result ≡ 2036 } { protocol::LINE_LIMIT - b"  HTTP/1.1\r\n".len() }
+fn key_limit() -> usize ensures { result ≡ specs.routing.key_limit } { protocol::LINE_LIMIT - b"  HTTP/1.1\r\n".len() }
 const ALLOW_LIMIT: usize = 2048;
 type Capture = (Vec<u8>, usize, usize);
 
@@ -236,7 +236,7 @@ fn compile_entry(method: &[u8], path: Vec<u8>, literal: usize, handler: Handler,
         elim result [
             Err _ ↦ ⊤
           | Ok route ↦ (route.0.method ≡ method.now) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
-              × (length path + length method.now ≤ 2036)
+              × (length path + length method.now ≤ specs.routing.key_limit)
               × (specs.routing.compiled literal path ≡ Some route.0.segments)
         ]
     }
