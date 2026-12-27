@@ -847,8 +847,10 @@ fn a_worker_calls_another_when_it_is_behind_or_without_the_acceptor() {
     // It goes on with new connections and does not come back.
     call_after(true, |pool, worker, now| {
         leave(pool, worker, now);
-        pool.go_on(worker, pace::later(now, 99));
-        assert_eq!(resting(pool), 1);
+        for time in [50, 99] {
+            pool.go_on(worker, pace::later(now, time));
+            assert_eq!(resting(pool), 1);
+        }
         pool.go_on(worker, pace::later(now, 100));
         assert_eq!(resting(pool), 0);
     });
