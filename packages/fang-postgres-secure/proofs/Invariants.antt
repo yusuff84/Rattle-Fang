@@ -1,26 +1,25 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use bit_xor, ℕ, ◌+◌, ◌<◌, ◌≤◌
 use Rattle.fang_postgres_secure.crate.given as given
 from Rattle.fang_postgres_secure.specs.Base64 use decode, decode_from, encode
 from Rattle.fang_postgres_secure.specs.Messages use
     count_from, escaped, iterations, nonce_bytes, printable, value_length
 from Rattle.fang_postgres_secure.types use messages-MAX_ITERATIONS
-from native.Bits use bit_xor
 from native.List use get_or, length
 from std.List use [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
 
 abbrev pub base64-encode64 {𝓁} : given.base64-encode64-given {𝓁, _}
 base64-encode64 = record {
-  groups = λ now. now.out.old ++ encode now.rest.now ≡ encode now.bytes.now;
+  groups = λ now. now.out ++ encode now.rest.now ≡ encode now.bytes.now;
   groups-measure = λ now. length now.rest;
 }
 
 abbrev pub base64-decode64 {𝓁} : given.base64-decode64-given {𝓁, _}
 base64-decode64 = record {
-  groups = λ now. decode_from now.limit now.out.old now.rest.now ≡ decode now.limit now.bytes.now;
+  groups = λ now. decode_from now.limit now.out now.rest.now ≡ decode now.limit now.bytes.now;
   groups-measure = λ now. length now.rest;
 }
 
@@ -43,7 +42,7 @@ messages-nonce_valid = record {
 
 abbrev pub messages-first_bare {𝓁} : given.messages-first_bare-given {𝓁, _}
 messages-first_bare = record {
-  loop-byte = λ now. escaped now.out.old now.byte-iterator ≡ escaped [ 110, 61 ] now.user.now;
+  loop-byte = λ now. escaped now.out now.byte-iterator ≡ escaped [ 110, 61 ] now.user.now;
 }
 
 abbrev pub messages-iterations {𝓁} : given.messages-iterations-given {𝓁, _}

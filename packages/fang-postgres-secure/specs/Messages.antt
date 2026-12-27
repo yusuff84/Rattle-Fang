@@ -1,3 +1,4 @@
+from Prim.Native.Nat use bit_xor
 from Rattle.core.specs.Numbers.Bits use big_endian
 from Rattle.core.specs.Sequences.Search use starts_with
 from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
@@ -6,8 +7,9 @@ from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
 use Rattle.fang_postgres_secure.types as types
 from RattleGenerated.Prelude use
     Bool, Err, List, Ok, Result, [], cond, drop, eqb, false, length, ltb, take, true, ℕ,
-    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌||◌, ◌∷◌
+    ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌||◌, ◌∷◌
 from RattleOwnership.References use RefValue
+from native.List use get_or
 
 abbrev pub Bytes : Type 0
 Bytes = List ℕ
@@ -24,10 +26,11 @@ printable least (b ∷ rest) = cond (ltb b least || ltb 126 b) false (printable 
 abbrev pub sized : ℕ → Bytes → Bool
 sized most bytes = ltb 0 (length bytes) && ltb (length bytes) (most + 1)
 
-abbrev pub credentials : Bytes → Bytes → Bool
+abbrev pub credentials : Bytes → Bytes → Result Unit Error
 credentials user password =
-    sized types.messages-MAX_USER user && sized types.messages-MAX_PASSWORD password
-    && printable 33 user && printable 32 password
+    cond (sized types.messages-MAX_USER user && sized types.messages-MAX_PASSWORD password
+            && printable 33 user && printable 32 password)
+        (Ok tt) (Err Error.InvalidInput)
 
 abbrev pub nonce_bytes : Bytes → Bool
 nonce_bytes [] = true
@@ -125,3 +128,8 @@ abbrev pub verifier : Bytes → Result Bytes Error
 verifier bytes =
     cond (ltb types.messages-MAX_CHALLENGE (length bytes)) (Err Error.Limit)
         (cond (begins bytes [ b'v', 61 ]) (decode 32 (drop 2 bytes)) (Err Error.AuthenticationFailed))
+
+-- Each byte of the proof is the client key's, xor the signature's.
+abbrev pub Masked : Bytes → Bytes → Bytes → Type 0
+Masked key signature proof =
+    (i : ℕ) → i < 32 → get_or proof i 0 ≡ bit_xor (get_or key i 0) (get_or signature i 0)

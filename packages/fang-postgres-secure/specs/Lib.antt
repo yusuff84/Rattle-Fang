@@ -4,6 +4,6 @@ pub mod Exchange
 
 pub from Rattle.fang_postgres_secure.specs.Base64 use decode, digit, encode, symbol
 pub from Rattle.fang_postgres_secure.specs.Messages use
-    attribute, auth_message, challenge, credentials, final_bare, final_message, first_bare, initial_payload,
+    Masked, attribute, auth_message, challenge, credentials, final_bare, final_message, first_bare, initial_payload,
     iterations, nonce_valid, printable, value_length, verifier
 pub from Rattle.fang_postgres_secure.specs.Exchange use Answers, next_stage

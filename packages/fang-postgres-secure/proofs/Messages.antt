@@ -5,14 +5,14 @@ from Rattle.core.specs.Traits.Cmp use is_eq, nat_cmp
 from Rattle.fang_postgres_secure.crate.proofs.Base64 use accepted_text_is_canonical
 from Rattle.fang_postgres_secure.specs.Base64 use decode, encode
 from Rattle.fang_postgres_secure.specs.Messages use
-    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, iterations, nonce_valid
+    Challenge, Slice, attribute, begins, challenge, count_from, escape, escaped, first_bare, fresh, iterations, nonce_valid, value_length
 from RattleGenerated.Prelude use Err, Ok, Result
 from Rattle.fang_postgres.types use Error
 from native.Bool use ltb
-from native.List use drop, length, length-drop, take, take-append-drop
-from std.Bool use cond, true
+from native.List use drop, length, length-drop, length-eq-zero_iff, take, take-append-drop
+from std.Bool use Bool, cond, false, true
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
-from std.Path use refl, ◌≡◌
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
 
 -- "biws" says that there is no channel binding.
 pub no_channel_binding : encode (110 ∷ 44 ∷ 44 ∷ []) ≡ 98 ∷ 105 ∷ 119 ∷ 115 ∷ []
@@ -59,7 +59,7 @@ attribute_is_its_bytes : (name bytes : List ℕ) (value rest : Slice)
     → attribute name bytes ≡ Ok (value, rest)
     → bytes ≡ name ++ (value.now ++ rest.now)
 attribute_is_its_bytes name bytes value rest is =
-    grind (begins_with_it bytes name, take-append-drop (length value.now) (drop (length name) bytes))
+    grind (begins_with_it bytes name, take-append-drop (value_length (drop (length name) bytes)) (drop (length name) bytes))
 
 count_is_in_range : (n : ℕ) (text : List ℕ) (count : ℕ)
     → n ≤ 200000 → count_from n text ≡ Ok count → (4096 ≤ count) × (count ≤ 200000)
@@ -90,13 +90,49 @@ pub record Accepted (client bytes : List ℕ) (it : Challenge) : Type 0 where
   pub strictly : 0 < length more
   pub salted : (8 ≤ length it.salt) × (length it.salt ≤ 64)
 
+passed : {A : Type 0} (test : Bool) (value last : A)
+    → cond test (Ok value) (Err Error.AuthenticationFailed) ≡ Ok last
+    → (test ≡ true) × (value ≡ last)
+passed true value last is = grind
+passed false value last is = absurd (grind only is)
+
+from_parts : (client bytes : List ℕ) (nonce salt_text count_text : Slice × Slice) (salt : List ℕ) (it : Challenge)
+    → attribute (114 ∷ 61 ∷ []) bytes ≡ Ok nonce
+    → attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now ≡ Ok salt_text
+    → decode 64 salt_text.0.now ≡ Ok salt
+    → attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now ≡ Ok count_text
+    → iterations count_text.0.now ≡ Ok it.iterations
+    → (nonce.0.now ≡ it.nonce.now) × (salt ≡ it.salt)
+    → (count_text.1.now ≡ []) × (fresh client nonce.0.now salt ≡ true)
+    → Accepted client bytes it
+from_parts client bytes nonce salt_text count_text salt it is_nonce is_salt decoded is_count counted (same, kept) (ends, new) =
+    let canonical = accepted_text_is_canonical 64 salt_text.0.now salt decoded in
+    let continues = begins_with_it nonce.0.now client (grind only new) in
+    record {
+      count = count_text.0.now;
+      spells = grind only (attribute_is_its_bytes _ bytes nonce.0 nonce.1 is_nonce,
+        attribute_is_its_bytes _ nonce.1.now salt_text.0 salt_text.1 is_salt,
+        attribute_is_its_bytes _ salt_text.1.now count_text.0 count_text.1 is_count,
+        canonical, same, kept, ends, append-nil);
+      counts = counted;
+      in_range = count_is_in_range 0 count_text.0.now it.iterations omega (grind only counted);
+      is_nonce = grind only (new, same);
+      more = drop (length client) nonce.0.now;
+      goes_on = grind only (continues, same);
+      strictly = grind only (new, length-drop);
+      salted = grind only (new, kept, canonical);
+    }
+
 pub accepted_challenge : (client bytes : List ℕ) (it : Challenge)
     → challenge client bytes ≡ Ok it → Accepted client bytes it
 accepted_challenge client bytes it is =
-    let within = passed_length (length bytes) _ _ is in
-    let (nonce, is_nonce, is) = found (attribute (114 ∷ 61 ∷ []) bytes) _ _ within in
-    let (salt_text, is_salt_text, is) = found (attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now) _ _ is in
-    let (salt, is_salt, is) = found (decode 64 salt_text.0.now) _ _ is in
-    let (count_text, is_count_text, is) = found (attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now) _ _ is in
-    let (count, is_count, is) = found (iterations count_text.0.now) _ _ is in
-    ?accepted
+    let (nonce, is_nonce, after_nonce) = found (attribute (114 ∷ 61 ∷ []) bytes) _ _ (passed_length (length bytes) _ _ is) in
+    let (salt_text, is_salt_text, after_salt_text) = found (attribute (44 ∷ 115 ∷ 61 ∷ []) nonce.1.now) _ _ after_nonce in
+    let (salt, is_salt, after_salt) = found (decode 64 salt_text.0.now) _ _ after_salt_text in
+    let (count_text, is_count_text, after_count_text) = found (attribute (44 ∷ 105 ∷ 61 ∷ []) salt_text.1.now) _ _ after_salt in
+    let (count, is_count, after_count) = found (iterations count_text.0.now) _ _ after_count_text in
+    let (fits, same) = passed _ _ _ after_count in
+    from_parts client bytes nonce salt_text count_text salt it is_nonce is_salt_text is_salt is_count_text
+        (is_count ∙ ap (λ c. Ok c.iterations) same)
+        (ap (λ c. c.nonce.now) same, ap (λ c. c.salt) same)
+        (grind only (fits, length-eq-zero_iff), grind only fits)

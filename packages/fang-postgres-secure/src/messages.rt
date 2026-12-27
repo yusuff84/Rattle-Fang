@@ -26,10 +26,7 @@ fn printable(bytes: &[u8], least: u8) -> bool
 
 #[total]
 pub(crate) fn validate_credentials(user: &str, password: &[u8]) -> Result<(), Error>
-    ensures {
-        result ≡ cond (specs.credentials user.now password.now)
-            (Ok tt) (Err Rattle.fang_postgres.types.Error.InvalidInput)
-    }
+    ensures { result ≡ specs.credentials user.now password.now }
 {
     let user = user.as_bytes();
     if user.is_empty() || user.len() > MAX_USER || password.is_empty() || password.len() > MAX_PASSWORD {
@@ -158,12 +155,20 @@ pub(crate) fn auth_message(first: &[u8], challenge: &[u8], last: &[u8]) -> Vec<u
     out
 }
 
+/// The server's signature.
+#[total]
+pub(crate) fn verifier(bytes: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { result ≡ specs.verifier bytes.now }
+{
+    if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
+    let Some(text) = bytes.strip_prefix(b"v=") else { return Err(Error::AuthenticationFailed); };
+    decode64(text, 32)
+}
+
 /// Turns the client key into the client proof, in place.
 #[total]
 pub(crate) fn mask(key: &mut [u8; 32], signature: &[u8; 32])
-    ensures {
-        (i : ℕ) → i < 32 → get_or key.new i 0 ≡ bit_xor (get_or key.old i 0) (get_or signature.now i 0)
-    }
+    ensures { specs.Masked key.old signature.now key.new }
 {
     for i in 0..32 {
         key[i] ^= signature[i];

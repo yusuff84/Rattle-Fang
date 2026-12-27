@@ -24,7 +24,8 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+          key: scratch-359-${{ github.run_id }}
+          restore-keys: scratch-359-
       - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - run: bash packages/fang-tls-openssl/ci/install-openssl.sh
       - name: Prove the library
@@ -35,3 +36,8 @@ jobs:
         if: always()
         working-directory: packages/fang-postgres-secure
         run: bazel test --color=no --override_module="rattle=$RATTLE_WORKSPACE" "--@fang_openssl_backend//:mode=system" --sandbox_default_allow_network=false --test_output=errors //:scram_test
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        if: always()
+        with:
+          path: ~/.cache/rattle-proofs
+          key: scratch-359-${{ github.run_id }}

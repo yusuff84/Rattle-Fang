@@ -27,7 +27,7 @@ decoded_is_encoded limit out (_ ∷ []) value is fits = absurd (grind only is)
 decoded_is_encoded limit out (_ ∷ _ ∷ []) value is fits = absurd (grind only is)
 decoded_is_encoded limit out (_ ∷ _ ∷ _ ∷ []) value is fits = absurd (grind only is)
 decoded_is_encoded limit out (p ∷ q ∷ r ∷ s ∷ rest) value is fits =
-    grind (λ next. decoded_is_encoded limit next rest value, digit_is_its_symbol, drop_left, append_assoc, length-append)
+    grind (λ (next : List ℕ). decoded_is_encoded limit next rest value, digit_is_its_symbol, drop_left, append_assoc, length-append)
 
 -- The text of a value is unique: any other spelling of it is refused.
 pub accepted_text_is_canonical : (limit : ℕ) (text value : List ℕ)

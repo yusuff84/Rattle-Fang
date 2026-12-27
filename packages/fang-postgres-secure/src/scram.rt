@@ -1,6 +1,6 @@
-use crate::base64::{decode64, encode64};
+use crate::base64::encode64;
 use crate::messages::{
-    MAX_CHALLENGE, auth_message, challenge, final_bare, first_bare, mask, nonce_valid, validate_credentials,
+    MAX_CHALLENGE, auth_message, challenge, final_bare, first_bare, mask, nonce_valid, validate_credentials, verifier,
 };
 use fang_postgres::{AuthResponse, Authenticator, Error};
 use fang_tls_openssl::{cleanse, constant_time_eq, hmac_sha256, pbkdf2_sha256, random_fill, sha256};
@@ -61,15 +61,6 @@ fn initial_payload(bare: &[u8]) -> Vec<u8>
     out.extend_from_bytes(b"n,,");
     out.extend_from_bytes(bare);
     out
-}
-
-#[total]
-fn verifier(bytes: &[u8]) -> Result<Vec<u8>, Error>
-    ensures { result ≡ specs.verifier bytes.now }
-{
-    if bytes.len() > MAX_CHALLENGE { return Err(Error::Limit); }
-    let Some(text) = bytes.strip_prefix(b"v=") else { return Err(Error::AuthenticationFailed); };
-    decode64(text, 32)
 }
 
 /// One SCRAM-SHA-256 exchange on an independently verified TLS transport.
