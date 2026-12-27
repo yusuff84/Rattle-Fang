@@ -73,8 +73,7 @@ INJECTIONS = {
         ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
         ("fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {", "WATCH_JOIN", "0"),
         ("fn leave_watch<W: Worker>(&self, worker: &mut W) {", "WATCH_LEAVE", "0"),
-        ("fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {",
-         "ADMISSION", "0"),
+        ("stream: TcpStream, peer: Option<SocketAddr>,\n        now: Instant) -> Lease {", "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
         ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
@@ -191,6 +190,9 @@ WORKER_ACCEPT = {
         "            listener.accept()\n"
         "        };",
 }
+
+# One call can take many reports. It shares the stage of the calls that take one.
+LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
@@ -1121,6 +1123,9 @@ def transform(root, sample_rate=16, capacity=16384):
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
+        if path == "src/readiness.rt":
+            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
+                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
