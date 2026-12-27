@@ -1,4 +1,4 @@
-"""Full load from a client that has no runtime: long, short and mixed connections. Arguments: binaries, repetitions, number of this runner."""
+"""Full load from a client that has no runtime. The connections start together, or staggered. Arguments: binaries, repetitions, number of this runner."""
 import json, os, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -6,12 +6,12 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 BINARIES, REPETITIONS, RUNNER = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "full", "help", "hbroad", "axum"]
-# The place, connections, requests per connection, whether every second new connection has one request only, whether each thread of the client has its own CPU.
-CELLS = [("split", 64, 64, 0, 1), ("split", 256, 64, 0, 1), ("split", 1024, 64, 0, 1), ("split", 256, 64, 1, 1), ("split", 64, 1, 0, 1), ("split", 256, 1, 0, 1)]
+PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "full", "broad", "axum"]
+# The place, connections, requests per connection and whether the load is staggered.
+CELLS = [("split", 64, 64, 1), ("split", 256, 64, 1), ("split", 256, 64, 0), ("split", 1024, 64, 1), ("one", 64, 64, 1), ("one", 256, 64, 1), ("one", 1024, 64, 1)]
 
 
-def storm(name, place, clients, batch, total, mixed, pinned):
+def storm(name, place, clients, batch, total, staggered):
     """The same steps as in gap_common.measure, with the client in C."""
     server_cpus, client_cpus = PLACES[place]
     with tempfile.TemporaryFile("w+") as out:
@@ -28,7 +28,7 @@ def storm(name, place, clients, batch, total, mixed, pinned):
             port = line.split()[1]
 
             def run(requests):
-                command = ["taskset", "-c", client_cpus, f"{BINARIES}/storm", port, str(clients), str(batch), str(requests), str(len(client_cpus.split(","))), str(mixed), str(pinned)]
+                command = ["taskset", "-c", client_cpus, f"{BINARIES}/storm", port, str(clients), str(batch), str(requests), str(len(client_cpus.split(","))), "0", "1", str(staggered)]
                 before = os.times()
                 done = subprocess.run(command, check=True, capture_output=True, text=True)
                 after = os.times()
@@ -49,8 +49,8 @@ def storm(name, place, clients, batch, total, mixed, pinned):
 
 
 for repetition in range(REPETITIONS):
-    for number, (place, clients, batch, mixed, pinned) in enumerate(CELLS):
-        label = f"{place}-{'mixed' if mixed else 'plain'}-{'pinned' if pinned else 'free'}"
+    for number, (place, clients, batch, staggered) in enumerate(CELLS):
+        label = f"{place}-{'staggered' if staggered else 'together'}"
         for name in g.balanced(NAMES, RUNNER * REPETITIONS + repetition + number):
-            row = storm(name, place, clients, batch, 49152 if batch == 1 else 196608, mixed, pinned)
+            row = storm(name, place, clients, batch, 262144 if clients < 1024 else 393216, staggered)
             print(json.dumps(dict(kind="free", server=name, place=label, clients=clients, batch=batch, share=0, repetition=repetition, **row)), flush=True)

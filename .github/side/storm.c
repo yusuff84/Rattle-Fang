@@ -1,6 +1,8 @@
 /* A closed loop of connections without a runtime between the socket and the clock. Each thread waits in epoll for its own connections.
  * A latency begins before the connect of a new connection, or before the request on one that is open, and ends when the whole response has arrived.
- * Arguments: port, connections, requests per connection, requests, threads, whether every second connection has one request only, whether each thread has its own CPU. */
+ * Arguments: port, connections, requests per connection, requests, threads, whether every second connection has one request only, whether each thread has its own CPU,
+ * whether the load is staggered. Connections that start together also end together if the server is fair, so all of them reconnect at the same time. In a staggered
+ * load the first connections have different lengths, which spreads the later ones evenly. The requests of the first connections are not measured then. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -15,8 +17,8 @@
 #include <time.h>
 #include <unistd.h>
 
-struct connection { int wire, batch, left, used; long long start, sent; char data[512]; };
-struct worker { pthread_t thread; int number, count, batch, mixed, pinned; long total, done, dials, firsts, keeps; long long *latency, *dial, *answer, *first, *kept; long long begin, end; };
+struct connection { int wire, batch, left, used, early; long long start, sent; char data[512]; };
+struct worker { pthread_t thread; int number, count, batch, mixed, pinned, staggered; long total, all, done, dials, firsts, keeps; long long *latency, *dial, *answer, *first, *kept; long long begin, end; };
 
 static struct sockaddr_in address;
 static pthread_barrier_t barrier;
@@ -78,7 +80,7 @@ static void *work(void *data) {
     pthread_barrier_wait(&barrier);
     w->begin = now();
     long started = 0;
-    for (int i = 0; i < w->count && started < w->total; i++, open++) { all[i].batch = kind(w, i); started += all[i].batch; dial(w, poll, &all[i]); }
+    for (int i = 0; i < w->count && started < w->total; i++, open++) { all[i].batch = w->staggered ? 1 + (int)((long)i * w->batch / w->count) : kind(w, i); all[i].early = w->staggered; started += all[i].batch; dial(w, poll, &all[i]); }
     while (open) {
         int ready = epoll_wait(poll, events, 64, 10000);
         if (ready < 0 && errno == EINTR) continue;
@@ -95,11 +97,15 @@ static void *work(void *data) {
             }
             long long time = now();
             if (memcmp(c->data, "HTTP/1.1 200 ", 13)) { fprintf(stderr, "bad status\n"); exit(1); }
-            if (c->left == c->batch) w->first[w->firsts++] = time - c->start; else w->kept[w->keeps++] = time - c->start;
-            w->latency[w->done] = time - c->start;
-            w->answer[w->done++] = time - c->sent;
+            w->all++;
+            if (!c->early) {
+                if (c->left == c->batch) w->first[w->firsts++] = time - c->start; else w->kept[w->keeps++] = time - c->start;
+                w->latency[w->done] = time - c->start;
+                w->answer[w->done++] = time - c->sent;
+            }
             if (--c->left) { c->start = now(); ask(c); continue; }
             close(c->wire);
+            c->early = 0;
             if (started < w->total) { c->batch = kind(w, w->dials); started += c->batch; dial(w, poll, c); } else open--;
         }
     }
@@ -116,7 +122,7 @@ static int order(const void *a, const void *b) { long long x = *(const long long
 static double at(const long long *values, long count, double part) { long i = (long)(count * part); return count ? values[i < count ? i : count - 1] / 1e6 : 0; }
 
 int main(int count, char **arguments) {
-    if (count != 8) return 2;
+    if (count != 9) return 2;
     address = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(atoi(arguments[1])), .sin_addr = {htonl(INADDR_LOOPBACK)}};
     int connections = atoi(arguments[2]), batch = atoi(arguments[3]), threads = atoi(arguments[5]);
     long total = atol(arguments[4]);
@@ -129,6 +135,7 @@ int main(int count, char **arguments) {
         w->batch = batch;
         w->mixed = atoi(arguments[6]);
         w->pinned = atoi(arguments[7]);
+        w->staggered = atoi(arguments[8]);
         w->total = total / threads / batch * batch;
         w->latency = room(w->total + batch);
         w->answer = room(w->total + batch);
@@ -137,11 +144,11 @@ int main(int count, char **arguments) {
         w->dial = room(w->total + batch);
         if (pthread_create(&w->thread, NULL, work, w)) fail("pthread_create");
     }
-    long done = 0, dials = 0, firsts = 0, keeps = 0;
+    long all = 0, done = 0, dials = 0, firsts = 0, keeps = 0;
     long long begin = 0, end = 0;
     for (int i = 0; i < threads; i++) {
         pthread_join(workers[i].thread, NULL);
-        done += workers[i].done; dials += workers[i].dials; firsts += workers[i].firsts; keeps += workers[i].keeps;
+        all += workers[i].all; done += workers[i].done; dials += workers[i].dials; firsts += workers[i].firsts; keeps += workers[i].keeps;
         if (!i || workers[i].begin < begin) begin = workers[i].begin;
         if (workers[i].end > end) end = workers[i].end;
     }
@@ -159,7 +166,7 @@ int main(int count, char **arguments) {
     qsort(first, firsts, sizeof *first, order); qsort(kept, keeps, sizeof *kept, order);
     printf("{\"errors\": 0, \"requests\": %ld, \"connections\": %ld, \"seconds\": %.6f, \"rps\": %.0f, \"p50_ms\": %.6f, \"p90_ms\": %.6f, \"p99_ms\": %.6f, \"p99.9_ms\": %.6f, \"max_ms\": %.6f, "
            "\"answer_ms\": [%.6f, %.6f, %.6f, %.6f], \"dial_ms\": [%.6f, %.6f, %.6f, %.6f], \"first_ms\": [%.6f, %.6f, %.6f, %.6f], \"kept_ms\": [%.6f, %.6f, %.6f, %.6f]}\n",
-           done, dials, (end - begin) / 1e9, done / ((end - begin) / 1e9), at(latency, done, 0.5), at(latency, done, 0.9), at(latency, done, 0.99), at(latency, done, 0.999), at(latency, done, 1),
+           all, dials, (end - begin) / 1e9, all / ((end - begin) / 1e9), at(latency, done, 0.5), at(latency, done, 0.9), at(latency, done, 0.99), at(latency, done, 0.999), at(latency, done, 1),
            at(answer, done, 0.5), at(answer, done, 0.9), at(answer, done, 0.99), at(answer, done, 0.999), at(dial_, dials, 0.5), at(dial_, dials, 0.9), at(dial_, dials, 0.99), at(dial_, dials, 0.999),
            at(first, firsts, 0.5), at(first, firsts, 0.9), at(first, firsts, 0.99), at(first, firsts, 0.999), at(kept, keeps, 0.5), at(kept, keeps, 0.9), at(kept, keeps, 0.99), at(kept, keeps, 0.999));
     return 0;
