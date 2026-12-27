@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
+/// While no new connections come, a worker looks for them only at the end of so many turns.
+const MOST_TURNS: u32 = 8;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. No slot has this index, so `claim` finds nothing.
@@ -302,6 +304,18 @@ impl Crew for Pool<'_> {
     }
 }
 
+/// When a worker looks for new connections to put in line: at the end of each turn while some come, and
+/// less and less often while none do.
+struct Lookout {
+    /// How many turns have ended since the last look, and how many have to.
+    turns: u32,
+    pause: u32,
+}
+
+impl Lookout {
+    fn new() -> Self { Self { turns: 0, pause: 1 } }
+}
+
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
         max_requests: usize) -> io::Result<Self> {
@@ -422,15 +436,30 @@ impl<'a> Pool<'a> {
 
     /// Put the new connections in line behind what is ready. Otherwise requests that come later on
     /// open connections would overtake them. If this takes longer than a turn, the rest follows
-    /// after the next one.
-    fn queue_arrivals(&self, start: Instant, turn: Duration) {
+    /// after the next one. Returns whether there were any.
+    fn queue_arrivals(&self, start: Instant, turn: Duration) -> bool {
         self.has_followups.store(false, Ordering::Relaxed);
-        for _ in 0..self.count_arrivals().unwrap_or(0) {
-            let Some(lease) = self.arrive() else { return };
+        let count = self.count_arrivals().unwrap_or(0);
+        for _ in 0..count {
+            let Some(lease) = self.arrive() else { break };
             let is_over = lease.connection.since.duration_since(start) >= turn;
             self.park(lease);
-            if is_over { return self.has_followups.store(true, Ordering::Relaxed); }
+            if is_over {
+                self.has_followups.store(true, Ordering::Relaxed);
+                break;
+            }
         }
+        count != 0
+    }
+
+    /// A turn of this worker has ended. The report of the listener has its own place in line, but if
+    /// several connections come before a worker takes it, the later ones have none.
+    fn end_turn(&self, now: Instant, turn: Duration, lookout: &mut Lookout) {
+        lookout.turns = lookout.turns.saturating_add(1);
+        if lookout.turns < lookout.pause || !self.has_followups.load(Ordering::Relaxed) { return; }
+        let has_found = self.queue_arrivals(now, turn);
+        lookout.turns = 0;
+        lookout.pause = if has_found { 1 } else { MOST_TURNS.min(2 * lookout.pause) };
     }
 
     /// The length of the listen queue, if the workers accept and the kernel tells it.
@@ -579,6 +608,7 @@ impl<'a> Pool<'a> {
     fn work_as<W: Worker>(&self, worker: &mut W, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
         let mut start = Instant::try_now().ok();
+        let mut lookout = Lookout::new();
         while self.step_as(worker, &mut input) {
             let mut now = Instant::try_now().ok();
             let is_over = match (start, now) {
@@ -586,9 +616,7 @@ impl<'a> Pool<'a> {
                 _ => true,
             };
             if is_over {
-                if let (true, Some(now)) = (self.has_followups.load(Ordering::Relaxed), now) {
-                    self.queue_arrivals(now, Duration::from_micros(TURN_MICROS));
-                }
+                if let Some(now) = now { self.end_turn(now, Duration::from_micros(TURN_MICROS), &mut lookout); }
                 // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
                 if self.is_crowded(spare) { thread::yield_now(); }
                 now = Instant::try_now().ok();
