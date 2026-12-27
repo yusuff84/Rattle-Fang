@@ -667,7 +667,7 @@ fn new_connections_wait_in_the_order_of_their_arrival() {
         open[0].write_all(FIRST_REQUEST).unwrap();
         let new = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         await_arrivals(&pool, 2);
-        pool.queue_arrivals(Instant::now(), long_turn());
+        assert!(pool.queue_arrivals(Instant::now(), long_turn()));
         assert!(waits(&pool, 0));
         open[1].write_all(FIRST_REQUEST).unwrap();
         let mut order = Vec::new();
@@ -736,11 +736,37 @@ fn a_worker_accepts_waiting_connections_for_one_turn() {
     let _new = [dial(&listener, b""), dial(&listener, b""), dial(&listener, b"")];
     await_arrivals(&pool, 3);
     for (turn, left) in [(Duration::ZERO, 2), (long_turn(), 0)] {
-        pool.queue_arrivals(Instant::now(), turn);
+        assert!(pool.queue_arrivals(Instant::now(), turn));
         assert_eq!(pool.count_arrivals(), Some(left));
         // The next turn goes on with the others, even if no request comes on an open connection.
         assert_eq!(pool.has_followups.load(Ordering::Relaxed), left != 0);
     }
+}
+
+#[test]
+fn a_worker_looks_for_new_connections_less_often_while_none_come() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+    let mut lookout = Lookout::new();
+    // After how many turns it looks again.
+    let mut turns = || {
+        // Without requests on open connections the report of the listener is enough.
+        for _ in 0..MOST_TURNS { pool.end_turn(Instant::now(), long_turn(), &mut lookout); }
+        lookout.turns = 0;
+        pool.has_followups.store(true, Ordering::Relaxed);
+        let mut count = 0;
+        while pool.has_followups.load(Ordering::Relaxed) {
+            pool.end_turn(Instant::now(), long_turn(), &mut lookout);
+            count += 1;
+        }
+        count
+    };
+    for expected in [1, 2, 4, 8, 8] { assert_eq!(turns(), expected); }
+    let _new = dial(&listener, b"");
+    await_arrivals(&pool, 1);
+    for expected in [8, 1, 2] { assert_eq!(turns(), expected); }
+    assert_eq!(pool.count_arrivals(), Some(0));
 }
 
 #[test]
