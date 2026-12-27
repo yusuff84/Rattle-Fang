@@ -240,26 +240,35 @@ impl<'a> Pool<'a> {
         Ok(())
     }
 
-    /// Accept the connections that have arrived into free slots. Their requests then wait for
-    /// a worker like every other one. What a worker cannot accept is left to the acceptor,
-    /// which looks about every 10 ms: a connection to refuse, or a failure.
-    fn arrive(&self) {
+    /// Accept the connections that have arrived into free slots. The worker serves the first one
+    /// at once: it has waited for its turn already. The requests of the others wait for a worker
+    /// like every other one. What a worker cannot accept is left to the acceptor, which looks
+    /// about every 10 ms: a connection to refuse, or a failure.
+    fn arrive(&self) -> Option<Lease> {
         // Admission cannot end before the connections have their slots.
         let arrivals = self.arrivals.read().unwrap();
-        let Some(listener) = arrivals.as_ref() else { return };
+        let listener = arrivals.as_ref()?;
+        let mut first = None;
         for _ in 0..ARRIVALS {
-            if !self.may_continue() { return; }
+            if !self.may_continue() { return first; }
             let taken = self.take_slot();
-            let Some(place) = taken else { return };
+            let Some(place) = taken else { return first };
             let accepted = listener.accept();
             match (accepted, Instant::try_now()) {
-                (Ok((stream, peer)), Ok(now)) => self.occupy(place, stream, Some(peer), now),
+                (Ok((stream, peer)), Ok(now)) => {
+                    let lease = self.occupy(place, stream, Some(peer), now);
+                    if first.is_none() { first = Some(lease); } else { self.park(lease); }
+                }
                 (Err(error), _) if retry_accept(&error) => self.leave_slot(place),
-                _ => return self.leave_slot(place),
+                _ => {
+                    self.leave_slot(place);
+                    return first;
+                }
             }
         }
         // Several arrivals can share a report, so the rest needs another one.
         let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER);
+        first
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -400,7 +409,10 @@ impl<'a> Pool<'a> {
     fn step_in(&self, worker: &mut Worker, input: &mut Input) -> bool {
         match self.next_report(worker) {
             Ok(Some(BELL)) => return false,
-            Ok(Some(LISTENER)) => self.arrive(),
+            Ok(Some(LISTENER)) => {
+                let arrived = self.arrive();
+                if let Some(lease) = arrived { self.serve(lease, input, worker); }
+            }
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -487,20 +499,21 @@ impl<'a> Pool<'a> {
     pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
         let taken = self.take_slot();
         let Some(place) = taken else { return };
-        self.occupy(place, stream, peer, now);
+        let lease = self.occupy(place, stream, peer, now);
+        self.park(lease);
     }
 
-    /// Put a new connection into the slot, where it waits for its first request.
-    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {
+    /// Give a new connection its slot.
+    fn occupy(&self, (index, evicted): (usize, Option<Linger>), stream: TcpStream, peer: Option<SocketAddr>, now: Instant) -> Lease {
         // Closing with unread bytes would reset the response.
         if let Some(mut linger) = evicted { let _ = linger.discard(); }
         let turn = self.slots[index].lock().unwrap().turn;
-        self.park(Lease {
+        Lease {
             index,
             turn,
             connection: Connection { stream, peer, since: now, served: 0, registered: false, ended: false, drained: false,
                 session: None, deferred: None },
-        });
+        }
     }
 
     /// A free slot, and the answered connection that gives way to its new owner.
@@ -552,7 +565,7 @@ impl<'a> Pool<'a> {
             let missed = mem::replace(&mut slot.missed, false);
             let is_http = connection.session.is_none();
             // The registration is still good, and nothing has come that nobody has seen.
-            if is_http && connection.drained && !missed {
+            if is_http && connection.registered && connection.drained && !missed {
                 self.expect(&connection);
                 slot.parked = Some(connection);
                 return;
@@ -624,10 +637,14 @@ impl<'a> Pool<'a> {
                 Next::Close => { lease.connection.served = served + 1; return self.release(lease); }
                 Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
                 Next::Upgrade(head, handler) => {
+                    if !self.enroll(&mut lease) { return self.release(lease); }
                     lease.connection.served = served + 1;
                     return self.upgrade(lease, input, head, handler, worker);
                 }
-                Next::Deferred(reply) => return self.suspend(lease, input, reply),
+                Next::Deferred(reply) => {
+                    if !self.enroll(&mut lease) { return self.release(lease); }
+                    return self.suspend(lease, input, reply);
+                }
             }
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
@@ -647,6 +664,15 @@ impl<'a> Pool<'a> {
             }
         }
         self.finish(lease);
+    }
+
+    /// Register a connection that has not waited in its slot yet. A deferred response and a
+    /// session change the registration.
+    fn enroll(&self, lease: &mut Lease) -> bool {
+        if lease.connection.registered { return true; }
+        let Some(token) = identity::pack(lease.index, lease.turn, false) else { return false };
+        lease.connection.registered = self.readiness.add_silent(lease.connection.stream.as_raw_fd(), token).is_ok();
+        lease.connection.registered
     }
 
     /// Keep the connection, unread bounded receive-buffer suffix, and owned
