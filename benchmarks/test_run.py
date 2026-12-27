@@ -591,6 +591,13 @@ class LatencyTests(unittest.TestCase):
                 text = adaptive_summary(dict(status="passed", samples=[row], metadata=dict(fang_commit="test", cpu_model="test")))
                 self.assertIn(f"| 1,000 | 1.00 | 1,000 | 1.00 | {shown} | 500.00 |", text)
 
+    def test_client_cpu_below_the_resolution_is_unavailable(self):
+        for seconds, cost in ((None, None), (0, None), (-0.1, None), (0.25, 250.0)):
+            row = latency_row("fang", 1)
+            row["measurement"]["client_cpu"]["seconds"] = seconds
+            with self.subTest(seconds=seconds):
+                self.assertEqual(latency_metrics(row)["client_cpu_us_per_request"], cost)
+
     def test_connection_tracking_reports_unreadable_counters(self):
         with tempfile.TemporaryDirectory() as temp:
             (Path(temp) / "nf_conntrack_count").write_text("12\n")
@@ -702,8 +709,9 @@ print(measured)
 
 
 class ClientResultTests(unittest.TestCase):
-    def check(self, raw, expected=4, mixed=False, rated=False):
-        check_client_result(raw, expected, mixed=mixed, rated=rated)
+    def check(self, raw, clients=1, per_client=4, batch=4, mixed=False, rated=False):
+        connections = rated_connections(clients, per_client, batch) if rated else clients * -(-per_client // batch)
+        check_client_result(raw, clients, per_client, batch, connections, mixed=mixed, rated=rated)
 
     def test_complete_and_failed_results_are_well_formed(self):
         self.check(client_raw())
@@ -711,8 +719,8 @@ class ClientResultTests(unittest.TestCase):
         self.check(client_raw(latency_ns=[], errors=["refused"], connections=0))
         self.check(client_raw(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000, 1000]), mixed=True)
         self.check(client_raw(latency_ns=[], errors=["refused"], connections=0), mixed=True)
-        parts = dict(blocked_ns=[0, 1000, 0, 0], late_ns=[1000, 1000, 0, 0], dial_ns=[0, 1000, 0, 0])
-        self.check(client_raw(**parts), rated=True)  # The parts can make up the whole latency.
+        parts = dict(blocked_ns=[0, 1000, 0, 0], late_ns=[999, 1000, 0, 0], dial_ns=[1, 1000, 1, 1])
+        self.check(client_raw(connections=4, **parts), batch=1, rated=True)  # The parts can make up the whole latency.
         self.check(client_raw(latency_ns=[], errors=["refused"], connections=0), rated=True)
 
     def test_malformed_results_are_rejected(self):
@@ -732,8 +740,50 @@ class ClientResultTests(unittest.TestCase):
             for value in values:
                 with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
                     self.check(client_raw(**{name: value}))
-        with self.assertRaisesRegex(ValueError, "4 latencies for 3 requests"):
-            self.check(client_raw(), expected=3)
+
+    def test_counts_must_fit_the_workload(self):
+        def raw(successes, errors, connections):
+            return client_raw(latency_ns=[1000] * successes, errors=["reset"] * errors, connections=connections)
+
+        # Two clients with five requests each and up to two on a connection: six connections if all succeed.
+        for successes, errors, connections in ((10, 0, 6), (9, 1, 6), (9, 1, 5), (5, 1, 3), (5, 1, 4), (0, 2, 0), (0, 2, 2), (8, 2, 4)):
+            with self.subTest(successes=successes, errors=errors, connections=connections):
+                self.check(raw(successes, errors, connections), clients=2, per_client=5, batch=2)
+        for successes, errors, connections in ((11, 0, 6), (9, 0, 6), (10, 1, 6), (4, 1, 3), (9, 2, 6), (0, 3, 0),
+                                               (10, 0, 4), (10, 0, 7), (9, 1, 4), (9, 1, 7), (0, 2, 3), (1, 2, 4)):
+            with self.subTest(successes=successes, errors=errors, connections=connections), self.assertRaises(ValueError):
+                self.check(raw(successes, errors, connections), clients=2, per_client=5, batch=2)
+
+    def test_mixed_requests_must_alternate(self):
+        def check(fast, waiting, errors, clients):
+            self.check(client_raw(latency_ns=[1000] * (fast + waiting), fast_latency_ns=[1000] * fast,
+                                  wait_latency_ns=[1000] * waiting, errors=["reset"] * errors, connections=clients),
+                       clients=clients, mixed=True)
+
+        for fast, waiting, errors, clients in ((2, 2, 0, 1), (2, 1, 1, 1), (4, 2, 2, 3), (1, 2, 3, 3)):
+            with self.subTest(fast=fast, waiting=waiting, clients=clients):
+                check(fast, waiting, errors, clients)
+        for fast, waiting, errors, clients in ((3, 1, 0, 1), (1, 2, 1, 1), (3, 0, 3, 3), (0, 3, 3, 3)):
+            with self.subTest(fast=fast, waiting=waiting, clients=clients), self.assertRaisesRegex(ValueError, "waiting requests"):
+                check(fast, waiting, errors, clients)
+
+    def test_timed_connects_must_match_the_connections(self):
+        def check(dials, batch, connections):
+            self.check(client_raw(connections=connections, blocked_ns=[0] * 4, late_ns=[0] * 4, dial_ns=dials),
+                       batch=batch, rated=True)
+
+        check([0] * 4, 4, 1)
+        check([0, 0, 5, 0], 2, 2)  # The first connection is open before the schedule starts.
+        check([5] * 4, 1, 4)
+        for dials, batch, connections in (([5, 0, 0, 0], 4, 1), ([0] * 4, 2, 2), ([0, 5, 5, 5], 1, 4)):
+            with self.subTest(dials=dials, batch=batch), self.assertRaisesRegex(ValueError, "timed connects"):
+                check(dials, batch, connections)
+
+    def test_a_heartbeat_error_needs_a_text(self):
+        self.check(client_raw(heartbeat_error="broken timer"))
+        for value in (None, "", 1, False):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "heartbeat_error"):
+                self.check(client_raw(heartbeat_error=value))
 
     def test_mixed_latencies_must_be_those_of_all_requests(self):
         for change in ({}, dict(fast_latency_ns=[1000, 2000]), dict(fast_latency_ns=[1000, 2000], wait_latency_ns=[3000]),
@@ -857,8 +907,10 @@ class RateTests(unittest.TestCase):
                 raw = dict(latency_ns=[1000] * count * workers, errors=[], elapsed_ns=1000000, connections=workers * -(-count // batch))
                 if "-rate" in command:
                     # 2.1 CPUs are 70% of three, but more than two.
+                    connections = rated_connections(workers, count, batch)
                     raw = dict(rate_raw(count=count * workers, cpu=0.7, client_cpus=3, rate=options["rate"]), errors=[],
-                               connections=rated_connections(workers, count, batch))
+                               connections=connections)
+                    raw["dial_ns"][:connections - workers] = [500] * (connections - workers)
                 json.dump(raw, stdout)
                 return Mock(returncode=0)
 
@@ -963,6 +1015,7 @@ class RateTests(unittest.TestCase):
                                      # The generator must not hide the failure behind a clean exit.
                                      ({"heartbeat_error": "broken timer"}, 0, "failed")):
             raw = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4), **change)
+            raw["dial_ns"][6] = 500  # The second worker reconnects once.
             with self.subTest(change=change, code=code), tempfile.TemporaryDirectory() as temp, \
                     patch("run.tcp_snapshot"), patch("run.context_switches"), \
                     patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
@@ -974,6 +1027,17 @@ class RateTests(unittest.TestCase):
             self.assertEqual((result["status"], result["successes"], result["errors"], result["unattempted"]), (status, 8, 0, 0))
             self.assertEqual(result.get("heartbeat_error"), change.get("heartbeat_error"))
             self.assertEqual("load" in result, status == "passed")
+
+    def test_a_partial_failure_keeps_its_counts(self):
+        raw = dict(latency_ns=[1000] * 5, elapsed_ns=8000, errors=["reset"], connections=2)
+        with tempfile.TemporaryDirectory() as temp:
+            client = Path(temp) / "client"
+            client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\nraise SystemExit(1)\n")
+            client.chmod(0o755)
+            result, _ = request_phase(str(client), 1, "plaintext", 2, 4, 4, Path(temp), "warmup", {})
+        self.assertEqual([result[name] for name in ("status", "successes", "errors", "unattempted", "connections")],
+                         ["failed", 5, 1, 2, 2])
+        self.assertIsNone(result["requests_per_second"])
 
     def test_a_sample_without_a_rate_has_no_heartbeat(self):
         for change, status in (({}, "passed"), ({"heartbeat_ns": 100000}, "failed"), ({"heartbeat_expirations": 1}, "failed"),

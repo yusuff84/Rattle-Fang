@@ -56,7 +56,8 @@ def pairs(places, rates=None):
             else:
                 options["fang_only"] = True
             if rates is not None:
-                options["rate"] = rates[placement, clients]
+                # The pinned client is older than the heartbeat of the current one.
+                options.update(rate=rates[placement, clients], client_heartbeat=False)
             arms = ("base", "control" if mode == "same-image" else "candidate")
             yield clients, rep, options, arms if rep % 2 else arms[::-1]
 
