@@ -657,15 +657,6 @@ fn constant_arrivals_do_not_postpone_deadlines() {
     }, || panic!("unexpected poll"), &pool, &stop, Duration::ZERO).unwrap();
 }
 
-/// Stops a server at the end of a test, even if an assertion fails.
-#[cfg(test)]
-struct StopOnDrop<'a>(&'a AtomicBool);
-
-#[cfg(test)]
-impl Drop for StopOnDrop<'_> {
-    fn drop(&mut self) { self.0.store(true, Ordering::Release); }
-}
-
 #[test]
 fn a_shared_listener_serves_connections_that_the_acceptor_never_gets() {
     use std::io::{Read, Write};
@@ -675,18 +666,19 @@ fn a_shared_listener_serves_connections_that_the_acceptor_never_gets() {
     let router = crate::RouterBuilder::new(&[]).build().unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    let mut wire = Vec::new();
     thread::scope(|scope| {
-        let _guard = StopOnDrop(&stop);
-        scope.spawn(|| concurrent_sharing(Some(listener), || Err(io::ErrorKind::WouldBlock.into()), pause, &config,
-            &router, &stop, ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO },
-            1, None).unwrap());
+        let served = scope.spawn(|| concurrent_sharing(Some(listener), || Err(io::ErrorKind::WouldBlock.into()), pause,
+            &config, &router, &stop, ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO },
+            1, None));
         let mut client = TcpStream::connect(address).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         client.write_all(b"GET / HTTP/1.0\r\n\r\n").unwrap();
+        let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
+        stop.store(true, Ordering::Release);
+        served.join().unwrap().unwrap();
     });
-    assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
 }
 
 #[test]
