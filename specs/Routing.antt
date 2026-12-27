@@ -1,5 +1,6 @@
 -- What a route pattern compiles to, which routes exclude each other, and the methods that `Allow` lists.
 from Prim.Native.Nat use suc, ℕ, ◌+◌
+from Rattle.core.specs.Sequences.Sort use Permᴰ
 from Rattle.core.specs.Text.Char use is_ascii_alphanumeric, is_ascii_digit
 from Rattle.core.specs.Traits.Cmp use Less, Ordering, is_eq, list_cmp, list_eq, nat_cmp
 from Rattle.fang.types use routing-Entry as Entry, routing-Origin as Origin, routing-pattern-Segment as Segment
@@ -153,6 +154,10 @@ conflicts (route ∷ later) entry = cond (same_route route.0 entry) true (confli
 abbrev pub unique : List (Entry × Origin) → Bool
 unique [] = true
 unique (route ∷ later) = not (conflicts later route.0) && unique later
+
+-- The same routes, each as often, in any order.
+abbrev pub Reorders : (before after : List (Entry × Origin)) → Type 0
+Reorders = Permᴰ
 
 -- A new route comes last, conflicts with none, and has the segments of its path.
 abbrev pub Adds : (method path : List ℕ) (literal : ℕ) (before after : List (Entry × Origin)) → Type 0

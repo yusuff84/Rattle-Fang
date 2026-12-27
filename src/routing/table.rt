@@ -7,9 +7,8 @@ use super::pattern::same_shape;
 use core::marker::Unconditional;
 use std::vec::Vec;
 
-ghost { from Rattle.core.specs.Sequences.Sort use Permᴰ };
 ghost { from Rattle.core.specs.Traits.Cmp use IsSorted };
-ghost { from Rattle.fang.specs.Routing use Answers, allow, by_method, conflicts, unique };
+ghost { from Rattle.fang.specs.Routing use Answers, Reorders, allow, by_method, conflicts, unique };
 
 type Registration = (Entry, Origin);
 
@@ -76,7 +75,7 @@ impl Table {
 
     /// The routes in the order of their methods.
     pub(super) fn into_sorted(self) -> Vec<Registration>
-        ensures moves { Permᴰ self.routes result }
+        ensures reorders { Reorders self.routes result }
         ensures sorted { IsSorted by_method result }
         ensures distinct { unique result ≡ true }
     {
