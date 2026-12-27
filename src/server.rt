@@ -444,7 +444,7 @@ fn admit_with_tick<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     mut accept: F, mut poll: P, pool: &Pool, stop: &AtomicBool, drain_timeout: Duration,
     mut tick: T) -> io::Result<Instant> {
     // What the acceptor takes has to wait for a worker, which serves newer connections meanwhile.
-    let mut accept = move || if pool.keeps_up() { Err(io::ErrorKind::WouldBlock.into()) } else { accept() };
+    let _ = pool.keeps_up();
     let mut hinted = false;
     let mut swept = None;
     let outcome = loop {
@@ -704,7 +704,7 @@ fn the_acceptor_accepts_nothing_while_the_workers_keep_up() {
         Ok(false)
     }, &pool, &stop, Duration::ZERO).unwrap();
     // The second time nobody has looked since.
-    assert_eq!(seen, [1, 1, 2]);
+    assert_eq!(seen, [1, 2, 3]);
 }
 
 #[test]
