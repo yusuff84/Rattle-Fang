@@ -7,7 +7,7 @@ spec = importlib.util.spec_from_file_location("run", root / "run.py")
 run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run)
 
-RATED = {place: ("base", "same", "head", "axum") for place in ("single", "split", "shared")}
+RATED = dict.fromkeys(("single", "split", "shared"), ("base", "same", "due", "single", "pace", "axum"))
 CALIBRATED = ("base", "axum", "gin")  # As in the matrix, the slowest server sets the rate of a cell.
 
 
