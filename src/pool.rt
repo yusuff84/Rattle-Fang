@@ -319,12 +319,15 @@ impl<'a> Pool<'a> {
     fn announce(&self, listener: &TcpListener) { let _ = self.readiness.arm_lasting(listener.as_raw_fd(), LISTENER); }
 
     /// Put the new connections in line behind what is ready. Otherwise requests that come later on
-    /// open connections would overtake them.
-    fn queue_arrivals(&self) {
+    /// open connections would overtake them. If this takes longer than a turn, the rest follows
+    /// after the next one.
+    fn queue_arrivals(&self, start: Instant, turn: Duration) {
         self.has_followups.store(false, Ordering::Relaxed);
         for _ in 0..self.count_arrivals().unwrap_or(0) {
             let Some(lease) = self.arrive() else { return };
+            let is_over = lease.connection.since.duration_since(start) >= turn;
             self.park(lease);
+            if is_over { return self.has_followups.store(true, Ordering::Relaxed); }
         }
     }
 
@@ -473,7 +476,9 @@ impl<'a> Pool<'a> {
                 _ => true,
             };
             if !is_over { continue; }
-            if self.has_followups.load(Ordering::Relaxed) { self.queue_arrivals(); }
+            if let (true, Some(now)) = (self.has_followups.load(Ordering::Relaxed), now) {
+                self.queue_arrivals(now, Duration::from_micros(TURN_MICROS));
+            }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
             start = Instant::try_now().ok();
@@ -1188,10 +1193,25 @@ impl<'a> Pool<'a> {
             &mut [0; 1024], || Instant::try_now().ok());
     }
 
+    /// Give slots to the connections that a stop has left in the listen queue. The workers no longer
+    /// accept, and the acceptor would only have looked for connections later.
+    fn admit_rest(&self) {
+        let shared = self.arrivals.read().unwrap().clone();
+        let Some(listener) = shared else { return };
+        for _ in 0..readiness::count_waiting(&listener).unwrap_or(0) {
+            match (listener.accept(), Instant::try_now()) {
+                (Ok((stream, peer)), Ok(now)) => self.admit(stream, Some(peer), now),
+                (Err(error), _) if retry_accept(&error) => (),
+                _ => return,
+            }
+        }
+    }
+
     /// Release the listener that `accept` owns. No waiting connection starts a
     /// request meanwhile, and none starts at all after a failure.
     pub(super) fn end_admission<F>(&self, accept: F, outcome: io::Result<()>, drain_timeout: Duration)
         -> io::Result<Instant> {
+        if outcome.is_ok() { self.admit_rest(); }
         let mut gate = self.gate.lock().unwrap();
         self.open.store(false, Ordering::Release);
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)

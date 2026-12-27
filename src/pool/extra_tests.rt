@@ -487,6 +487,7 @@ fn a_worker_serves_every_new_connection_at_its_turn() {
         drive(&pool, || waits(&pool, 2));
         // Both arrive before a worker looks, so they share a report.
         let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+        await_arrivals(&pool, 2);
         early.write_all(FIRST_REQUEST).unwrap();
         assert_eq!(ready(&pool), LISTENER);
         pool.serve_arrivals(long_turn(), &mut input());
@@ -601,6 +602,7 @@ fn a_worker_takes_new_connections_until_its_turn_ends() {
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(4, Service::Fixed, &config, &stop);
     let _clients = [dial(&listener, b""), dial(&listener, b""), dial(&listener, b""), dial(&listener, b"")];
+    await_arrivals(&pool, 4);
     for (turn, left) in [(Duration::ZERO, 3), (Duration::ZERO, 2), (long_turn(), 0)] {
         // Nothing else arrives, so the others need the report that the worker asks for.
         assert_eq!(ready(&pool), LISTENER);
@@ -617,6 +619,7 @@ fn a_request_that_waits_at_the_end_of_a_turn_comes_before_the_next_connection() 
     let mut early = dial(&listener, b"");
     drive(&pool, || waits(&pool, 2));
     let _later = [dial(&listener, b""), dial(&listener, b"")];
+    await_arrivals(&pool, 2);
     early.write_all(FIRST_REQUEST).unwrap();
     assert_eq!(ready(&pool), LISTENER);
     pool.serve_arrivals(Duration::ZERO, &mut input());
@@ -664,7 +667,7 @@ fn new_connections_wait_in_the_order_of_their_arrival() {
         open[0].write_all(FIRST_REQUEST).unwrap();
         let new = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
         await_arrivals(&pool, 2);
-        pool.queue_arrivals();
+        pool.queue_arrivals(Instant::now(), long_turn());
         assert!(waits(&pool, 0));
         open[1].write_all(FIRST_REQUEST).unwrap();
         let mut order = Vec::new();
@@ -723,6 +726,21 @@ fn new_connections_wait_in_line_only_with_requests_on_open_ones() {
     });
     // The worker serves a connection at once when only new ones wait.
     assert_eq!(left, [Some(0), Some(1)]);
+}
+
+#[test]
+fn a_worker_accepts_waiting_connections_for_one_turn() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(3, Service::Fixed, &config, &stop);
+    let _new = [dial(&listener, b""), dial(&listener, b""), dial(&listener, b"")];
+    await_arrivals(&pool, 3);
+    for (turn, left) in [(Duration::ZERO, 2), (long_turn(), 0)] {
+        pool.queue_arrivals(Instant::now(), turn);
+        assert_eq!(pool.count_arrivals(), Some(left));
+        // The next turn goes on with the others, even if no request comes on an open connection.
+        assert_eq!(pool.has_followups.load(Ordering::Relaxed), left != 0);
+    }
 }
 
 #[test]
@@ -805,6 +823,7 @@ fn a_connection_gets_the_slot_that_a_worker_gives_back() {
     let stop = AtomicBool::new(false);
     let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
     let mut client = dial(&listener, FIRST_REQUEST);
+    await_arrivals(&pool, 1);
     // A worker has the only slot, but the acceptor was faster.
     let accepting = pool.arrivals.read().unwrap();
     let place = pool.take_slot().unwrap();
@@ -867,13 +886,33 @@ fn no_worker_accepts_after_a_stop_or_the_end_of_admission() {
             assert!(pool.arrive().is_none());
             assert!(pool.is_empty());
         }
-        pool.end_admission(listener, Ok(()), Duration::ZERO).unwrap();
+        // Only a failure leaves the connection in the listen queue.
+        let failure = Err(io::Error::from_raw_os_error(9));
+        assert_eq!(pool.end_admission(listener, failure, Duration::ZERO).unwrap_err().raw_os_error(), Some(9));
         // The pool has given up the listener too, so nobody holds the port.
         assert!(TcpListener::bind(address).is_ok());
         assert!(pool.arrive().is_none());
         assert!(pool.is_empty());
         assert_unanswered(&mut client);
     }
+}
+
+#[test]
+fn a_stop_takes_in_the_connections_that_nobody_has_accepted() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let (pool, listener) = sharing(2, Service::Fixed, &config, &stop);
+    let address = listener.local_addr().unwrap();
+    let mut clients = [dial(&listener, FIRST_REQUEST), dial(&listener, FIRST_REQUEST)];
+    let mut refused = dial(&listener, FIRST_REQUEST);
+    await_arrivals(&pool, 3);
+    stop.store(true, Ordering::Release);
+    pool.end_admission(listener, Ok(()), Duration::from_secs(60)).unwrap();
+    assert!(TcpListener::bind(address).is_ok());
+    // As before the stop, no slot means no response.
+    assert_unanswered(&mut refused);
+    for client in &mut clients { assert_served(&pool, client); }
+    drive(&pool, || pool.is_empty());
 }
 
 #[test]
