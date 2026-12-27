@@ -1,0 +1,38 @@
+/* The server at port $1 on the CPUs $2 and $3. R: a response starts; since when the request has arrived and was received,
+   and whether it is the first one of its connection. S: a thread switch on a CPU of the server. W: a thread there is called. */
+BEGIN { printf("READY\n"); }
+tracepoint:sched:sched_switch
+/cpu == $2 || cpu == $3/
+{ printf("S %ld %d %d %d %s\n", nsecs, cpu, args->prev_state != 0, args->next_pid, args->next_comm); }
+tracepoint:sched:sched_waking
+/args->target_cpu == $2 || args->target_cpu == $3/
+{ printf("W %ld %d\n", nsecs, args->pid); }
+tracepoint:sock:inet_sock_set_state
+/args->sport == $1 && args->newstate == 1/
+{ delete(@d[args->dport]); delete(@r[args->dport]); @n[args->dport] = 1; }
+kprobe:sock_def_readable
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    $far = (uint16)bswap($sk->__sk_common.skc_dport);
+    if ($far && !@d[$far]) { @d[$far] = nsecs; }
+  }
+}
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    $far = (uint16)bswap($sk->__sk_common.skc_dport);
+    if (@d[$far] && !@r[$far]) { @r[$far] = nsecs; }
+  }
+}
+kprobe:tcp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    $far = (uint16)bswap($sk->__sk_common.skc_dport);
+    if (@d[$far] && @r[$far]) { printf("R %ld %d %d %ld %ld %d\n", nsecs, cpu, tid, nsecs - @d[$far], nsecs - @r[$far], @n[$far]); }
+    delete(@d[$far]); delete(@r[$far]); delete(@n[$far]);
+  }
+}
+END { clear(@d); clear(@r); clear(@n); }
