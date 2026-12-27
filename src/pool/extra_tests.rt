@@ -677,6 +677,7 @@ fn a_connection_gets_the_slot_that_a_worker_gives_back() {
     let place = pool.take_slot().unwrap();
     let (stream, peer) = listener.accept().unwrap();
     let mut is_waiting = false;
+    let mut is_alone = true;
     thread::scope(|scope| {
         let acceptor = scope.spawn(|| pool.admit(stream, Some(peer), Instant::now()));
         let start = Instant::now();
@@ -686,10 +687,18 @@ fn a_connection_gets_the_slot_that_a_worker_gives_back() {
             is_waiting = pool.arrivals.try_read().is_err();
         }
         pool.leave_slot(place);
+        // Without the room the acceptor cannot take the slot yet, and no other worker may look for one.
+        let room = pool.room.lock().unwrap();
         drop(accepting);
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(1));
+            is_alone &= pool.arrivals.try_read().is_err();
+        }
+        drop(room);
         acceptor.join().unwrap();
     });
     assert!(is_waiting);
+    assert!(is_alone);
     assert!(waits(&pool, 0));
     assert_served(&pool, &mut client);
 }
