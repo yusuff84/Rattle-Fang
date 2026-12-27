@@ -6,9 +6,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 BINARIES, REPETITIONS, RUNNER = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
-PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["full", "twin", "broad", "due", "axum"]
+PLACES, NAMES = g.layouts(), sys.argv[4].split(",") if len(sys.argv) > 4 else ["due", "copy", "line", "rare", "share", "shend", "many", "full", "fshare", "fshend"]
 # The place, connections, requests per connection, whether every second new connection has one request only, whether each thread of the client has its own CPU.
-CELLS = [("split", 64, 64, 0, 1), ("split", 256, 64, 0, 1), ("split", 1024, 64, 0, 1), ("split", 256, 64, 1, 1), ("split", 64, 1, 0, 1), ("split", 256, 1, 0, 1)]
+CELLS = [("one", 64, 64, 0, 1), ("one", 256, 64, 0, 1), ("one", 1024, 64, 0, 1), ("one", 256, 64, 1, 1)]
 
 
 def storm(name, place, clients, batch, total, mixed, pinned):
