@@ -51,7 +51,8 @@ def rates(binaries, place_name, repetitions):
                 say(kind="fixed", server=name, place=place_name, clients=clients, batch=batch, share=share, rate=rate, repetition=repetition, **row)
         for clients, batch in FREE[place_name]:
             for name in order:
-                row = g.measure(client, commands[name], place, clients, batch, 0, total=196608, keep=True)
+                # The client sends at most 4096 requests per connection slot.
+                row = g.measure(client, commands[name], place, clients, batch, 0, total=min(196608, clients * 4096), keep=True)
                 say(kind="free", server=name, place=place_name, clients=clients, batch=batch, repetition=repetition, **row)
 
 
