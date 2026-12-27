@@ -191,6 +191,9 @@ WORKER_ACCEPT = {
         "        };",
 }
 
+# One call can take many reports. It shares the stage of the calls that take one.
+LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
+
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
 # during an upgrade, so suppress it before the separate session context.
@@ -1120,6 +1123,9 @@ def transform(root, sample_rate=16, capacity=16384):
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
+        if path == "src/readiness.rt":
+            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
+                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
