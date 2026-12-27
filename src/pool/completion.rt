@@ -342,7 +342,6 @@ impl Drop for CompletionWire {
 mod tests {
     use super::*;
     use super::super::extra_budget::{ExtraBudget, Kind};
-    use super::super::Worker;
     use crate::readiness::Readiness;
     use std::thread;
 
@@ -376,7 +375,7 @@ mod tests {
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait().unwrap().unwrap();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-            pool.serve(pool.claim(first).unwrap(), &mut input, &mut Worker::new());
+            pool.serve(pool.claim(first).unwrap(), &mut input);
             let cell = held.lock().unwrap().take().unwrap();
             let source = cell.wake().fd();
             let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
@@ -388,12 +387,12 @@ mod tests {
                 {
                     let _held = cell.state.lock().unwrap();
                     // The real pool must not wait or drain a busy receiver.
-                    pool.resume_completion(lease, &mut input, &mut Worker::new());
+                    pool.resume_completion(lease, &mut input);
                 }
                 assert_eq!(pool.slots[0].lock().unwrap().turn, turn);
                 assert!(pool.slots[0].lock().unwrap().parked.is_some());
                 assert_eq!(pool.readiness.wait_for_http1_test(1000).unwrap(), Some(token));
-                pool.resume_completion(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+                pool.resume_completion(pool.claim(token).unwrap(), &mut input);
                 let mut wire = Vec::new();
                 client.read_to_end(&mut wire).unwrap();
                 assert_eq!(wire.as_slice(), b"HTTP/1.0 204 No Content\r\nConnection: close\r\n\r\n");
@@ -404,7 +403,7 @@ mod tests {
                     // registration, forcing the actual DEL to fail.
                     pool.readiness.remove(source).unwrap();
                 }
-                pool.resume_completion(lease, &mut input, &mut Worker::new());
+                pool.resume_completion(lease, &mut input);
                 assert_unanswered(&mut client);
                 assert_eq!(pool.room.lock().unwrap().exhausted, 1);
                 assert_eq!(pool.failure.lock().unwrap().is_some(), case == 1);
@@ -519,7 +518,7 @@ mod tests {
                 if let Some(sender) = handoff.lock().unwrap().take() { break sender; }
                 assert!(started.elapsed() < Duration::from_secs(5));
                 if let Some(token) = pool.readiness.wait_for_http1_test(1000).unwrap() {
-                    if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input, &mut Worker::new()); }
+                    if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); }
                 }
             };
             // Non-consuming MSG_PEEK must observe real queued bytes, not
@@ -575,7 +574,7 @@ mod tests {
                         assert!(pool.claim(token).is_none());
                     }
                 };
-                pool.resume_completion(lease, &mut input, &mut Worker::new());
+                pool.resume_completion(lease, &mut input);
                 let mut wire = Vec::new();
                 client.read_to_end(&mut wire).unwrap();
                 assert_eq!(wire.as_slice(), b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\n\r\nokHTTP/1.1 201 Created\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
@@ -615,7 +614,7 @@ mod tests {
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-            pool.serve(pool.claim(first).unwrap(), &mut input, &mut Worker::new());
+            pool.serve(pool.claim(first).unwrap(), &mut input);
             let mut sender = handoff.lock().unwrap().take().unwrap();
             assert!(sender.set_status(Status::Created));
             assert!(sender.append(b"x"));
@@ -672,7 +671,7 @@ mod tests {
                 } else { None };
                 stop.store(true, Ordering::Release);
                 pool.close();
-                if let Some(lease) = claimed { pool.resume_completion(lease, &mut input, &mut Worker::new()); }
+                if let Some(lease) = claimed { pool.resume_completion(lease, &mut input); }
                 assert!(cell.cancelled.load(Ordering::Acquire));
             }
             assert_unanswered(&mut client);
@@ -717,7 +716,7 @@ mod tests {
         assert!(sender.append(b"x"));
         assert!(sender.publish().unwrap());
         let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
-        pool.resume_completion(pool.claim(token).unwrap(), &mut input(), &mut Worker::new());
+        pool.resume_completion(pool.claim(token).unwrap(), &mut input());
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.0 201 Created\r\n") && wire.ends_with(b"\r\n\r\nx"));
@@ -777,7 +776,7 @@ mod tests {
                 let lease = pool.claim(token).unwrap();
                 during_sweep(&pool, now, visited, || {
                     let _mailbox = cell.state.lock().unwrap();
-                    pool.resume_completion(lease, &mut input(), &mut Worker::new());
+                    pool.resume_completion(lease, &mut input());
                 });
             } else {
                 unpublished = Some(sender);

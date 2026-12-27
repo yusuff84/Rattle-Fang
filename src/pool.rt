@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
+/// Workers that wait for reports at the same time. Every report wakes a waiting
+/// worker, although a busy one could often take it a moment later. With one
+/// watcher, every report on a quiet server would also need a handover.
+const WATCHERS: usize = 2;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Names the listener. Its turn is the exhausted one, which no connection token has.
@@ -34,13 +38,10 @@ const ARRIVALS: usize = 64;
 mod identity;
 mod due_policy;
 mod extra_budget;
-mod pace;
 pub(super) mod completion;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-pub(super) use pace::{note, LOOK_MILLIS};
-use pace::{Pace, Worker, WATCHERS};
 
 // Internal shared proof-backed metadata predicate, never a public grant.
 pub(super) fn completion_metadata_fits(fields: usize, bytes: usize, protected_fields: usize, protected_bytes: usize, cost: usize) -> bool {
@@ -185,19 +186,6 @@ struct Watch {
     retiring: usize,
     /// Reserved or active adaptive workers. Fixed pools do not use this count.
     live: usize,
-    /// Lets the workers call each other on demand. Without it they always call in advance.
-    pace: Option<Pace>,
-}
-
-impl Watch {
-    /// Let a resting worker wait for reports. If this returns true, the caller has to wake it.
-    fn call(&mut self) -> bool {
-        if self.resting <= self.retiring { return false; }
-        self.resting -= 1;
-        self.called += 1;
-        self.watchers += 1;
-        true
-    }
 }
 
 struct AdaptiveWorkers {
@@ -242,9 +230,6 @@ pub(super) struct Pool<'a> {
     extra: Option<ExtraBudget>,
 }
 
-/// When a turn that starts now is over. Nobody knows this without a clock.
-fn turn_end() -> Option<Instant> { Instant::try_now().ok()?.checked_add(Duration::from_micros(TURN_MICROS)) }
-
 impl<'a> Pool<'a> {
     pub(super) fn new(capacity: usize, service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBool,
         max_requests: usize) -> io::Result<Self> {
@@ -258,7 +243,7 @@ impl<'a> Pool<'a> {
         Ok(Self {
             readiness: Readiness::new()?,
             arrivals: RwLock::new(None),
-            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0, pace: None }),
+            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
             call: Condvar::new(),
             gate: Mutex::new(None),
             open: Arc::new(AtomicBool::new(true)),
@@ -280,33 +265,6 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
         })
-    }
-
-    /// Let the workers call each other on demand while the acceptor looks after them.
-    /// Select this before starting any worker.
-    pub(super) fn call_on_demand(&mut self, cpus: usize, workers: usize) {
-        self.watch.lock().unwrap().pace = Some(Pace::new(cpus, workers));
-    }
-
-    /// Look after the workers. Returns how many milliseconds the acceptor may stay away.
-    pub(super) fn look_after(&self, now: Instant) -> u64 {
-        let mut watch = self.watch.lock().unwrap();
-        let watchers = watch.watchers;
-        let Some(pace) = &mut watch.pace else { return TICK_MILLIS };
-        if pace.look(now, watchers) { return LOOK_MILLIS; }
-        let is_called = watchers == 0 && watch.call();
-        drop(watch);
-        if is_called { self.call.notify_one(); }
-        TICK_MILLIS
-    }
-
-    /// The acceptor does not come back, so the workers always call in advance from now on.
-    fn stop_looking(&self) {
-        let mut watch = self.watch.lock().unwrap();
-        watch.pace = None;
-        let is_called = watch.watchers == 0 && watch.call();
-        drop(watch);
-        if is_called { self.call.notify_one(); }
     }
 
     /// Let the workers accept connections, so that a new one needs a single thread to wake.
@@ -470,18 +428,16 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
-        let mut worker = Worker::new();
-        let mut end = turn_end();
-        while self.step_in(&mut worker, &mut input) {
-            if worker.done.is_none() { worker.done = Instant::try_now().ok(); }
-            let is_over = match (end, worker.done) {
-                (Some(end), Some(now)) => now >= end,
+        let mut start = Instant::try_now().ok();
+        while self.step(&mut input) {
+            let is_over = match (start, Instant::try_now()) {
+                (Some(start), Ok(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
             if !is_over { continue; }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
-            end = turn_end();
+            start = Instant::try_now().ok();
         }
     }
 
@@ -495,15 +451,11 @@ impl<'a> Pool<'a> {
         watch.watchers + watch.resting < spare
     }
 
-    /// Act on one report like a new worker.
-    #[cfg(test)]
-    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_in(&mut Worker::new(), input) }
-
     /// Take one report and act on it. False means that this worker is done.
-    fn step_in(&self, worker: &mut Worker, input: &mut Input) -> bool {
-        match self.next_report(worker) {
+    pub(super) fn step(&self, input: &mut Input) -> bool {
+        match self.next_report() {
             Ok(Some(BELL)) => return false,
-            Ok(Some(LISTENER)) => self.serve_arrival(input, worker),
+            Ok(Some(LISTENER)) => self.serve_arrival(input),
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
                 if let Some(lease) = claimed {
@@ -511,9 +463,9 @@ impl<'a> Pool<'a> {
                         let completion = lease.connection.deferred.as_ref().map_or(false, |pending|
                             matches!(&**pending, Pending::Completion(_)));
                         if token & DEFERRED_TOKEN == 0 { self.release(lease); }
-                        else if completion { self.resume_completion(lease, input, worker); }
-                        else { self.resume_deferred(lease, input, worker); }
-                    } else { self.serve(lease, input, worker); }
+                        else if completion { self.resume_completion(lease, input); }
+                        else { self.resume_deferred(lease, input); }
+                    } else { self.serve(lease, input); }
                 }
             }
             Ok(None) => (),
@@ -526,38 +478,28 @@ impl<'a> Pool<'a> {
     }
 
     /// Accept a connection and serve it at once. Its first request has usually arrived.
-    fn serve_arrival(&self, input: &mut Input, worker: &mut Worker) {
+    fn serve_arrival(&self, input: &mut Input) {
         let arrived = self.arrive();
-        if let Some(lease) = arrived { self.serve(lease, input, worker); }
+        if let Some(lease) = arrived { self.serve(lease, input); }
     }
 
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
-    fn next_report(&self, worker: &mut Worker) -> io::Result<Option<u64>> {
-        if !self.join_watch(worker, false) {
+    fn next_report(&self) -> io::Result<Option<u64>> {
+        if !self.join_watch(false) {
             let ready = self.readiness.look()?;
-            if ready.is_some() {
-                worker.busy = 0;
-                worker.begin(Instant::try_now().ok());
-                return Ok(ready);
-            }
-            if !self.join_watch(worker, true) { return Ok(Some(BELL)); }
+            if ready.is_some() { return Ok(ready); }
+            if !self.join_watch(true) { return Ok(Some(BELL)); }
         }
         let report = self.readiness.wait();
-        let now = Instant::try_now().ok();
-        self.leave_watch(worker, now);
-        worker.begin(now);
+        self.leave_watch();
         report
     }
 
     /// Join the watch. While it is full, rest until called, or return false at once.
-    fn join_watch(&self, worker: &mut Worker, may_rest: bool) -> bool {
+    fn join_watch(&self, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
-        let places = match &mut watch.pace {
-            Some(pace) => pace.places(worker),
-            None => WATCHERS,
-        };
-        if watch.watchers < places {
+        if watch.watchers < WATCHERS {
             watch.watchers += 1;
             return true;
         }
@@ -576,20 +518,18 @@ impl<'a> Pool<'a> {
         false
     }
 
-    /// The last watcher calls a resting worker first, so the next report never waits for
-    /// a handler. At the end the workers call each other this way. A pace can let the
-    /// watcher leave without a call.
-    fn leave_watch(&self, worker: &mut Worker, now: Option<Instant>) {
+    /// The last watcher calls a resting worker first, so the next report never
+    /// waits for a handler. At the end the workers call each other this way.
+    fn leave_watch(&self) {
         let mut watch = self.watch.lock().unwrap();
-        watch.watchers -= 1;
-        let (watchers, resting) = (watch.watchers, watch.resting);
-        let is_needed = match &mut watch.pace {
-            Some(pace) => pace.leave(worker, now, watchers, resting),
-            None => watchers == 0,
-        };
-        let is_called = is_needed && watch.call();
+        if watch.watchers > 1 || watch.resting <= watch.retiring {
+            watch.watchers -= 1;
+            return;
+        }
+        watch.resting -= 1;
+        watch.called += 1;
         drop(watch);
-        if is_called { self.call.notify_one(); }
+        self.call.notify_one();
     }
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
@@ -684,11 +624,8 @@ impl<'a> Pool<'a> {
         self.finish(Lease { index, turn, connection });
     }
 
-    fn serve(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {
-        if lease.connection.session.is_some() {
-            let Ok(start) = Instant::try_now() else { return self.finish(lease) };
-            return self.serve_websocket(lease, input, start, worker);
-        }
+    fn serve(&self, mut lease: Lease, input: &mut Input) {
+        if lease.connection.session.is_some() { return self.serve_websocket(lease, input); }
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
@@ -706,20 +643,19 @@ impl<'a> Pool<'a> {
             Err(_) => return self.release(lease),
         };
         if lease.connection.served != 0 {
-            // The request had arrived when the worker took the report.
-            let Some(now) = worker.began.or_else(|| Instant::try_now().ok()) else { return self.finish(lease) };
+            let Ok(now) = Instant::try_now() else { return self.finish(lease) };
             lease.connection.since = now;
         }
-        self.exchange(lease, input, worker);
+        self.exchange(lease, input);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange(&self, lease: Lease, input: &mut Input, worker: &mut Worker) {
-        self.exchange_from(lease, input, false, worker);
+    fn exchange(&self, lease: Lease, input: &mut Input) {
+        self.exchange_from(lease, input, false);
     }
 
-    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool, worker: &mut Worker) {
+    fn exchange_from(&self, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
             let start = lease.connection.since;
@@ -728,7 +664,7 @@ impl<'a> Pool<'a> {
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
-                self.defer_limit != 0, Some(&self.open), completion, &mut worker.handlers);
+                self.defer_limit != 0, Some(&self.open), completion);
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
@@ -737,7 +673,7 @@ impl<'a> Pool<'a> {
                 Next::Upgrade(head, handler) => {
                     if !self.enroll(&mut lease) { return self.release(lease); }
                     lease.connection.served = served + 1;
-                    return self.upgrade(lease, input, head, handler, worker);
+                    return self.upgrade(lease, input, head, handler);
                 }
                 Next::Deferred(reply) => {
                     if !self.enroll(&mut lease) { return self.release(lease); }
@@ -751,7 +687,6 @@ impl<'a> Pool<'a> {
             if input.next == input.end {
                 let Ok(now) = Instant::try_now() else { return self.finish(lease) };
                 lease.connection.since = now;
-                worker.done = Some(now);
                 return self.park(lease);
             }
         }
@@ -826,7 +761,7 @@ impl<'a> Pool<'a> {
         }
     }
 
-    fn resume_deferred(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {
+    fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {
         let turn = identity::advance(lease.turn);
         // Refuse before consuming the callback or reporting a resumed wait.
         // release removes the still-owned wait and returns its charge once.
@@ -855,7 +790,6 @@ impl<'a> Pool<'a> {
         let Some((wire, reuse, may_close)) = active.finish(now, self.config.response_body_limit, || self.may_continue())
             else { return self.release(lease); };
         let Ok(start) = Instant::try_now() else { return self.release(lease); };
-        worker.ran(now, start);
         let Some(reuse) = write_response(&mut lease.connection.stream, &wire, reuse,
             || remaining(start, self.config.write_timeout, self.config.write_timeout))
             else { return self.finish(lease); };
@@ -871,10 +805,9 @@ impl<'a> Pool<'a> {
         if input.end == 0 {
             let Ok(now) = Instant::try_now() else { return self.finish(lease); };
             lease.connection.since = now;
-            worker.done = Some(now);
             self.park(lease);
         } else {
-            self.exchange_from(lease, input, true, worker);
+            self.exchange_from(lease, input, true);
         }
     }
 
@@ -941,7 +874,7 @@ impl<'a> Pool<'a> {
             }
     }
 
-    fn resume_completion(&self, mut lease: Lease, input: &mut Input, worker: &mut Worker) {
+    fn resume_completion(&self, mut lease: Lease, input: &mut Input) {
         let turn = identity::advance(lease.turn);
         if turn == identity::EXHAUSTED { return self.release(lease); }
         let Some(boxed) = lease.connection.deferred.take() else { return self.release(lease); };
@@ -1035,10 +968,9 @@ impl<'a> Pool<'a> {
                 if input.end == 0 {
                     let Ok(now) = Instant::try_now() else { return self.finish(lease); };
                     lease.connection.since = now;
-                    worker.done = Some(now);
                     self.park(lease);
                 } else {
-                    return self.exchange_from(lease, input, true, worker);
+                    return self.exchange_from(lease, input, true);
                 }
             }
         }
@@ -1046,7 +978,7 @@ impl<'a> Pool<'a> {
 
     /// Commit the upgrade only after a bounded session slot is reserved. The
     /// active lease remains the sole owner of the socket and unread HTTP bytes.
-    fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler, worker: &mut Worker) {
+    fn upgrade(&self, mut lease: Lease, input: &mut Input, head: Vec<u8>, handler: EventHandler) {
         let Ok(start) = Instant::try_now() else { return self.finish(lease); };
         let Some(permit) = self.reserve_upgrade() else {
             if let Some(wire) = crate::protocol::application_error(crate::protocol::Version::V11,
@@ -1070,23 +1002,17 @@ impl<'a> Pool<'a> {
                 return self.release(lease);
             }
         }
-        self.serve_websocket(lease, input, start, worker);
+        self.serve_websocket(lease, input);
     }
 
-    /// The handler counts from `start`.
-    fn serve_websocket(&self, mut lease: Lease, input: &mut Input, start: Instant, worker: &mut Worker) {
+    fn serve_websocket(&self, mut lease: Lease, input: &mut Input) {
         let connection = &mut lease.connection;
         let Some(session) = &mut connection.session else { return self.release(lease); };
         if !self.may_continue() {
             session.session.abort(&connection.stream, &WebSocketError::Stopped);
             return self.release(lease);
         }
-        let outcome = session.session.drive(&connection.stream, &mut input.bytes, self.config);
-        if let Ok(now) = Instant::try_now() {
-            worker.ran(start, now);
-            worker.done = Some(now);
-        }
-        match outcome {
+        match session.session.drive(&connection.stream, &mut input.bytes, self.config) {
             Ok(SessionOutcome::Park) => self.park(lease),
             Ok(SessionOutcome::Closed) => self.release(lease),
             Err(error) => {
@@ -1211,7 +1137,6 @@ impl<'a> Pool<'a> {
         self.open.store(false, Ordering::Release);
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
             .ok_or(io::ErrorKind::InvalidInput.into()));
-        self.stop_looking();
         // Wait for the workers that are accepting. The last owner closes the listener.
         *self.arrivals.write().unwrap() = None;
         drop(accept);
@@ -1233,7 +1158,6 @@ impl<'a> Pool<'a> {
     pub(super) fn close(&self) {
         self.open.store(false, Ordering::Release);
         *self.gate.lock().unwrap() = None;
-        self.stop_looking();
         let mut lingering = {
             let mut room = self.room.lock().unwrap();
             self.closed.store(true, Ordering::Release);
@@ -1631,7 +1555,7 @@ fn deferred_source_at_last_live_turn_retires_without_invoking_callback() {
     assert_eq!(token, identity::pack(0, identity::EXHAUSTED - 1, true).unwrap());
     let lease = pool.claim(token).unwrap();
     assert!(pool.claim(token).is_none());
-    pool.resume_deferred(lease, &mut input, &mut Worker::new());
+    pool.resume_deferred(lease, &mut input);
     assert_unanswered(&mut client);
     assert!(!called.load(Ordering::Acquire));
     assert!(pool.claim(socket_token).is_none());
@@ -1835,7 +1759,7 @@ fn a_request_that_arrives_while_a_worker_owns_the_connection_is_reported_again()
     assert_eq!(pool.readiness.look().unwrap(), None);
     pool.park(lease);
     let again = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 }, &mut Worker::new());
+    pool.serve(pool.claim(again).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0 });
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
@@ -1861,7 +1785,7 @@ fn requests_behind_a_full_buffer_are_served() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     for count in [32, 8] {
         let token = pool.readiness.look().unwrap().unwrap();
-        pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+        pool.serve(pool.claim(token).unwrap(), &mut input);
         for _ in 0..count {
             let mut wire = vec![0; KEPT_RESPONSE.len()];
             client.read_exact(&mut wire).unwrap();
@@ -1899,7 +1823,7 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     client.write_all(KEPT_REQUEST).unwrap();
     let token = pool.readiness.wait().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input);
     client.write_all(KEPT_REQUEST).unwrap();
     // Closing with an unread response resets the connection behind the request.
     assert!(readiness::is_readable(&client));
@@ -1907,13 +1831,13 @@ fn a_reset_that_comes_with_a_request_frees_the_slot() {
     await_end(&pool);
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input);
     // No sweep runs here, so only a report can free the slot.
     let start = Instant::now();
     while !pool.is_empty() {
         assert!(start.elapsed() < Duration::from_secs(5), "the slot stayed in use");
         match pool.readiness.look().unwrap() {
-            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input, &mut Worker::new()); },
+            Some(token) => if let Some(lease) = pool.claim(token) { pool.serve(lease, &mut input); },
             None => thread::sleep(Duration::from_millis(1)),
         }
     }
@@ -1936,14 +1860,14 @@ fn a_close_that_comes_with_a_request_frees_the_slot() {
     let mut input = Input { bytes: [0; 1024], next: 0, end: 0 };
     let token = pool.readiness.look().unwrap().unwrap();
     assert_ne!(token & ENDED_TOKEN, 0);
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input);
     let mut wire = vec![0; KEPT_RESPONSE.len()];
     client.read_exact(&mut wire).unwrap();
     assert_eq!(wire.as_slice(), KEPT_RESPONSE);
     assert!(!pool.is_empty());
     // One report covered the request and the close, so the close needs another one.
     let token = pool.readiness.look().unwrap().unwrap();
-    pool.serve(pool.claim(token).unwrap(), &mut input, &mut Worker::new());
+    pool.serve(pool.claim(token).unwrap(), &mut input);
     assert!(pool.is_empty());
 }
 
@@ -2112,7 +2036,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(&mut Worker::new(), false)); }
+        for _ in 0..WATCHERS { assert!(pool.join_watch(false)); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0 }));
         served.store(true, Ordering::Release);
@@ -2131,7 +2055,7 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // Eight workers on four CPUs.
     for (watchers, resting, crowded) in [(0, 0, true), (2, 1, true), (2, 2, false), (1, 7, false)] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0, pace: None };
+        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0 };
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
@@ -2144,13 +2068,13 @@ fn adaptive_growth_rechecks_watcher_capacity() {
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
     pool.enable_adaptive(2, 4, Some(2));
-    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2, pace: None };
+    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2 };
     assert_eq!(pool.reserve_growth(1, 1), 0);
     assert_eq!(pool.reserve_growth(1, 2), 1);
     pool.cancel_worker_reservations(1);
     assert_eq!(pool.reserve_growth(9, 2), 2);
     pool.cancel_worker_reservations(2);
-    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2, pace: None };
+    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2 };
     assert_eq!(pool.reserve_growth(2, 1), 0);
 }
 
