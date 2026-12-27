@@ -14,6 +14,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -31,13 +32,54 @@ jobs:
       - run: echo "build --disk_cache=$HOME/.cache/rattle-dev-disk" >> ~/.bazelrc
       - name: Goals
         run: |
-          mkdir -p ~/.cache/rattle-dev-state
-          export RATTLE_DEV_STATE=$HOME/.cache/rattle-dev-state
-          status=0
-          bazel run --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
-            //:fang.dev -- --only routing- > "$RUNNER_TEMP/dev.log" 2>&1 || status=$?
-          tail -c 60000 "$RUNNER_TEMP/dev.log"
-          exit $status
+          set -x
+          base=8be5517cb354cc48b6c3661a908f4cca938c8801
+          head=2aead67c815c1339101a65e940f8b84b60155925
+          exec > >(tee "$RUNNER_TEMP/dev.log") 2>&1
+          cd "$GITHUB_WORKSPACE"
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind > /dev/null
+          gcc -O1 -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          for revision in $base $head; do
+            git worktree add -q "$RUNNER_TEMP/$revision" "$revision"
+            cd "$RUNNER_TEMP/$revision/benchmarks"
+            python3 -I - <<'PY'
+          import re
+          path = "request_log/server.rt"
+          text, count = re.subn(r"    let mut args = .*?    let mut app", "    let enabled = true;\n    let mut app", open(path).read(), flags=re.S)
+          assert count == 1
+          open(path, "w").write(text)
+          PY
+            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //request_log:server 2>&1 | tail -3
+            install -m 755 bazel-bin/request_log/server "$RUNNER_TEMP/server-$revision"
+            cd "$GITHUB_WORKSPACE"
+          done
+          cat > "$RUNNER_TEMP/by_function.py" <<'PY'
+          import sys, pathlib
+          sys.path.insert(0, "tools/hot-path")
+          import hot_path as h
+          temp = pathlib.Path(sys.argv[1]); revisions = sys.argv[2:]
+          for name in ("plaintext", "json"):
+              totals = []
+              for revision in revisions:
+                  runs = []
+                  for repetition in range(3):
+                      found = []
+                      for requests in (h.LOW, h.HIGH):
+                          profile = temp / "profile"
+                          h.emulate(temp / f"server-{revision}", temp / "loader", name, requests, profile)
+                          found.append(h.parse_counts(profile.read_text(errors="replace"))[0])
+                      count = {}
+                      for (function, address), value in found[1].items():
+                          key = h.plain(function)
+                          count[key] = count.get(key, 0) + (value - found[0].get((function, address), 0)) / (h.HIGH - h.LOW)
+                      runs.append(count)
+                  totals.append(runs)
+              print("##", name, [[round(sum(run.values()), 1) for run in runs] for runs in totals])
+              for key in sorted({key for runs in totals for run in runs for key in run}):
+                  rows = [[round(run.get(key, 0), 2) for run in runs] for runs in totals]
+                  if any(row != rows[0] for row in rows) or "routing" in key: print(key, *rows)
+          PY
+          python3 "$RUNNER_TEMP/by_function.py" "$RUNNER_TEMP" $base $head
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
