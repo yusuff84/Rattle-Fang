@@ -1,0 +1,11 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "input_probe",
+    root = "input_probe.rt",
+    srcs = ["input_probe.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+    # Both revisions must be built in the same way.
+    fallback = False,
+)
