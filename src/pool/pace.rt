@@ -27,9 +27,10 @@ const MAX_CPUS: usize = 3;
 pub(crate) const LOOK_MILLIS: u64 = 1;
 /// It allows them to do so for this long. If it is late, they call in advance.
 const LEASE_MILLIS: u64 = 4;
-/// It counts the reports of this time, and allows calls on demand if there are enough.
+/// It counts the reports of this time that came during a step, and allows calls on demand if there
+/// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
-const BUSY_REPORTS: u32 = 20;
+const MANY_OVERLAPS: u32 = 20;
 /// Requests that arrive during a delay this long should not have to wait for its end.
 const SLOW_NANOS: u64 = 20_000;
 /// The same if nobody has waited for reports for this long. The delay may still go on, or the
@@ -47,8 +48,8 @@ const BEHIND_NANOS: u64 = 100_000;
 pub(super) struct Pace {
     cpus: usize,
     workers: usize,
-    /// Reports that workers have waited for since the acceptor counted them.
-    taken: u32,
+    /// Reports that came during a step since the acceptor counted them.
+    overlaps: u32,
     /// The workers call on demand until then.
     on_demand_until: Option<Instant>,
     /// When the last worker that waited for reports took one.
@@ -61,6 +62,17 @@ pub(super) struct Pace {
     /// When the acceptor counted the reports, and whether there were enough.
     counted: Option<Instant>,
     is_busy: bool,
+    /// Diagnosis: first and last look, time on demand, delays and their time, absences and their time, time off.
+    seen: Option<(Instant, Instant)>,
+    stats: [u64; 6],
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        let total = self.seen.map_or(0, |(first, last)| nanos(last, first));
+        if let (Some((_, last)), Some(allowed)) = (self.seen, self.allowed) { self.stats[0] += nanos(last, allowed); }
+        println!("pace {} {} {} {} {} {} {}", total, self.stats[0], self.stats[1], self.stats[2], self.stats[3], self.stats[4], self.stats[5]);
+    }
 }
 
 impl Pace {
@@ -68,26 +80,28 @@ impl Pace {
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
-            cpus, workers, taken: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
-            in_advance_until: None, counted: None, is_busy: false,
+            cpus, workers, overlaps: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
+            in_advance_until: None, counted: None, is_busy: false, seen: None, stats: [0; 6],
         })
     }
 
     /// A worker leaves the watch with a report. Returns whether it has to call another one.
     fn leave(&mut self, worker: &mut OnDemand, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
-        self.taken = self.taken.saturating_add(1);
         if watchers == 0 && now.is_some() { self.left = now; }
+        let busy = now.map_or(0, |now| worker.busy(now));
+        worker.busy = 0;
+        // Either the worker has found the report as soon as it came back, or the other ones are in a step.
+        let is_alone = watchers == 0 && self.on_demand_until.is_none();
+        if busy != 0 || is_alone { self.overlaps = self.overlaps.saturating_add(1); }
         match (self.on_demand_until, now) {
-            (Some(until), Some(now)) if now < until => self.is_behind(worker, now, watchers, resting),
+            (Some(until), Some(now)) if now < until => self.is_behind(worker, busy, watchers, resting),
             _ => watchers == 0,
         }
     }
 
     /// Whether a worker needs help. While nobody else waits for reports, it has to take
     /// every one of them.
-    fn is_behind(&mut self, worker: &mut OnDemand, now: Instant, watchers: usize, resting: usize) -> bool {
-        let busy = worker.busy(now);
-        worker.busy = 0;
+    fn is_behind(&self, worker: &mut OnDemand, busy: u64, watchers: usize, resting: usize) -> bool {
         if watchers != 0 { return false; }
         // Every worker that does not rest is in a step and may need a CPU. A called worker
         // needs time to wake up and help, so the time starts again.
@@ -100,6 +114,8 @@ impl Pace {
     fn places(&mut self, worker: &OnDemand) -> usize {
         let (Some(until), Some(now)) = (self.on_demand_until, worker.done) else { return WATCHERS };
         if worker.delayed >= SLOW_NANOS {
+            self.stats[1] += 1;
+            self.stats[2] += worker.delayed;
             self.call_in_advance(now, worker.delayed);
             return WATCHERS;
         }
@@ -109,13 +125,18 @@ impl Pace {
     /// The acceptor comes back. Returns whether the workers may call on demand until the
     /// next time. If not, somebody has to wait for reports from now on.
     pub(super) fn look(&mut self, now: Instant, watchers: usize) -> bool {
+        self.seen = Some((self.seen.map_or(now, |(first, _)| first), now));
         if self.on_demand_until.is_some() && watchers == 0 {
             let away = self.left.map_or(0, |left| nanos(now, left));
-            if away >= AWAY_NANOS { self.call_in_advance(now, away); }
+            if away >= AWAY_NANOS {
+                self.stats[3] += 1;
+                self.stats[4] += away;
+                self.call_in_advance(now, away);
+            }
         }
         if self.counted.map_or(true, |since| nanos(now, since) >= COUNT_NANOS) {
-            self.is_busy = self.taken >= BUSY_REPORTS;
-            self.taken = 0;
+            self.is_busy = self.overlaps >= MANY_OVERLAPS;
+            self.overlaps = 0;
             self.counted = Some(now);
         }
         let is_allowed = self.is_busy && self.in_advance_until.map_or(true, |until| now >= until);
@@ -124,6 +145,7 @@ impl Pace {
             if self.allowed.is_none() { self.allowed = Some(now); }
             self.on_demand_until = now.checked_add(Duration::from_millis(LEASE_MILLIS));
         } else {
+            if let Some(allowed) = self.allowed { self.stats[0] += nanos(now, allowed); }
             self.on_demand_until = None;
             self.allowed = None;
         }
@@ -139,6 +161,8 @@ impl Pace {
         let lasted = self.allowed.map_or(0, |allowed| nanos(now, allowed));
         let again = if lasted < self.advance { self.advance.saturating_mul(2) } else { 0 };
         self.advance = waited.saturating_mul(ADVANCE_FACTOR).max(again).min(MAX_ADVANCE_NANOS);
+        self.stats[0] += lasted;
+        self.stats[5] += self.advance;
         self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
         self.on_demand_until = None;
         self.allowed = None;
@@ -188,7 +212,7 @@ pub(super) struct OnDemand {
     /// For how many nanoseconds that step was delayed.
     delayed: u64,
     /// For how many nanoseconds it has found every report almost at once, while it alone waited
-    /// for reports on demand. Reports that it takes in another way do not change this.
+    /// for reports on demand.
     busy: u64,
 }
 
@@ -298,7 +322,7 @@ fn comes_back_late(pace: &mut Pace, worker: &mut OnDemand, now: Instant, delays:
 #[cfg(test)]
 pub(super) fn allowed(cpus: usize, workers: usize, now: Instant) -> (Pace, OnDemand) {
     let (mut pace, mut worker) = (Pace::new(cpus, workers).unwrap(), OnDemand::new());
-    for _ in 0..BUSY_REPORTS {
+    for _ in 0..MANY_OVERLAPS {
         assert!(takes(&mut pace, &mut worker, now));
         assert_eq!(comes_back(&mut pace, &mut worker, now), WATCHERS);
     }
@@ -338,14 +362,14 @@ fn workers_call_on_demand_only_with_many_reports_and_an_acceptor() {
     // The count starts again every ten milliseconds.
     assert!(pace.look(later(now, 9_999), 1));
     assert!(!pace.look(later(now, 10_000), 1));
-    for reports in [BUSY_REPORTS - 1, BUSY_REPORTS] {
+    for reports in [MANY_OVERLAPS - 1, MANY_OVERLAPS] {
         let now = later(now, 10_000 + 10_000 * u64::from(reports));
         pace.look(now, 1);
         for _ in 0..reports {
             assert!(takes(&mut pace, &mut worker, now));
             comes_back(&mut pace, &mut worker, now);
         }
-        assert_eq!(pace.look(later(now, 10_000), 1), reports == BUSY_REPORTS);
+        assert_eq!(pace.look(later(now, 10_000), 1), reports == MANY_OVERLAPS);
     }
 }
 
