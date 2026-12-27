@@ -284,8 +284,8 @@ impl<'a> Pool<'a> {
 
     /// Let the workers call each other on demand while the acceptor looks after them.
     /// Select this before starting any worker.
-    pub(super) fn call_on_demand(&mut self, cpus: usize) {
-        self.watch.lock().unwrap().pace = Some(Pace::new(cpus));
+    pub(super) fn call_on_demand(&mut self, cpus: usize, workers: usize) {
+        self.watch.lock().unwrap().pace = Some(Pace::new(cpus, workers));
         self.is_paced = true;
     }
 
@@ -293,7 +293,8 @@ impl<'a> Pool<'a> {
     pub(super) fn look_after(&self, now: Instant) -> u64 {
         if !self.is_paced { return TICK_MILLIS; }
         let mut watch = self.watch.lock().unwrap();
-        let is_on_demand = watch.pace.as_mut().map_or(false, |pace| pace.look(now));
+        let watchers = watch.watchers;
+        let is_on_demand = watch.pace.as_mut().map_or(false, |pace| pace.look(now, watchers));
         if is_on_demand { return LOOK_MILLIS; }
         let is_called = watch.watchers == 0 && watch.call();
         drop(watch);
@@ -551,19 +552,14 @@ impl<'a> Pool<'a> {
     fn join_watch(&self, worker: &mut Worker, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
         let places = match &mut watch.pace {
-            Some(pace) => {
-                if !may_rest { pace.end_step(worker); }
-                pace.places(worker)
-            }
+            Some(pace) => pace.places(worker),
             None => WATCHERS,
         };
-        let has_place = watch.watchers < places;
-        if !has_place && !may_rest { return false; }
-        if let Some(pace) = &mut watch.pace { pace.wait(worker); }
-        if has_place {
+        if watch.watchers < places {
             watch.watchers += 1;
             return true;
         }
+        if !may_rest { return false; }
         watch.resting += 1;
         while watch.called == 0 && watch.retiring == 0 { watch = self.call.wait(watch).unwrap(); }
         if watch.called != 0 {

@@ -748,9 +748,9 @@ fn call_after<F: FnOnce(&Pool<'_>, &mut Worker, Instant)>(is_open: bool, act: F)
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.call_on_demand(3);
+    pool.call_on_demand(3, 3);
     let now = Instant::now();
-    let (pace, mut worker) = pace::allowed(3, now);
+    let (pace, mut worker) = pace::allowed(3, 3, now);
     pool.watch.lock().unwrap().pace = Some(pace);
     let pool = &pool;
     let is_over = AtomicBool::new(false);
@@ -818,8 +818,10 @@ fn constant_arrivals_do_not_keep_the_acceptor_from_the_workers() {
 #[test]
 fn a_worker_calls_another_when_it_is_behind_or_after_a_slow_step_or_without_the_acceptor() {
     call_after(true, |pool, worker, now| {
-        worker.begin(Some(now));
+        leave(pool, worker, now);
         worker.end(Some(pace::later(now, 90)));
+        assert!(pool.join_watch(worker, false));
+        assert_eq!(resting(pool), 1);
         leave(pool, worker, pace::later(now, 100));
         assert_eq!(resting(pool), 0);
     });
@@ -864,9 +866,9 @@ fn the_acceptor_comes_back_early_only_while_workers_call_on_demand() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     for is_paced in [false, true] {
         if is_paced {
-            pool.call_on_demand(1);
+            pool.call_on_demand(1, 2);
             // The next count of reports starts a second later.
-            let (pace, _) = pace::allowed(1, pace::later(Instant::now(), 1_000_000));
+            let (pace, _) = pace::allowed(1, 2, pace::later(Instant::now(), 1_000_000));
             pool.watch.lock().unwrap().pace = Some(pace);
         }
         let mut waits = Vec::new();
@@ -885,7 +887,7 @@ fn timed<'a>(service: Service<'a>, config: &'a ServerConfig, stop: &'a AtomicBoo
     let mut pool = Pool::new(1, service, config, stop, 1).unwrap();
     pool.enable_deferred(1);
     pool.enable_websockets(1);
-    pool.call_on_demand(1);
+    pool.call_on_demand(1, 2);
     let client = dial(&listener, bytes);
     let (stream, _) = listener.accept().unwrap();
     pool.admit(stream, None, Instant::now());
