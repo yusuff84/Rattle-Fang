@@ -7,8 +7,8 @@
 //! switches, because the worker would have been back in time.
 //!
 //! On demand: one worker takes report after report. It calls another one when it falls
-//! behind and a CPU is free. This needs many reports and fast handlers. The acceptor allows
-//! it for a few milliseconds at a time, and ends it when nobody comes back.
+//! behind and a CPU is free. This needs few CPUs, many reports and fast handlers. The acceptor
+//! allows it for a few milliseconds at a time, and ends it when nobody comes back.
 //!
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 /// report wakes a waiting worker, although a busy one could often take it a moment later.
 /// With one watcher, every report on a quiet server would also need a handover.
 pub(super) const WATCHERS: usize = 2;
+/// With more CPUs the workers always call in advance. Calls on demand would save little there, and
+/// requests that arrive together would wait for one worker although another CPU is free.
+const MAX_CPUS: usize = 3;
 /// The acceptor comes back this often while the workers call on demand.
 pub(crate) const LOOK_MILLIS: u64 = 1;
 /// It allows them to do so for this long. If it is late, they call in advance.
@@ -59,20 +62,21 @@ pub(super) struct Pace {
 }
 
 impl Pace {
-    pub(super) fn new(cpus: usize, workers: usize) -> Self {
-        Self {
+    /// None if the workers always call in advance. A single worker has nobody to call.
+    pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
+        if cpus > MAX_CPUS || workers < 2 { return None; }
+        Some(Self {
             cpus, workers, taken: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
             in_advance_until: None, counted: None, is_busy: false,
-        }
+        })
     }
 
     /// A worker leaves the watch with a report, while others still wait for reports or rest.
     /// Returns whether it has to call another one.
     pub(super) fn leave(&mut self, worker: &mut Worker, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
         self.taken = self.taken.saturating_add(1);
-        if self.on_demand_until.is_some() { return self.leave_on_demand(worker, now, watchers, resting); }
-        worker.busy = 0;
-        watchers == 0
+        if self.on_demand_until.is_none() { return watchers == 0; }
+        self.leave_on_demand(worker, now, watchers, resting)
     }
 
     // Not inlined, so that calls on demand stay out of the worker loop while they are off.
@@ -80,10 +84,7 @@ impl Pace {
     fn leave_on_demand(&mut self, worker: &mut Worker, now: Option<Instant>, watchers: usize, resting: usize) -> bool {
         match (self.on_demand_until, now) {
             (Some(until), Some(now)) if now < until => self.is_behind(worker, now, watchers, resting),
-            _ => {
-                worker.busy = 0;
-                watchers == 0
-            }
+            _ => watchers == 0,
         }
     }
 
@@ -103,7 +104,8 @@ impl Pace {
 
     /// A worker has come back. Returns how many may wait for reports now.
     pub(super) fn places(&mut self, worker: &Worker) -> usize {
-        if self.on_demand_until.is_some() { self.places_on_demand(worker) } else { WATCHERS }
+        if self.on_demand_until.is_none() { return WATCHERS; }
+        self.places_on_demand(worker)
     }
 
     // Not inlined for the same reason as `leave_on_demand`.
@@ -157,8 +159,8 @@ pub(super) struct Worker {
     pub(super) handlers: u64,
     /// When it was done with the last report. Nobody knows this during a step.
     pub(super) done: Option<Instant>,
-    /// On demand, for how many nanoseconds it has found every report almost at once while
-    /// nobody else waited.
+    /// For how many nanoseconds it has found every report almost at once, while it alone waited
+    /// for reports on demand.
     pub(super) busy: u64,
 }
 
@@ -217,7 +219,7 @@ fn comes_back(pace: &mut Pace, worker: &mut Worker, now: Instant) -> usize {
 /// Workers that may call on demand from `now` on, and one of them, which waits for reports.
 #[cfg(test)]
 pub(super) fn allowed(cpus: usize, workers: usize, now: Instant) -> (Pace, Worker) {
-    let (mut pace, mut worker) = (Pace::new(cpus, workers), Worker::new());
+    let (mut pace, mut worker) = (Pace::new(cpus, workers).unwrap(), Worker::new());
     for _ in 0..BUSY_REPORTS {
         assert!(takes(&mut pace, &mut worker, now));
         assert_eq!(comes_back(&mut pace, &mut worker, now), WATCHERS);
@@ -232,6 +234,14 @@ fn assert_allowed_from(pace: &mut Pace, time: Instant) {
     pace.counted = Some(time);
     assert!(!pace.look(time.checked_sub(Duration::from_micros(1)).unwrap(), 1));
     assert!(pace.look(time, 1));
+}
+
+#[test]
+fn only_several_workers_on_few_cpus_call_on_demand() {
+    for (cpus, workers, is_paced) in [(1, 1, false), (1, 2, true), (3, 2, true), (3, 1_024, true), (4, 2, false),
+        (64, 64, false)] {
+        assert_eq!((cpus, workers, Pace::new(cpus, workers).is_some()), (cpus, workers, is_paced));
+    }
 }
 
 #[test]

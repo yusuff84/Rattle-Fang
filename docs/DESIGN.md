@@ -221,8 +221,9 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 
 #### Calls on demand
 
-If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy, it therefore lets one worker take report after report. This worker calls a resting one only when it falls behind: it had no rest for 100 microseconds, and fewer workers run than there are CPUs. All of these conditions must hold:
+If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy on few CPUs, it therefore lets one worker take report after report. This worker calls a resting one only when it falls behind: it had no rest for 100 microseconds, and fewer workers run than there are CPUs. All of these conditions must hold:
 
+- **Few CPUs:** the server may run on at most three. With more CPUs, calls on demand would save little, and requests that arrive together would wait for one worker although another CPU is free. The server reads its CPU affinity once, when it starts.
 - **Many reports:** waiting workers have taken at least 20 reports in the last count of about 10 ms.
 - **Fast handlers:** if the handlers of one report take 20 microseconds or more together, the workers call in advance again for 256 times as long. The time to read the request and to send the response does not count.
 - **A worker that waits for reports:** if the acceptor finds that nobody has waited for 200 microseconds or more, it calls a resting worker, and the workers call in advance for 256 times as long too. A handler can still be running, or the operating system lets other threads run.

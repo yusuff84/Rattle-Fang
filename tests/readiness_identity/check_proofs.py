@@ -283,6 +283,7 @@ NATIVE_NAMES = (
     "fang::pool::pace::a_slow_handler_ends_calls_on_demand_for_a_bounded_time",
     "fang::pool::pace::a_worker_calls_for_help_only_when_it_is_behind_and_a_cpu_is_free",
     "fang::pool::pace::a_worker_is_behind_only_while_it_finds_every_report_almost_at_once",
+    "fang::pool::pace::only_several_workers_on_few_cpus_call_on_demand",
     "fang::pool::pace::slow_handlers_that_come_back_soon_double_the_time_of_calls_in_advance",
     "fang::pool::pace::workers_call_in_advance_after_nobody_has_waited_for_a_while",
     "fang::pool::pace::workers_call_on_demand_only_with_many_reports_and_an_acceptor",
