@@ -224,7 +224,7 @@
     {
       "path": "packages/fang-postgres/src/pool.rt",
       "mode": "100644",
-      "sha": "56982fe7cdda8f05e01e8032174668bee7bfaa8d"
+      "sha": "379639e61d6bb73d0fda2ce8ab2501d31fadcd6b"
     },
     {
       "path": "packages/fang-postgres/src/protocol.rt",
@@ -234,7 +234,7 @@
     {
       "path": "packages/fang-postgres/src/slots.rt",
       "mode": "100644",
-      "sha": "54712c760009f975294aa655aa0d391ba810f971"
+      "sha": "814d3493e279554a27135e6b39d3bf6d511f0d64"
     },
     {
       "path": "packages/fang-postgres/src/wire.rt",
