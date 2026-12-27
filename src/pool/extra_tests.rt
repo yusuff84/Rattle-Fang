@@ -1290,11 +1290,14 @@ fn a_worker_calls_another_one_while_many_reports_wait() {
                 watch.pace = Some(pace::unpatrolled(2));
             }
             let mut clients = admit_ready(pool, &listener, count);
-            // This worker takes the first report and does not come back.
-            assert!(matches!(pool.next_report(&mut OnDemand::tireless(pool.epoch)), Ok(Some(_))));
+            // This worker takes the first report and is busy until the end.
+            let mut worker = OnDemand::tireless(pool.epoch);
+            assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
             if is_called { for client in &mut clients[1..] { assert_answered(client); } }
             assert_eq!((count, resting(pool)), (count, if is_called { 0 } else { 1 }));
             pool.close();
+            // When it comes back, it calls the one that still rests.
+            assert!(matches!(pool.next_report(&mut worker), Ok(Some(BELL))));
         });
     }
 }
