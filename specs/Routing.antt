@@ -154,6 +154,14 @@ abbrev pub unique : List (Entry × Origin) → Bool
 unique [] = true
 unique (route ∷ later) = not (conflicts later route.0) && unique later
 
+-- A new route comes last, conflicts with none, and has the segments of its path.
+abbrev pub Adds : (method path : List ℕ) (literal : ℕ) (before after : List (Entry × Origin)) → Type 0
+Adds method path literal before after =
+    (route : Entry × Origin)
+    × (after ≡ before ++ (route ∷ [])) × (conflicts before route.0 ≡ false)
+    × (route.0.method ≡ method) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
+    × (compiled literal path ≡ Some route.0.segments)
+
 -- ---- Allow
 
 abbrev pub by_method : Entry × Origin → Entry × Origin → Ordering

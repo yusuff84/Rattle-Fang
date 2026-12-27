@@ -85,7 +85,7 @@ pub(super) fn compile(path: &[u8], literal: usize) -> Result<Vec<Segment>, Reque
             let marker = part[0];
             let name = &part[1..];
             if marker != b':' && marker != b'*' { return Err("embedded route marker"); }
-            if !is_name(name) || has(&names, name) || names.len() == CAPTURE_LIMIT { return Err("invalid route capture"); }
+            if !is_name(name) || has(&names, name) || names.len() >= CAPTURE_LIMIT { return Err("invalid route capture"); }
             if marker == b'*' && !tail.is_empty() { return Err("nonterminal wildcard"); }
             names.push(name);
             segments.push(if marker == b'*' { Segment::Wild(name.to_vec()) } else { Segment::Param(name.to_vec()) });

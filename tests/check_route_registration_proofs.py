@@ -29,7 +29,7 @@ DEFECTS = (
     (PATTERN, "compile", "offset < literal", "offset <= literal", "first part of the pattern taken as literal"),
     (PATTERN, "compile", " || is_plain(part)", "", "plain part refused"),
     (PATTERN, "compile", " || has(&names, name)", "", "repeated capture name"),
-    (PATTERN, "compile", "names.len() == CAPTURE_LIMIT", "names.len() == CAPTURE_LIMIT + 1", "17 captures"),
+    (PATTERN, "compile", "names.len() >= CAPTURE_LIMIT", "names.len() > CAPTURE_LIMIT", "17 captures"),
     (PATTERN, "compile", "marker == b'*' && !tail.is_empty()", "false", "wildcard before the end"),
     (PATTERN, "is_alike", "(Segment::Param(_), Segment::Param(_)) => true", "(Segment::Param(_), Segment::Wild(_)) => true",
      "capture and wildcard confused"),

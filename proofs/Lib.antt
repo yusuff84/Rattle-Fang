@@ -132,6 +132,8 @@ pub suspend-timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-timer-timerfd_settime-requires-clause-buffer_4 _ = refl
 
+pub ruleset routing-default_tactic = (auto, byte_copy)
+
 pub ruleset routing-pattern-default_tactic = (auto, byte_copy, first_of_name, first_part, last_piece, length_of_values,
     marked_is_nonempty, pieces_of_rest, starts_with, values_appended)
 
@@ -195,7 +197,7 @@ routing-pattern-compile-part-preserved known =
 pub routing-table-impl-Table-into_sorted-returns-clause-sorted {𝓁} :
     needs.routing-table-impl-Table-into_sorted-returns-clause-sorted-goal {𝓁}
 routing-table-impl-Table-into_sorted-returns-clause-sorted known =
-    subst (IsSorted by_method) (sym known.deref_mut.ensures.after)
+    subst (IsSorted by_method) known.deref_mut.ensures.after
       (known.sort_unstable_by.ensures.sorts by_method
         (by_method_is_total,
           λ it two answer after reached given.

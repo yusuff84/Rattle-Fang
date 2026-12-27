@@ -159,7 +159,9 @@ fn call_handler(handler: &Handler, request: &Request, values: &mut RequestValues
     }
 }
 
-fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError> {
+fn compose_path(prefix: &[u8], local: &[u8]) -> Result<Vec<u8>, RequestError>
+    ensures { elim result [ Err _ ↦ ⊤ | Ok path ↦ path ≡ prefix.now ++ local.now ] }
+{
     if local.len() > key_limit() - prefix.len() || local.contains(&b'?') || !protocol::target(local) {
         return Err("invalid router path");
     }
@@ -229,7 +231,15 @@ struct Origin {
 }
 
 fn compile_entry(method: &[u8], path: Vec<u8>, literal: usize, handler: Handler, middleware: Vec<Step>,
-    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<(Entry, Origin), RequestError> {
+    on_error: Option<ErrorPolicy>, websocket: bool) -> Result<(Entry, Origin), RequestError>
+    ensures {
+        elim result [
+            Err _ ↦ ⊤
+          | Ok route ↦ (route.0.method ≡ method.now) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
+              × (specs.routing.compiled literal path ≡ Some route.0.segments)
+        ]
+    }
+{
     if path.len() > key_limit() || method.len() > key_limit() - path.len() || !protocol::routed_method(method) {
         return Err("invalid route method or key length");
     }
@@ -475,7 +485,15 @@ impl RouterBuilder {
     }
 
     fn add(&mut self, method: &[u8], prefix: &[u8], pattern: &[u8], handler: Handler,
-        group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError> {
+        group: &[Step], local: &[Middleware], layers: &[ContextLayer], websocket: bool) -> Result<(), RequestError>
+        ensures {
+            elim result [
+                Err _ ↦ self.new.table.routes ≡ self.old.table.routes
+              | Ok _ ↦ specs.routing.Adds method.now (prefix.now ++ pattern.now) (length prefix.now)
+                  self.old.table.routes self.new.table.routes
+            ]
+        }
+    {
         let path = compose_path(prefix, pattern)?;
         let mut middleware = group.to_vec();
         append_legacy(&mut middleware, local);
@@ -492,7 +510,9 @@ impl RouterBuilder {
     /// routes, router-wide layers and callback-error policy are used. A conflict with any
     /// route already registered here, or an invalid prefix or key, rejects the whole module
     /// and leaves this builder unchanged.
-    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError> {
+    pub(super) fn mount(&mut self, prefix: &[u8], layers: &[ContextLayer], module: RouterBuilder) -> Result<(), RequestError>
+        ensures { elim result [ Err _ ↦ self.new.table.routes ≡ self.old.table.routes | Ok _ ↦ ⊤ ] }
+    {
         if !prefix.is_empty() { compose_path(&[], prefix)?; }
         let RouterBuilder { table, global_layers, policies, .. } = module;
         let mut outer = Vec::new();
