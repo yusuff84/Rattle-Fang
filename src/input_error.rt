@@ -102,3 +102,14 @@ fn collected_errors_are_bounded() {
     assert_eq!(errors.as_slice().len(), ERROR_LIMIT);
     assert!(errors.response().is_ok());
 }
+
+#[test]
+fn long_shared_paths_keep_a_client_status() {
+    for count in [31usize, 32] {
+        let mut errors = InputErrors::new();
+        for _ in 0..count {
+            errors.keep::<u64>(Err(InputError::new(InputErrorKind::WrongType, vec![b'x'; 2048])));
+        }
+        assert!(errors.response().is_ok(), "{} errors with 2048-byte paths", count);
+    }
+}
