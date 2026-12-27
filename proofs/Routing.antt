@@ -291,6 +291,27 @@ unique_appended (first ∷ routes) route =
     grind only (unique_appended routes route, conflicts_appended routes route first.0,
       same_route_flip route.0 first.0)
 
+conflicts_before : (routes later : List (Entry × Origin)) (entry : Entry)
+    → conflicts (routes ++ later) entry ≡ false → conflicts routes entry ≡ false
+conflicts_before [] later entry _ = refl
+conflicts_before (_ ∷ routes) later entry none = grind (none, conflicts_before routes later entry)
+
+unique_before : (routes later : List (Entry × Origin)) → unique (routes ++ later) ≡ true → unique routes ≡ true
+unique_before [] later _ = refl
+unique_before (first ∷ routes) later all =
+    grind (all, unique_before routes later, conflicts_before routes later first.0)
+
+-- The first routes of a table without a conflict have none either.
+pub unique_taken : (count : ℕ) (routes : List (Entry × Origin)) → unique routes ≡ true → unique (take count routes) ≡ true
+unique_taken count routes all =
+    unique_before (take count routes) (drop count routes) (ap unique (take-append-drop count routes) ∙ all)
+
+pub keys_appended : (routes : List (Entry × Origin)) (route : Entry × Origin)
+    → keys (routes ++ (route ∷ [])) ≡ keys routes ++ ((route.0.method, route.1.path, route.1.literal) ∷ [])
+keys_appended [] route = refl
+keys_appended (first ∷ routes) route =
+    ap (λ later. (first.0.method, first.1.path, first.1.literal) ∷ later) (keys_appended routes route)
+
 conflicts_moved : (one other : List (Entry × Origin)) (entry : Entry)
     → Permᴰ one other → conflicts one entry ≡ conflicts other entry
 conflicts_moved _ _ entry Permᴰ.nil = refl

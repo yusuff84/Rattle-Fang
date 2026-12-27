@@ -87,8 +87,8 @@ routing-table-impl-Table-conflicts = record {
 }
 
 -- The routes that were there come first, and the keys that are left complete the longer table.
-abbrev pub routing-impl-RouterBuilder-add_below {𝓁} : routing-impl-RouterBuilder-add_below-given {𝓁, _}
-routing-impl-RouterBuilder-add_below = record {
+abbrev pub routing-impl-RouterBuilder-add_below {𝓁} : (g : _) → routing-impl-RouterBuilder-add_below-given {𝓁, _} g
+routing-impl-RouterBuilder-add_below g = record {
   loop-route = λ now.
       (take (length now.args.self.old.table.routes) now.self.old.table.routes ≡ now.args.self.old.table.routes)
       × (keys now.self.old.table.routes ++ keys_below now.prefix.now now.route-iterator
