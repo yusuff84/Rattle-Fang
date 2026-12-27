@@ -368,7 +368,7 @@ fn a_connection_gives_its_time_under_the_lock_of_its_slot() {
         assert!(waits(&pool, 0));
         assert_ne!(pool.due.load(Ordering::Acquire), u64::MAX);
         pool.close();
-        assert!(pool.is_empty());
+        assert!(!waits(&pool, 0));
     }
 }
 

@@ -1,8 +1,26 @@
 name: Fang HTTP/1 readiness identity and extra budget
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/pool.rt'
+      - 'src/pool/**'
+      - 'src/readiness.rt'
+      - 'src/lib.rt'
+      - 'src/protocol.rt'
+      - 'src/routing.rt'
+      - 'src/cors.rt'
+      - 'src/server.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'tests/readiness_identity/**'
+      - 'tests/extra_budget/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - '.github/workflows/readiness-identity-proofs.yml'
+  workflow_dispatch:
+
 permissions:
   contents: read
 
@@ -40,11 +58,13 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check finite exact-graph checker controls
         run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures
@@ -143,11 +163,13 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore standard library proofs checked on master
+        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Reuse checked standard library proofs
+        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Check finite exact-graph checker controls
         run: python3 -I tests/readiness_identity/check_proofs.py --graph-fixtures

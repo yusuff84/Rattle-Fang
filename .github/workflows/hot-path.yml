@@ -1,8 +1,39 @@
 name: Ordinary request path
 
 on:
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'benchmarks/fang_server.rt'
+      - 'benchmarks/BUILD.bazel'
+      - 'benchmarks/MODULE.bazel'
+      - 'benchmarks/.bazelversion'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - 'tools/hot-path/**'
+      - '.github/workflows/hot-path.yml'
+  # The result of master is what a pull request is compared with.
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'benchmarks/fang_server.rt'
+      - 'benchmarks/BUILD.bazel'
+      - 'benchmarks/MODULE.bazel'
+      - 'benchmarks/.bazelversion'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel'
+      - '.bazelversion'
+      - 'tools/hot-path/**'
+      - '.github/workflows/hot-path.yml'
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full commit hash to measure
+        type: string
+        required: true
+
 permissions:
   contents: read
   actions: read
@@ -46,11 +77,13 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Build the proof-enabled O3 server
         working-directory: measured/benchmarks
