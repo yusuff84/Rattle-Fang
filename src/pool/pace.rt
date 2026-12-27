@@ -173,8 +173,10 @@ impl Worker {
 
 /// Add a handler to the ones that have run in the same step.
 pub(crate) fn note(handlers: &mut Option<(Instant, Instant)>, start: Instant, end: Instant) {
-    let first = handlers.map_or(start, |(first, _)| first);
-    *handlers = Some((first, end));
+    match handlers {
+        Some((_, last)) => *last = end,
+        None => *handlers = Some((start, end)),
+    }
 }
 
 /// Zero if `since` is later. Another thread may have read the clock in between.
