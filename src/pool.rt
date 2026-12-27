@@ -234,6 +234,8 @@ pub(super) struct Pool<'a> {
     is_shared: AtomicBool,
     /// The number of connections that have left the listen queue.
     accepted: AtomicUsize,
+    /// Once this many have left it, nobody waits any more who did at the end of the last turn.
+    owed: AtomicUsize,
     /// Whether requests have come on open connections since new ones were last put in line.
     has_followups: AtomicBool,
 }
@@ -274,6 +276,7 @@ impl<'a> Pool<'a> {
             arrivals: RwLock::new(None),
             is_shared: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
+            owed: AtomicUsize::new(0),
             has_followups: AtomicBool::new(false),
         })
     }
@@ -523,9 +526,14 @@ impl<'a> Pool<'a> {
         let mut next = self.arrive();
         while let Some(lease) = next {
             self.serve(lease, input);
-            match (&start, Instant::try_now()) {
-                (Ok(start), Ok(now)) if now.duration_since(*start) < turn => (),
-                _ => return,
+            let is_over = match (&start, Instant::try_now()) {
+                (Ok(start), Ok(now)) => now.duration_since(*start) >= turn,
+                _ => true,
+            };
+            if is_over && self.accepted.load(Ordering::Relaxed) >= self.owed.load(Ordering::Relaxed) {
+                let waiting = self.count_arrivals().unwrap_or(0);
+                self.owed.store(self.accepted.load(Ordering::Relaxed) + waiting, Ordering::Relaxed);
+                return;
             }
             next = self.arrive();
         }
