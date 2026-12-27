@@ -1024,7 +1024,7 @@ fn a_worker_waits_for_reports_if_nobody_could_call_it_while_it_looked_for_them()
         let now = in_an_hour();
         pool.watch.lock().unwrap().pace = Some(pace::busy(cpus, now));
         let mut worker = OnDemand::new();
-        for is_wanted in [false, true, false] {
+        for (is_wanted, is_covered) in [(false, false), (true, true), (false, false), (true, false), (false, false)] {
             // Its rest is over.
             {
                 let mut watch = pool.watch.lock().unwrap();
@@ -1035,11 +1035,9 @@ fn a_worker_waits_for_reports_if_nobody_could_call_it_while_it_looked_for_them()
             // Another one begins slow work.
             if is_wanted { pool.call_cover(); }
             assert_eq!((cpus, is_wanted, pool.join_watch(&mut worker)), (cpus, is_wanted, is_wanted));
-            if is_wanted {
-                // From now on somebody waits.
-                pool.call_cover();
-                leave(&pool, &mut worker, now);
-            }
+            // From now on somebody waits.
+            if is_covered { pool.call_cover(); }
+            if is_wanted { leave(&pool, &mut worker, now); }
         }
     }
 }

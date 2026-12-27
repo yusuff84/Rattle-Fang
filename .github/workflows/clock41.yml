@@ -1,0 +1,36 @@
+name: Does a server read the clock with system calls
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  clock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Fetch the binaries of earlier runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          get() { gh run download "$1" --repo "$GITHUB_REPOSITORY" --name "$2" --dir "$RUNNER_TEMP/get" && mkdir -p "$RUNNER_TEMP/bin" && mv -f "$RUNNER_TEMP"/get/* "$RUNNER_TEMP/bin/"; }
+          get 52048976762 bin-others; get 52129368120 bin-due; get 52162608149 bin-line; get 52162608149 bin-both
+          chmod +x "$RUNNER_TEMP"/bin/*
+      - name: Count the system calls
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; cat /sys/devices/system/clocksource/clocksource0/current_clocksource
+          cc -O2 -Wall -Wextra -Werror -pthread -o "$RUNNER_TEMP/bin/storm" .github/side/storm.c
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/bin/clocks" .github/side/clocks.c
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
+          python3 -I .github/side/clock41.py "$RUNNER_TEMP/bin" due,line,both,axum

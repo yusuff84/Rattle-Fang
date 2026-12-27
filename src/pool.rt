@@ -553,11 +553,7 @@ impl<'a> Pool<'a> {
                 _ => true,
             };
             if !is_over { continue; }
-            if self.has_followups.load(Ordering::Relaxed) {
-                self.queue_arrivals();
-                let now = worker.now();
-                worker.finish(now);
-            }
+            if self.has_followups.load(Ordering::Relaxed) { self.queue_arrivals(); }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
             if self.is_crowded(spare) { thread::yield_now(); }
             start = Instant::try_now().ok();
