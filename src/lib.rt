@@ -380,8 +380,6 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
 
 /// Prepares the response of a worker that may be the only one to take reports. If the handler may be
 /// slow, another worker takes them meanwhile.
-// Not inlined, so that calls on demand stay out of the exchange loop of other servers.
-#[inline(never)]
 fn respond_on_demand<F: Fn() -> bool>(crew: &pool::Pool<'_>, dispatched: Instant, decision: Progress, service: &Service,
     response_body_limit: usize, body: &mut BodyReader, may_reuse: F,
     completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
