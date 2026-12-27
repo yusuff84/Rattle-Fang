@@ -34,7 +34,7 @@ pub(super) const WATCHERS: usize = 2;
 const MAX_CPUS: usize = 3;
 /// On demand a resting worker looks for reports once in this time for each CPU. The worker that waits for
 /// them can be late: the kernel may have woken it where another program runs, although another CPU is free.
-const LOOK_MICROS: u64 = 1_000;
+const LOOK_MICROS: u64 = 8_000;
 /// The workers count the reports of this time that came during a step, and call on demand if there
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
