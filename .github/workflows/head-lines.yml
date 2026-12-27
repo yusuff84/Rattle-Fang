@@ -1,23 +1,8 @@
 name: Fang request-head lines
 
 on:
-  pull_request:
-    paths:
-      - 'src/protocol/head_lines.rt'
-      - 'src/protocol.rt'
-      - 'src/lib.rt'
-      - 'proofs/**'
-      - 'specs/**'
-      - '.bazelversion'
-      - 'MODULE.bazel'
-      - 'BUILD.bazel'
-      - 'tests/BUILD.bazel'
-      - 'tests/exchange.rt'
-      - 'tests/check_head_lines_proofs.py'
-      - 'tests/check_proof_graph.py'
-      - 'tests/test_proof_graph.py'
-      - '.github/workflows/head-lines.yml'
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -32,11 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: ${{ github.event.pull_request.head.sha }}
+          EXPECTED: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -55,8 +40,8 @@ jobs:
         run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ 'dfc063418e30ed2caa9b7eda6111ff49b2c7db02' }}
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1

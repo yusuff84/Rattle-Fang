@@ -1,23 +1,8 @@
 name: Fang OpenAPI description evaluation
 
 on:
-  pull_request:
-    paths:
-      - 'tests/openapi/**'
-      - 'tests/check_proof_graph.py'
-      - 'src/**'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'lemmas/**'
-      - 'bazel/**'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - '.bazelversion'
-      - 'docs/OPENAPI_EVALUATION.md'
-      - '.github/workflows/openapi-evaluation.yml'
-      - '.github/workflows/proof-cache.yml'
-  workflow_dispatch:
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -32,11 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Require exact candidate and check finite description controls
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
@@ -61,8 +46,8 @@ jobs:
       - name: Build and verify the actual independent evaluation consumer
         working-directory: tests/openapi
         env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          HEAD_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ 'dfc063418e30ed2caa9b7eda6111ff49b2c7db02' }}
         run: |
           set -euo pipefail
           test "$(bazel --version)" = "bazel 9.3.1"

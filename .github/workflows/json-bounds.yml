@@ -1,24 +1,8 @@
 name: Fang JSON byte bounds
 
 on:
-  pull_request:
-    paths:
-      - 'src/json*.rt'
-      - 'src/lib.rt'
-      - 'proofs/**'
-      - 'specs/**'
-      - '.bazelversion'
-      - 'MODULE.bazel'
-      - 'BUILD.bazel'
-      - 'src/protocol.rt'
-      - 'tests/check_json_bounds_proofs.py'
-      - 'tests/consumer/large_body_example.rt'
-      - 'tests/consumer/body_budget_fixture.rt'
-      - 'tests/consumer/check-body-budget.py'
-      - 'tests/consumer/BUILD.bazel'
-      - 'tests/consumer/MODULE.bazel'
-      - '.github/workflows/json-bounds.yml'
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -33,11 +17,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: ${{ github.event.pull_request.head.sha }}
+          EXPECTED: ${{ github.sha }}
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:

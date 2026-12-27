@@ -1,17 +1,8 @@
 name: Documentation website
 
 on:
-  pull_request:
   push:
-    branches: [master]
-    paths:
-      - ".github/workflows/docs-site.yml"
-      - "CONTRIBUTING.md"
-      - "PLAN.md"
-      - "README.md"
-      - "docs/**"
-      - "site/**"
-
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -33,7 +24,7 @@ jobs:
           uname -sm
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:

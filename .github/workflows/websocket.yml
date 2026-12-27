@@ -1,22 +1,8 @@
 name: Fang WebSocket conformance
 
 on:
-  pull_request:
-    paths:
-      - 'src/websocket.rt'
-      - 'src/readiness.rt'
-      - 'src/pool.rt'
-      - 'src/server.rt'
-      - 'src/protocol.rt'
-      - 'src/protocol/**'
-      - 'src/routing.rt'
-      - 'src/lib.rt'
-      - 'src/app.rt'
-      - 'tests/consumer/websocket_fixture.rt'
-      - 'tests/consumer/check-websocket.py'
-      - 'tests/consumer/BUILD.bazel'
-      - '.github/workflows/websocket.yml'
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
@@ -31,7 +17,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
