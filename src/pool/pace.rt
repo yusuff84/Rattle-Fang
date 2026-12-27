@@ -77,6 +77,22 @@ pub(super) struct Pace {
     /// When the acceptor counted the reports, and whether there were enough.
     counted: Option<Instant>,
     is_busy: bool,
+    /// Diagnosis: first and last look, time on demand, slow handlers and their time, absences and their time, time off.
+    seen: Option<(Instant, Instant)>,
+    stats: [u64; 6],
+    covers: u64,
+    /// Diagnosis: counts and overlaps on demand, counts and overlaps in advance.
+    counts: [u64; 4],
+    /// Diagnosis: patrols, those that found nobody waiting, reports found although somebody waited.
+    patrols: [u64; 3],
+}
+
+impl Drop for Pace {
+    fn drop(&mut self) {
+        let total = self.seen.map_or(0, |(first, last)| nanos(last, first));
+        if let (Some((_, last)), Some(allowed)) = (self.seen, self.allowed) { self.stats[0] += nanos(last, allowed); }
+        println!("pace {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}", total, self.stats[0], self.stats[1], self.stats[2], self.stats[3], self.stats[4], self.stats[5], self.covers, self.counts[0], self.counts[1], self.counts[2], self.counts[3], self.patrols[0], self.patrols[1], self.patrols[2]);
+    }
 }
 
 impl Pace {
@@ -85,7 +101,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, workers, overlaps: 0, on_demand_until: None, left: None, allowed: None, advance: 0,
-            in_advance_until: None, surprised: None, counted: None, is_busy: false, departures: 0,
+            in_advance_until: None, surprised: None, counted: None, is_busy: false, seen: None, stats: [0; 6], covers: 0, counts: [0; 4], patrols: [0; 3], departures: 0,
             is_patrolled: false,
         })
     }
@@ -118,13 +134,15 @@ impl Pace {
     fn places(&self, worker: &mut OnDemand) -> usize {
         // The one that waits for reports has not taken any since this worker found one in its place.
         let stands_in = worker.stands_in == Some(self.departures);
-        if !stands_in { worker.stands_in = None; }
+        if !stands_in { worker.stands_in = None; } else { self.patrols[2] += 1; }
         worker.seen = self.departures;
         match (self.on_demand_until, worker.done) {
             (Some(until), Some(now)) if now < until && !stands_in => 1,
             _ => WATCHERS,
         }
     }
+
+    pub(super) fn has_patrols(&self) -> bool { self.cpus >= 2 }
 
     /// A worker is about to rest. Returns after which time it has to look for reports.
     fn patrol(&mut self) -> Option<Duration> {
@@ -134,16 +152,30 @@ impl Pace {
     }
 
     /// A worker makes sure that another one waits for reports. This is no call to save.
-    pub(super) fn cover(&mut self) { self.overlaps = self.overlaps.saturating_sub(1); }
+    pub(super) fn cover(&mut self) {
+        self.covers += 1;
+        self.overlaps = self.overlaps.saturating_sub(1);
+    }
 
     /// The acceptor comes back. `is_unwatched` tells whether nobody waits for reports although a
     /// worker rests. Returns whether the workers may call on demand until the next time. If not,
     /// somebody has to wait for reports from now on.
     pub(super) fn look(&mut self, now: Instant, is_unwatched: bool) -> bool {
         if let Some(left) = self.left {
-            if nanos(now, left) >= AWAY_NANOS { self.surprise(left, now, is_unwatched); }
+            let away = nanos(now, left);
+            if away >= AWAY_NANOS && self.on_demand_until.is_some() && is_unwatched {
+                self.surprise(left, now, is_unwatched);
+                self.stats[3] += 1;
+                self.stats[4] += away;
+                self.stats[1] -= 1;
+                self.stats[2] -= away;
+            }
         }
+        self.seen = Some((self.seen.map_or(now, |(first, _)| first), now));
         if self.counted.map_or(true, |since| nanos(now, since) >= COUNT_NANOS) {
+            let row = if self.on_demand_until.is_some() { 0 } else { 2 };
+            self.counts[row] += 1;
+            self.counts[row + 1] += u64::from(self.overlaps);
             self.is_busy = self.overlaps >= MANY_OVERLAPS;
             self.overlaps = 0;
             self.counted = Some(now);
@@ -154,6 +186,7 @@ impl Pace {
             if self.allowed.is_none() { self.allowed = Some(now); }
             self.on_demand_until = now.checked_add(Duration::from_millis(LEASE_MILLIS));
         } else {
+            if let Some(allowed) = self.allowed { self.stats[0] += nanos(now, allowed); }
             self.on_demand_until = None;
             self.allowed = None;
         }
@@ -173,6 +206,10 @@ impl Pace {
             let factor = if lasted < self.advance { SOON_FACTOR } else { 1 };
             self.advance = harm(nanos(now, start)).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
             self.in_advance_until = now.checked_add(Duration::from_nanos(self.advance));
+            self.stats[0] += lasted;
+            self.stats[1] += 1;
+            self.stats[2] += nanos(now, start);
+            self.stats[5] += self.advance;
             self.on_demand_until = None;
             self.allowed = None;
             self.surprised = Some(now);
@@ -266,6 +303,8 @@ impl Worker for OnDemand {
         let Some(pace) = pace else { return };
         pace.is_patrolled = false;
         if is_called { return; }
+        pace.patrols[0] += 1;
+        if is_unwatched { pace.patrols[1] += 1; }
         *self = Self { done: self.now(), ..Self::new() };
         if let Some(now) = self.done { pace.look(now, is_unwatched); }
     }

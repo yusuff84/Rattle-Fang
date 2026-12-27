@@ -345,7 +345,8 @@ impl<'a> Pool<'a> {
         let mut watch = self.watch.lock().unwrap();
         let is_unwatched = watch.is_unwatched();
         let Some(pace) = &mut watch.pace else { return TICK_MILLIS };
-        if pace.look(now, is_unwatched) { return LOOK_MILLIS; }
+        // With several CPUs a resting worker looks after the others.
+        if pace.look(now, is_unwatched) { return if pace.has_patrols() { TICK_MILLIS } else { LOOK_MILLIS }; }
         self.fill_watch(watch);
         TICK_MILLIS
     }
