@@ -112,6 +112,7 @@ fn is_alike(one: &Segment, other: &Segment) -> bool
 pub(super) fn same_shape(mut one: &[Segment], mut other: &[Segment]) -> bool
     ensures { result ≡ specs.routing.same_shape one.now other.now }
 {
+    if one.len() != other.len() { return false; }
     'segment: loop {
         let Some((first, later)) = one.split_first() else { return other.is_empty(); };
         let Some((second, rest)) = other.split_first() else { return false; };

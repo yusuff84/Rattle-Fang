@@ -38,7 +38,7 @@ DEFECTS = (
     (TABLE, "impl-Table-conflicts", "route.0.method.as_slice() == entry.method.as_slice() && ", "",
      "methods not compared"),
     (TABLE, "impl-Table-insert", "if self.conflicts(&route.0) { return false; }", "", "duplicate route added"),
-    (TABLE, "impl-Table-insert_all", "                self.routes.truncate(before);\n", "", "part of a refused module stays"),
+    (TABLE, "impl-Table-truncate", "self.routes.truncate(count);", "let _ = count;", "routes not removed"),
     (TABLE, "impl-Table-into_sorted", "one.0.method.as_slice().cmp(other.0.method.as_slice())",
      "other.0.method.as_slice().cmp(one.0.method.as_slice())", "methods in descending order"),
     (TABLE, "allowed_methods", "last != entry.method.as_slice() && ", "", "method listed twice"),
@@ -48,8 +48,9 @@ DEFECTS = (
     (ROUTING, "compile_entry", "method.len() > key_limit() - path.len()", "method.len() > key_limit()", "key too long"),
     (ROUTING, "impl-RouterBuilder-add", "compile_entry(method, path, prefix.len(), ", "compile_entry(method, path, 0, ",
      "markers of a group read as captures"),
-    (ROUTING, "impl-RouterBuilder-mount", "if self.table.insert_all(mounted) { Ok(()) }", "if !self.table.insert_all(mounted) { Ok(()) }",
-     "error after the table has changed"),
+    (ROUTING, "impl-RouterBuilder-mount", "        if mounted.is_err() { self.table.truncate(before); }\n", "",
+     "part of a refused module stays"),
+    (ROUTING, "impl-RouterBuilder-add_below", "prefix.len() + literal", "prefix.len()", "prefix of a module route read as a pattern"),
 )
 
 EQUIVALENT = (

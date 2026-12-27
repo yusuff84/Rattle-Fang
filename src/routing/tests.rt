@@ -1,4 +1,4 @@
-use super::{RouteGroup, RouterBuilder, key_limit, unused};
+use super::{RequestError, RouteGroup, RouterBuilder, key_limit, unused};
 use super::pattern::{CAPTURE_LIMIT, Segment, compile};
 
 fn shown(path: &[u8], literal: usize) -> Option<Vec<u8>> {
@@ -79,11 +79,18 @@ fn a_rejected_route_or_module_leaves_the_table_unchanged() {
         assert_eq!(builder.mount(b"/a", &[], module(patterns)), Err("duplicate route shape"));
         assert_eq!(paths(&builder), before);
     }
-    // One route of the module no longer fits below the prefix.
+    // The first refused route decides the error, whatever else is wrong in the module.
     let mut long = vec![b'x'; key_limit() - b"GET".len()];
     long[0] = b'/';
-    assert!(builder.mount(b"/m", &[], module(&[b"/first", &long])).is_err());
-    assert_eq!(paths(&builder), before);
+    let modules: [(&[&[u8]], RequestError); 3] = [
+        (&[b"/first", b"/:x", &long], "duplicate route shape"),
+        (&[b"/first", &long, b"/:x"], "invalid route method or key length"),
+        (&[b"/first", &long], "invalid route method or key length"),
+    ];
+    for (patterns, error) in modules {
+        assert_eq!(builder.mount(b"/a", &[], module(patterns)), Err(error));
+        assert_eq!(paths(&builder), before);
+    }
     builder.add_pattern(b"GET", &long, unused, &[]).unwrap();
     long.push(b'x');
     assert!(builder.add_pattern(b"GET", &long, unused, &[]).is_err());

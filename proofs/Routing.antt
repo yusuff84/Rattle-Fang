@@ -6,13 +6,13 @@ from Rattle.core.specs.Sequences.Sort use Permᴰ
 from Rattle.core.specs.Traits.Cmp use Equal, Greater, IsAtMost, IsSorted, IsTotalOrder, Less, Ordering, is_eq, list_cmp, nat_cmp
 from Rattle.fang.specs.Routing use after, all_differ, all_names, allow, ascend, before_parts, by_method, capture,
     compiled, compiled_from, conflicts, has, is_alike, is_capture, is_last, is_less, is_name, is_plain, joined, joined_onto,
-    literals, methods, names_of, no_wildcard, part_length, parts, pieces, same_bytes, same_route, same_shape, separated,
+    keys, literals, methods, names_of, no_wildcard, part_length, parts, pieces, same_bytes, same_route, same_shape, separated,
     starts, unique, values, width, wildcard_ends
 from Rattle.fang.types use routing-Entry as Entry, routing-Origin as Origin, routing-pattern-Segment as Segment
 from RattleGenerated.Prelude use None, Option, Some, ⊤, ◌≢◌
 from RattleOwnership.References use RefValue
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length, length-append, take
+from native.List use drop, length, length-append, take, take-append-drop
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use ◌↔◌
@@ -263,6 +263,12 @@ is_alike_flip (Segment.Wild _) (Segment.Literal _) = refl
 is_alike_flip (Segment.Wild _) (Segment.Param _) = refl
 is_alike_flip (Segment.Wild _) (Segment.Wild _) = refl
 
+pub same_shape_same_length : (one other : List Segment) → same_shape one other ≡ true → length one ≡ length other
+same_shape_same_length [] [] _ = refl
+same_shape_same_length [] (_ ∷ _) same = absurd (grind only same)
+same_shape_same_length (_ ∷ _) [] same = absurd (grind only same)
+same_shape_same_length (one ∷ later) (other ∷ rest) same = grind (same, same_shape_same_length later rest)
+
 same_shape_flip : (one other : List Segment) → same_shape one other ≡ same_shape other one
 same_shape_flip [] [] = refl
 same_shape_flip [] (_ ∷ _) = refl
@@ -285,24 +291,26 @@ unique_appended (first ∷ routes) route =
     grind only (unique_appended routes route, conflicts_appended routes route first.0,
       same_route_flip route.0 first.0)
 
-conflicts_with_later : (routes later : List (Entry × Origin)) (route : Entry × Origin) (entry : Entry)
-    → same_route route.0 entry ≡ true → conflicts (routes ++ (route ∷ later)) entry ≡ true
-conflicts_with_later [] later route entry same = grind only same
-conflicts_with_later (_ ∷ routes) later route entry same = grind only (conflicts_with_later routes later route entry same)
+conflicts_before : (routes later : List (Entry × Origin)) (entry : Entry)
+    → conflicts (routes ++ later) entry ≡ false → conflicts routes entry ≡ false
+conflicts_before [] later entry _ = refl
+conflicts_before (_ ∷ routes) later entry none = grind (none, conflicts_before routes later entry)
 
--- One conflict spoils every longer list.
-pub conflict_is_not_unique : (routes later : List (Entry × Origin)) (route : Entry × Origin)
-    → conflicts routes route.0 ≡ true → unique (routes ++ (route ∷ later)) ≡ false
-conflict_is_not_unique [] later route found = absurd (grind only found)
-conflict_is_not_unique (first ∷ routes) later route found =
-    by_first (same_route first.0 route.0) refl (conflict_is_not_unique routes later route)
-  where
-    by_first : (same : Bool) → same_route first.0 route.0 ≡ same
-        → (conflicts routes route.0 ≡ true → unique (routes ++ (route ∷ later)) ≡ false)
-        → unique (first ∷ (routes ++ (route ∷ later))) ≡ false
-    by_first true same _ =
-        grind only (conflicts_with_later routes later route first.0 (same_route_flip route.0 first.0 ∙ same))
-    by_first false differs rest = grind only (rest (grind only (found, differs)))
+unique_before : (routes later : List (Entry × Origin)) → unique (routes ++ later) ≡ true → unique routes ≡ true
+unique_before [] later _ = refl
+unique_before (first ∷ routes) later all =
+    grind (all, unique_before routes later, conflicts_before routes later first.0)
+
+-- The first routes of a table without a conflict have none either.
+pub unique_taken : (count : ℕ) (routes : List (Entry × Origin)) → unique routes ≡ true → unique (take count routes) ≡ true
+unique_taken count routes all =
+    unique_before (take count routes) (drop count routes) (ap unique (take-append-drop count routes) ∙ all)
+
+pub keys_appended : (routes : List (Entry × Origin)) (route : Entry × Origin)
+    → keys (routes ++ (route ∷ [])) ≡ keys routes ++ ((route.0.method, route.1.path, route.1.literal) ∷ [])
+keys_appended [] route = refl
+keys_appended (first ∷ routes) route =
+    ap (λ later. (first.0.method, first.1.path, first.1.literal) ∷ later) (keys_appended routes route)
 
 conflicts_moved : (one other : List (Entry × Origin)) (entry : Entry)
     → Permᴰ one other → conflicts one entry ≡ conflicts other entry

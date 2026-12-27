@@ -9,7 +9,7 @@ from RattleGenerated.Prelude use None, Option, Some
 from RattleLanguage.Options use any
 from RattleOwnership.References use RefValue
 from native.Bool use eqb, leb, ltb
-from native.List use drop, length
+from native.List use drop, length, take
 from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Path use ◌≡◌
@@ -171,6 +171,25 @@ Adds method path literal before after =
     × (after ≡ before ++ (route ∷ [])) × (conflicts before route.0 ≡ false)
     × (route.0.method ≡ method) × (route.1.path ≡ path) × (route.1.literal ≡ literal)
     × (compiled literal path ≡ Some route.0.segments)
+
+-- What registration keeps of a route: its method, its path and the length of the literal prefix.
+abbrev pub Key : Type 0
+Key = List ℕ × List ℕ × ℕ
+
+abbrev pub keys : List (Entry × Origin) → List Key
+keys [] = []
+keys (route ∷ later) = (route.0.method, route.1.path, route.1.literal) ∷ keys later
+
+-- The same keys below a longer literal prefix.
+abbrev pub keys_below : (prefix : List ℕ) → List (Entry × Origin) → List Key
+keys_below prefix [] = []
+keys_below prefix (route ∷ later) =
+    (route.0.method, prefix ++ route.1.path, length prefix + route.1.literal) ∷ keys_below prefix later
+
+-- The routes of a module come last, in order and below the prefix. Those that were there stay as they were.
+abbrev pub Mounts : (prefix : List ℕ) (added before after : List (Entry × Origin)) → Type 0
+Mounts prefix added before after =
+    (take (length before) after ≡ before) × (keys after ≡ keys before ++ keys_below prefix added)
 
 -- ---- Allow
 
