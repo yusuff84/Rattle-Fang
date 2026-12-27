@@ -706,7 +706,7 @@ impl Router {
         }
     }
 
-    // Use the same winner and route-shape uniqueness rule as dispatch. This
+    // Use the same winner as dispatch, and find its index by its address. This
     // extra lookup is performed only for an explicitly enabled observer.
     fn request_log_route<'a>(&'a self, request: &Request, patterns: &'a [Vec<u8>]) -> RequestLogRoute<'a> {
         if self.cors.is_some() && cors::is_preflight(request)
@@ -716,7 +716,7 @@ impl Router {
         if let Some(selected) = self.winner(request) {
             if selected.websocket != request.upgrade { return RequestLogRoute::InvalidUpgrade; }
             for (index, entry) in self.entries.iter().enumerate() {
-                if entry.method == selected.method && same_shape(&entry.segments, &selected.segments) {
+                if core::ptr::eq(entry, selected) {
                     if let Some(pattern) = patterns.get(index) {
                         return RequestLogRoute::Matched { method: entry.method.as_slice(), pattern: pattern.as_slice() };
                     }
@@ -930,4 +930,44 @@ fn completion_route_without_fixed_capability_never_runs_producer() {
     let router = builder.build().unwrap();
     let wire = crate::testing::exchange(&router, b"GET /job HTTP/1.0\r\n\r\n").unwrap();
     assert!(wire.starts_with(b"HTTP/1.0 503 Service Unavailable\r\n"));
+}
+
+#[test]
+fn request_log_labels_the_matched_registration() {
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new());
+    builder.set_request_log_sink(|_| ());
+    // The table is sorted by method, so DELETE is its first entry and PUT its last.
+    let routes: &[(&[u8], &[u8])] = &[(b"PUT", b"/a/:id"), (b"GET", b"/a/:id"), (b"DELETE", b"/a/:id"),
+        (b"GET", b"/a/:id/b"), (b"GET", b"/a/fixed"), (b"GET", b"/*rest")];
+    for &(method, pattern) in routes { builder.add_pattern(method, pattern, unused, &[]).unwrap(); }
+    builder.add_websocket_with_context(b"/ws", |_, _| panic!("a label must not run a handler"), &[]).unwrap();
+    let router = builder.build().unwrap();
+    let patterns = router.request_log.as_ref().unwrap().1.as_slice();
+
+    let matched = |method: &'static [u8], pattern: &'static [u8]| RequestLogRoute::Matched { method, pattern };
+    let cases: &[(&[u8], &[u8], bool, RequestLogRoute<'static>)] = &[
+        (b"DELETE", b"/a/1", false, matched(b"DELETE", b"/a/:id")),
+        (b"PUT", b"/a/1", false, matched(b"PUT", b"/a/:id")),
+        (b"GET", b"/a/1", false, matched(b"GET", b"/a/:id")),
+        (b"GET", b"/a/1/b?q", false, matched(b"GET", b"/a/:id/b")),
+        (b"GET", b"/a/fixed", false, matched(b"GET", b"/a/fixed")),
+        (b"GET", b"/a/1/c", false, matched(b"GET", b"/*rest")),
+        (b"GET", b"/ws", true, matched(b"GET", b"/ws")),
+        (b"GET", b"/ws", false, RequestLogRoute::InvalidUpgrade),
+        (b"GET", b"/a/1", true, RequestLogRoute::InvalidUpgrade),
+        // GET does not serve HEAD.
+        (b"HEAD", b"/a/1", false, RequestLogRoute::MethodNotAllowed),
+        (b"OPTIONS", b"/a/1", false, RequestLogRoute::MethodNotAllowed),
+        (b"GET", b"/", false, RequestLogRoute::NotFound),
+    ];
+    for &(method, target, upgrade, expected) in cases {
+        let mut request = Request::from_http2_parts(method.to_vec(), target.to_vec(), Vec::new(), Vec::new(), None);
+        request.upgrade = upgrade;
+        assert_eq!(router.request_log_route(&request, patterns), expected);
+    }
+    let headers = vec![(b"Origin".to_vec(), b"https://a.example".to_vec()),
+        (b"Access-Control-Request-Method".to_vec(), b"GET".to_vec())];
+    let preflight = Request::from_http2_parts(b"OPTIONS".to_vec(), b"/a/1".to_vec(), headers, Vec::new(), None);
+    assert_eq!(router.request_log_route(&preflight, patterns), RequestLogRoute::CorsPreflight);
 }

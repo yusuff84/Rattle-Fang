@@ -346,6 +346,7 @@ NATIVE_NAMES = (
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
+    "fang::routing::request_log_labels_the_matched_registration",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",
     "fang::server::completion_route_actual_wire_precedence_and_one_worker_progress",
