@@ -221,16 +221,14 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 
 #### Calls on demand
 
-If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy, it therefore lets one worker take report after report. All of these conditions must hold:
+If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy, it therefore lets one worker take report after report. This worker calls a resting one only when it falls behind: it had no rest for 100 microseconds, and fewer workers run than there are CPUs. All of these conditions must hold:
 
 - **Many reports:** waiting workers have taken at least 20 reports in the last count of about 10 ms.
-- **Fast handlers:** after a handler that took 20 microseconds or more, the workers call in advance again for 256 times as long. The time to read the request and to send the response does not count. If such handlers take more than 1/256 of the time, the workers always call in advance.
-- **Short steps:** a step is the time from a report until the worker comes back for the next one. It can be long although the handler is fast, because the kernel sends the response in this time and can let other threads run. After a step of 200 microseconds or more, the workers call in advance for 64 times as long.
-- **CPU time to spare:** if a worker had no rest for a millisecond and no CPU was free for another one, the workers call in advance for 64 times as long too.
-- **Nobody is away:** when the acceptor looks, no worker has been in its step for longer than 500 microseconds. Steps of more than a second, such as those of a stream, do not count.
-- **An acceptor that looks after the reports:** it comes back every millisecond and each time allows calls on demand for 4 ms. If it is late, the workers call in advance.
+- **Fast handlers:** if the handlers of one report take 20 microseconds or more, the workers call in advance again for 256 times as long. The time to read the request and to send the response does not count.
+- **A worker that waits for reports:** if the acceptor finds that nobody has waited for 200 microseconds or more, it calls a resting worker, and the workers call in advance for 256 times as long too. A handler can still be running, or the operating system lets other threads run.
+- **An acceptor that looks after the workers:** it comes back every millisecond and each time allows calls on demand for 4 ms. If it is late, the workers call in advance.
 
-One step ends calls on demand for one second at most. The worker calls a resting one when it had no rest for 100 microseconds and fewer workers run than there are CPUs. If a worker is away and nobody waits for reports, the acceptor calls a resting one. A report can thus wait for a slow handler while a worker rests, usually for less than 2 ms, but at most about one report in 1,000 meets such a handler. The operating system can delay the acceptor, so this is not a strict bound. Handlers that wait for another request of the same server still get it.
+A single event ends calls on demand for one second at most. If they end again before they have lasted as long as they were off, that time doubles. A report can thus wait for a slow handler while a worker rests, usually for less than 2 ms, but this can happen during about 1/256 of the time at most. The operating system can delay the acceptor, so neither is a strict bound. Handlers that wait for another request of the same server still get it.
 
 Serial and adaptive servers, servers with one worker and servers that cannot find out the number of CPUs do not use calls on demand. The end of admission turns them off, so the drain works as before.
 
