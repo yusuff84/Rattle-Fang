@@ -342,6 +342,10 @@ fn deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait() {
             let (_peer, source) = source_pair();
             let called = Arc::new(AtomicBool::new(false));
             let before = Instant::now();
+            // Their first waits gave a time, which could hide that the next ones give none. No connection
+            // waits during this sweep, so it leaves no time.
+            pool.sweep(before.checked_add(config.idle_timeout).unwrap()).unwrap();
+            assert_eq!(pool.due_ms.load(Ordering::Acquire), u64::MAX);
             if is_session {
                 let head = b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n".to_vec();
                 let handler: EventHandler = Box::new(|_, _| Ok(()));
@@ -715,10 +719,19 @@ fn new_connections_wait_in_line_only_with_requests_on_open_ones() {
         crate::Response::text("ok")
     }, &[]).unwrap();
     let router = builder.build().unwrap();
-    let (pool, listener) = sharing(4, Service::Compiled(&router), &config, &stop);
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let pool = Pool::new(4, Service::Compiled(&router), &config, &stop, 1).unwrap();
     let mut left = Vec::new();
     thread::scope(|scope| {
         scope.spawn(|| pool.work(0));
+        // In a server the worker already waits when it begins to accept.
+        let start = Instant::now();
+        while pool.watch.lock().unwrap().watchers == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the worker did not start");
+            thread::yield_now();
+        }
+        pool.share(listener.clone()).unwrap();
         for is_followup in [true, false] {
             for flag in [&has_begun, &may_end, &is_held, &is_released] { flag.store(false, Ordering::Release); }
             let mut client = dial(&listener, if is_followup { KEPT_REQUEST } else { b"" });
@@ -1378,6 +1391,14 @@ fn only_several_workers_of_a_server_on_few_cpus_may_call_on_demand() {
         assert_eq!((workers, fit_to_cpus(&mut pool, workers)), (workers, spare));
         assert_eq!((workers, pool.habits.is_some()), (workers, workers != 1 && cpus <= 3));
     }
+    // With wakeable admission they always call in advance.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let shutdown = readiness::Shutdown::new().unwrap();
+    let wait = readiness::AdmissionWait::new(listener.as_raw_fd(), &shutdown).unwrap();
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.admission_wait = Some(&wait);
+    fit_to_cpus(&mut pool, 2);
+    assert!(pool.habits.is_none());
 }
 
 /// Let two workers call each other on demand until a surprise. Every kind of request has been fast. No

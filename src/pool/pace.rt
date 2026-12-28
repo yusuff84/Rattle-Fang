@@ -309,6 +309,8 @@ pub(super) trait Worker {
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input);
     /// During this step the worker accepts one more connection.
     fn go_on(&mut self);
+    /// Whether this kind of worker needs the time at the end of every step.
+    fn needs_time(&self) -> bool;
     /// The step is over.
     fn finish(&mut self, now: Option<Instant>);
     /// The worker rests, while `watchers` wait for reports.
@@ -343,6 +345,7 @@ impl Worker for InAdvance {
     fn arrival(&self) -> Option<Instant> { Instant::try_now().ok() }
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(self, lease, input, false) }
     fn go_on(&mut self) {}
+    fn needs_time(&self) -> bool { false }
     fn finish(&mut self, _now: Option<Instant>) {}
     fn rest(&mut self, _pace: &mut Option<Pace>, watchers: usize) -> Rest { rest_in_advance(watchers) }
     fn look(&mut self, _pace: &mut Option<Pace>, _is_unwatched: bool) -> bool { true }
@@ -448,6 +451,7 @@ impl Worker for OnDemand {
     fn arrival(&self) -> Option<Instant> { self.clock.or_else(|| Instant::try_now().ok()) }
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(pool, lease, input, false) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
+    fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {
         self.set_clock(now);
         self.done = self.now;
