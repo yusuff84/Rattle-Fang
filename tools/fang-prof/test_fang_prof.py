@@ -2,6 +2,8 @@ import unittest
 import io
 import hashlib
 import json
+import re
+import shutil
 import subprocess
 import struct
 from unittest.mock import patch, Mock
@@ -252,6 +254,30 @@ class ProfileTests(unittest.TestCase):
         for text in ("unrelated", "anchor anchor"):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, "anchor", "span")
+
+    def test_every_anchor_matches_the_current_sources(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as temporary:
+            core = Path(temporary) / "core"
+            for name in ("src", "proofs", "tools/fang-prof", "tests/consumer",
+                         "packages/fang-https-openssl", "packages/fang-grpc/server"):
+                shutil.copytree(root / name, core / name, symlinks=True)
+            shutil.copy(root / "BUILD.bazel", core)
+            # An anchor that is missing or occurs twice raises here, before any build.
+            prepare_core.transform(core)
+            library = (core / "src/lib.rt").read_text()
+            meters = re.findall(r"static ([A-Z0-9_]+): Meter = ", (core / "src/profile_meter.rt").read_text())
+        # Each stage has one meter, even with spans at several places.
+        self.assertEqual(sorted(name.lower() for name in meters), sorted(exercise.CORE_NAMES))
+        # A whole response goes through one of these two functions, never through both.
+        senders = {}
+        for name in ("send_response", "write_response"):
+            start = library.index(f"\nfn {name}")
+            senders[name] = library[start:library.index("\n}\n", start)]
+        for name, body in senders.items():
+            self.assertEqual(body.count("&crate::profile_meter::SOCKET_WRITE, "), 1, name)
+            self.assertEqual([other for other in senders if other + "(" in body.split("{", 1)[1]], [], name)
+        self.assertEqual(library.count("&crate::profile_meter::SOCKET_WRITE, "), len(senders))
 
     def test_head_buffer_span_is_outside_the_head_loop(self):
         anchors = [anchor for anchor, stage, _ in prepare_core.INJECTIONS["src/lib.rt"] if stage == "HEAD_BUFFER"]
@@ -676,13 +702,6 @@ class ProfileTests(unittest.TestCase):
         for text in (source.replace(anchor, prepare_core.DEFERRED_PUBLISH_OLD), source + anchor):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, anchor, replacement)
-
-    def test_wait_operation_anchors_match_the_current_sources(self):
-        root = Path(__file__).resolve().parents[2]
-        for path, operations in prepare_core.WAIT_OPERATIONS.items():
-            prepared = prepare_core.instrument_wait_operations((root / path).read_text(), path)
-            for name, _ in operations:
-                self.assertEqual(prepared.count(f"span(&crate::profile_meter::{name}, 0)"), 1)
 
     def test_completion_owner_layout_keeps_exact_legacy_wait_and_dispatch_anchors(self):
         old = prepare_core.DEFERRED_LAYOUT_OLD + "\n" + prepare_core.DEFERRED_RELEASE_OLD

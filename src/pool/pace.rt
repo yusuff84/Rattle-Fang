@@ -15,7 +15,7 @@
 //! The workers compare times at every step, so a time is a number here: the nanoseconds since the pool
 //! was created. It is zero if the clock cannot be read, and then the workers call in advance.
 
-use super::{Lease, Pool};
+use super::{Exchange, Lease, Pool};
 use crate::readiness::{Readiness, MANY_REPORTS};
 #[cfg(test)]
 use crate::readiness::Wake;
@@ -58,6 +58,12 @@ const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
+/// For this long after calls on demand have begun, the workers measure every handler. Later they measure those
+/// of one step in so many, because each takes two readings of the clock. What they miss then is rare: requests
+/// wait for less than a microsecond longer on average. The number is prime, so that no pattern of requests
+/// hides a slow one.
+const WARY_NANOS: u64 = 100_000_000;
+const STEPS_PER_SAMPLE: u32 = 17;
 
 /// Which worker looks for reports now and then while the workers call on demand.
 #[derive(PartialEq)]
@@ -164,6 +170,10 @@ impl Pace {
         self.count(now);
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
+        // In advance another one waits for reports, so a slow handler delays nobody.
+        worker.is_timed = is_on_demand
+            && (now - self.on_demand_from < WARY_NANOS || worker.steps % STEPS_PER_SAMPLE == 0);
+        worker.steps = worker.steps.wrapping_add(1);
         let has_no_rest = worker.has_no_rest();
         worker.streak = if has_no_rest { worker.streak.saturating_add(1) } else { 0 };
         // Either the worker has found the report as soon as it came back, or all others are in a step.
@@ -254,6 +264,7 @@ impl Pace {
         let now = worker.now;
         if now == 0 { return true; }
         self.count(now);
+        // It is a surprise if nobody has come back for long, whatever the reason.
         if is_unwatched && self.taken != 0 && now.saturating_sub(self.taken) >= AWAY_NANOS {
             self.surprise(self.taken, now, true);
         }
@@ -288,7 +299,7 @@ impl Pace {
 /// workers of one kind only. Each kind has its own worker loop, so one that calls in advance runs no
 /// code for calls on demand.
 pub(super) trait Worker {
-    /// A report has come, or the worker stops resting. Read the clock if this kind of worker needs it.
+    /// The worker has waited for a report or has rested. Read the clock if this kind of worker needs it.
     fn wake(&mut self);
     /// The worker looks for a report, while `watchers` wait for others. Returns one that has left the kernel.
     fn come_back(&mut self, pace: &mut Option<Pace>, watchers: usize, readiness: &Readiness)
@@ -304,8 +315,6 @@ pub(super) trait Worker {
     fn stand_in(&mut self) -> bool;
     /// A step begins.
     fn begin(&mut self);
-    /// When a request has come that the worker receives first in this step.
-    fn arrival(&self) -> Option<Instant>;
     /// Answer the requests of a connection that have arrived.
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input);
     /// During this step the worker accepts one more connection.
@@ -326,9 +335,10 @@ pub(crate) trait Crew {
     /// workers call each other on demand, another one has to wait for reports.
     fn cover(&self);
     /// The handler of a request is about to run. If it may be slow, another worker has to wait for reports.
-    fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run>;
-    /// The handler has run. Returns the time if this kind of worker needs it.
-    fn end(&self, run: Option<Run>) -> Option<Instant>;
+    /// None if the worker does not measure this one.
+    fn begin(&self, method: &[u8], path: &[u8]) -> Option<Run>;
+    /// The handler has run.
+    fn end(&self, run: Run);
 }
 
 /// A worker that always calls in advance. While it answers a request, nobody has to hear from it.
@@ -343,7 +353,6 @@ impl Worker for InAdvance {
     fn take(&mut self, _pace: &mut Option<Pace>, watchers: usize, _resting: usize) -> Need { in_advance(watchers) }
     fn stand_in(&mut self) -> bool { false }
     fn begin(&mut self) {}
-    fn arrival(&self) -> Option<Instant> { Instant::try_now().ok() }
     fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(self, lease, input, false) }
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
@@ -354,8 +363,8 @@ impl Worker for InAdvance {
 
 impl Crew for InAdvance {
     fn cover(&self) {}
-    fn begin(&self, _method: &[u8], _path: &[u8], _now: Instant) -> Option<Run> { None }
-    fn end(&self, _run: Option<Run>) -> Option<Instant> { None }
+    fn begin(&self, _method: &[u8], _path: &[u8]) -> Option<Run> { None }
+    fn end(&self, _run: Run) {}
 }
 
 fn in_advance(watchers: usize) -> Need { if watchers == 0 { Need::Watcher } else { Need::Nothing } }
@@ -366,8 +375,7 @@ fn rest_in_advance(watchers: usize) -> Rest { if watchers == 0 { Rest::Not } els
 /// remembers from one step to the next.
 pub(super) struct OnDemand {
     epoch: Instant,
-    /// What it has last read from the clock, and the same as a number.
-    clock: Option<Instant>,
+    /// What it has last read from the clock.
     now: u64,
     /// When it took its last report.
     began: u64,
@@ -386,18 +394,20 @@ pub(super) struct OnDemand {
     stands_in: Option<u32>,
     /// The last patrol in which it has been active. None while it rests.
     round: Option<u32>,
+    /// How many reports it has taken, and whether it measures every handler of this step.
+    steps: u32,
+    is_timed: bool,
 }
 
 impl OnDemand {
     pub(super) fn new(epoch: Instant) -> Self {
         Self {
-            epoch, clock: None, now: 0, began: 0, done: 0, streak: 0, more: 0, only_looks: false, seen: None,
-            stands_in: None, round: None,
+            epoch, now: 0, began: 0, done: 0, streak: 0, more: 0, only_looks: false, seen: None,
+            stands_in: None, round: None, steps: 0, is_timed: false,
         }
     }
 
-    pub(super) fn set_clock(&mut self, now: Option<Instant>) {
-        self.clock = now;
+    pub(super) fn set_now(&mut self, now: Option<Instant>) {
         self.now = now.map_or(0, |now| nanos(now, self.epoch));
     }
 
@@ -405,10 +415,13 @@ impl OnDemand {
     #[cfg(test)]
     pub(super) fn tireless(epoch: Instant) -> Self {
         let mut worker = Self::new(epoch);
-        worker.set_clock(Some(Instant::now()));
+        worker.set_now(Some(Instant::now()));
         worker.streak = LONG_STREAK;
         worker
     }
+
+    #[cfg(test)]
+    pub(super) fn began(&self) -> u64 { self.began }
 
     /// Whether the worker finds its next report almost as soon as it has come back. Less than half
     /// of the last step is no rest. A fixed limit would not suit every machine.
@@ -419,7 +432,7 @@ impl OnDemand {
 
 // Without a pace the workers always call in advance.
 impl Worker for OnDemand {
-    fn wake(&mut self) { self.set_clock(Instant::try_now().ok()); }
+    fn wake(&mut self) { self.set_now(Instant::try_now().ok()); }
     fn come_back(&mut self, pace: &mut Option<Pace>, watchers: usize, readiness: &Readiness)
         -> io::Result<Option<u64>> {
         let Some(pace) = pace else { return Ok(None) };
@@ -448,18 +461,17 @@ impl Worker for OnDemand {
         self.only_looks = false;
         self.seen = None;
     }
-    // A worker that gets its first report from another one has not read the clock yet.
-    fn arrival(&self) -> Option<Instant> { self.clock.or_else(|| Instant::try_now().ok()) }
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange_from(lease, input, false) }
+    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
+        pool.exchange(&Exchange::new(pool, self.is_timed), lease, input, false)
+    }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {
-        self.set_clock(now);
+        self.set_now(now);
         self.done = self.now;
     }
     fn rest(&mut self, pace: &mut Option<Pace>, watchers: usize) -> Rest {
         let Some(pace) = pace else { return rest_in_advance(watchers) };
-        self.wake();
         pace.rest(self, watchers)
     }
     fn look(&mut self, pace: &mut Option<Pace>, is_unwatched: bool) -> bool {
@@ -1099,6 +1111,33 @@ fn workers_call_in_advance_after_nobody_has_waited_for_a_while() {
     rests(&mut pace, &mut one, now, 0);
     looks(&mut pace, &mut one, after(now, 9_000), true);
     assert!(pace.is_on_demand(after(now, 9_000)));
+}
+
+#[test]
+fn workers_measure_every_handler_at_first_and_later_those_of_some_steps() {
+    let now = START;
+    let count = |pace: &mut Pace, time| {
+        // The load stays the same.
+        pace.next_count = u64::MAX;
+        let mut one = worker();
+        (0..3 * STEPS_PER_SAMPLE).filter(|_| {
+            takes(pace, &mut one, time);
+            one.is_timed
+        }).count()
+    };
+    // In advance another worker waits for reports, so none of them can be a surprise.
+    assert_eq!(count(&mut Pace::new(1, 2).unwrap(), now), 0);
+    let every = 3 * STEPS_PER_SAMPLE as usize;
+    let mut pace = busy(1, now);
+    for (micros, steps) in [(0, every), (99_999, every), (100_000, 3), (1_000_000, 3)] {
+        assert_eq!((micros, count(&mut pace, after(now, micros))), (micros, steps));
+    }
+    // After a surprise it starts again.
+    let end = after(now, 1_000_010);
+    assert_eq!(pace.surprise(after(now, 1_000_000), end, true), 10_000);
+    for (micros, steps) in [(99, 0), (100, every), (100_099, every), (100_100, 3)] {
+        assert_eq!((micros, count(&mut pace, after(end, micros))), (micros, steps));
+    }
 }
 
 #[test]
