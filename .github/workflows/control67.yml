@@ -1,0 +1,54 @@
+name: Controls of the cheaper slot sweep
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        controls:
+          - none no-guard forget-special late-reset-again wrapped-time
+          - equivalent released-park forget-suspended ordinary-completion marked-armed
+          - unlocked-park forget-kept forget-completion ignore-stop opposite-mark
+          - unlocked-suspend forget-drained forget-busy wrong-minimum early-mark
+          - unlocked-completion forget-armed late-reset late-comparison forget-mark
+          - always-tell forget-session forget-deferred never-earlier
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check that each control has the expected result
+        env:
+          CONTROLS: ${{ matrix.controls }}
+        run: |
+          cp .github/side/control.py "$RUNNER_TEMP/control.py"; bad=0
+          for control in $CONTROLS; do
+            echo "== $control"; git checkout -q -- src; python3 -I "$RUNNER_TEMP/control.py" "$control"; git diff -- src
+            set +e
+            bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+            status=$?
+            set -e
+            grep -E 'FAILED|panicked|test result|goals that|^error|due_policy' "$RUNNER_TEMP/log" | head -20 || true
+            python3 -I "$RUNNER_TEMP/control.py" "$control" "$status" "$RUNNER_TEMP/log" || bad=1
+          done
+          exit "$bad"
