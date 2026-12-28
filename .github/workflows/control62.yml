@@ -1,4 +1,4 @@
-name: Controls of the slot sweep on the current master
+name: Controls of the cheaper slot sweep
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,10 +16,11 @@ jobs:
       matrix:
         controls:
           - none no-guard forget-special late-reset-again wrapped-time
-          - equivalent released-park forget-suspended ordinary-completion
-          - unlocked-park forget-kept forget-completion ignore-stop
-          - unlocked-suspend forget-drained forget-busy wrong-minimum
-          - unlocked-completion forget-armed late-reset late-comparison
+          - equivalent released-park forget-suspended ordinary-completion marked-armed
+          - unlocked-park forget-kept forget-completion ignore-stop opposite-mark
+          - unlocked-suspend forget-drained forget-busy wrong-minimum early-mark
+          - unlocked-completion forget-armed late-reset late-comparison forget-mark
+          - always-tell
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

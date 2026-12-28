@@ -10,10 +10,8 @@ LOOP = """            for index in 0..self.slots.len() {
             }
 """
 SPECIAL = "        let first = if connection.deferred.is_some() || connection.session.is_some() {\n            0 // These have"
-KEPT = """            if is_http && connection.drained && !missed {
-                self.expect(&slot, &connection);
-                slot.parked = Some(connection);
-"""
+MARK = "                if mem::replace(&mut slot.swept, false) { self.expect(&slot, &connection); }\n"
+SWEPT = "        slot.swept = slot.parked.is_none();\n"
 ARMED = """                connection.registered = true;
                 self.expect(&slot, &connection);
                 slot.parked = Some(connection);
@@ -29,6 +27,8 @@ COMPLETION_LOCK = """registered: false };
 BUSY = "\n                            self.expect(&slot, &lease.connection);\n"
 EXPECT = "self.expect(&slot, &connection);\n"
 DURING = "a_connection_that_parks_during_a_sweep_keeps_its_time"
+HELD = "a_connection_that_a_worker_holds_during_a_sweep_still_expires"
+FIRST = "a_new_connection_can_expire_before_the_ones_that_already_wait"
 IN_TIME = "deferred_replies_and_sessions_end_in_time"
 REFUSED = "src/pool.rt"  # The compiler must refuse these.
 REPLY = "a_completion_that_waits_during_a_sweep_ends_at_its_deadline_or_a_stop"
@@ -45,15 +45,20 @@ CONTROLS = {
     "late-reset": (POOL, [(STORE + LOOP, LOOP + STORE)], [DURING, REPLY]),
     "late-reset-again": (POOL, [(STORE + LOOP, STORE + LOOP + STORE)], [DURING, REPLY]),
     "forget-kept": (POOL, [("                if !is_over { self.expect(&slot, connection); }\n", "")], [IN_TIME]),
-    "forget-drained": (POOL, [(KEPT, without(KEPT, "                " + EXPECT))], [DURING]),
-    "forget-armed": (POOL, [(ARMED, without(ARMED, "                " + EXPECT))], [DURING]),
+    "always-tell": (POOL, [(MARK, "                " + EXPECT)], None),
+    "forget-drained": (POOL, [(MARK, "")], [DURING, HELD]),
+    "forget-mark": (POOL, [(SWEPT, "")], [DURING, HELD]),
+    "opposite-mark": (POOL, [(SWEPT, SWEPT.replace("is_none", "is_some"))], [DURING, HELD]),
+    "early-mark": (POOL, [(SWEPT, ""), ("        slot.missed = false;\n        slot.turn != identity::EXHAUSTED", "        slot.missed = false;\n        slot.swept = true;\n        slot.turn != identity::EXHAUSTED")], [DURING, HELD]),
+    "forget-armed": (POOL, [(ARMED, without(ARMED, "                " + EXPECT))], [DURING, HELD, FIRST]),
+    "marked-armed": (POOL, [(ARMED, ARMED.replace(EXPECT, "if slot.swept { self.expect(&slot, &connection); }\n"))], [FIRST]),
     "forget-special": (POOL, [(SPECIAL, SPECIAL.replace("            0 //", "            u64::MAX //"))], [IN_TIME, REPLY]),
     "forget-suspended": (POOL, [(SUSPEND, "token).is_ok() {\n")], [IN_TIME]),
     "forget-completion": (POOL, [(COMPLETION, "\n                slot.parked")], [REPLY]),
     "forget-busy": (POOL, [(BUSY, "\n")], [REPLY]),
     "ordinary-completion": (POOL, [("connection.deferred.is_some() || connection.session.is_some() {\n            0 //",
                                     "matches!(connection.deferred.as_deref(), Some(Pending::Legacy(_))) || connection.session.is_some() {\n            0 //")], [REPLY]),
-    "unlocked-park": (POOL, [(KEPT, without(KEPT, "                " + EXPECT)), (ARMED, without(ARMED, "                " + EXPECT)),
+    "unlocked-park": (POOL, [(MARK, ""), (ARMED, without(ARMED, "                " + EXPECT)),
                              (PARK_LOCK, "        " + EXPECT + PARK_LOCK)], REFUSED),
     "unlocked-suspend": (POOL, [(SUSPEND, "token).is_ok() {\n"), (SUSPEND_LOCK, "        self.expect(&slot, &lease.connection);\n" + SUSPEND_LOCK)], REFUSED),
     "unlocked-completion": (POOL, [(COMPLETION, "\n                slot.parked"),
