@@ -25,6 +25,13 @@ def layouts():
     return {"shared": (every, every), "split": (server, client), "one": (first, ",".join(rest))}
 
 
+def arms(place, others=False):
+    """The builds of Fang that differ on the CPUs of a place, and the base and Axum if they are wanted."""
+    kind = place.split("-")[0]
+    parts = {"one": ["due", "copy", "single", "pace"], "shared": ["due", "copy", "few"]}.get(kind, ["due", "copy", "pace", "few"])
+    return ["base", *parts, "axum"] if others else parts
+
+
 def balanced(names, row):
     """A Williams design. Over len(names) rows (twice as many for an odd number of names) each name has every position
     equally often and directly follows every other name equally often."""

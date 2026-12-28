@@ -121,6 +121,9 @@ NATIVE_NAMES = (
     "fang::hpack::tests::outbound_never_indexes_sensitive_fields",
     "fang::hpack::tests::partial_block_failure_discards_context_and_stays_poisoned",
     "fang::html::escapes_entities_and_preserves_other_utf8",
+    "fang::html::every_ascii_byte_is_kept_or_spelled_as_its_entity",
+    "fang::html::expansion_is_bounded_for_each_entity_width",
+    "fang::html::invalid_utf8_is_rejected",
     "fang::html::output_is_bounded_by_body_limit",
     "fang::http2_fields::authority_is_genuinely_normalized_and_rejects_ambiguous_values",
     "fang::http2_fields::buffered_response_maps_status_headers_body_and_head",
@@ -193,6 +196,9 @@ NATIVE_NAMES = (
     "fang::http2_state::unstarted_and_partial_selected_frames_have_distinct_reset_accounting",
     "fang::http2_state::window_overflow_error_scope_and_closed_updates",
     "fang::input_error::collected_errors_are_bounded",
+    "fang::input_error::first_errors_are_kept_in_order",
+    "fang::input_error::only_rules_are_unprocessable",
+    "fang::input_error::unusual_paths_are_escaped_or_refused",
     "fang::json::admission_arithmetic_never_wraps_or_spends_the_closer",
     "fang::json::depth_counts_empty_and_nonempty_containers",
     "fang::json::explicit_document_limits_and_quote_expansion",
@@ -213,6 +219,7 @@ NATIVE_NAMES = (
     "fang::json_record::nested_output_keeps_the_document_limits",
     "fang::json_record::nested_values_make_one_valid_document",
     "fang::json_record::numbers_are_written_without_loss",
+    "fang::json_record::record_error_responses_have_exact_status_and_body",
     "fang::json_record::record_errors_separate_missing_duplicate_and_wrong_fields",
     "fang::json_record::record_fields_decode_to_owned_values",
     "fang::json_record::writer_keeps_order_and_reads_back",
@@ -242,7 +249,6 @@ NATIVE_NAMES = (
     "fang::pool::an_incomplete_followup_ends_with_the_drain",
     "fang::pool::close_reaches_a_resting_worker",
     "fang::pool::completion::tests::a_completion_that_waits_during_a_sweep_ends_at_its_deadline_or_a_stop",
-    "fang::pool::completion::tests::a_connection_can_wait_for_a_completion_before_it_has_waited_for_a_request",
     "fang::pool::completion::tests::actual_cancel_with_ready_payload_while_mailbox_lock_is_held",
     "fang::pool::completion::tests::actual_del_cancel_with_late_external_producer_retains_charge",
     "fang::pool::completion::tests::actual_eventfd_publication_before_registration_and_last_body_owner",
@@ -259,33 +265,13 @@ NATIVE_NAMES = (
     "fang::pool::extra_budget::tests::concurrent_three_kinds_share_fixed_last_count_and_byte_admission",
     "fang::pool::extra_budget::tests::exact_issuer_move_and_forget_fail_closed",
     "fang::pool::extra_budget::tests::scalar_and_mixed_admission_exact_bounds",
-    "fang::pool::extra_tests::a_blocked_handler_does_not_delay_the_next_connection",
-    "fang::pool::extra_tests::a_connection_can_suspend_or_upgrade_before_it_has_waited",
-    "fang::pool::extra_tests::a_connection_can_wait_for_the_first_time_after_its_first_request",
-    "fang::pool::extra_tests::a_connection_gets_the_slot_that_a_worker_gives_back",
     "fang::pool::extra_tests::a_connection_that_parks_during_a_sweep_keeps_its_time",
-    "fang::pool::extra_tests::a_report_without_a_connection_changes_nothing",
-    "fang::pool::extra_tests::a_request_that_waits_at_the_end_of_a_turn_comes_before_the_next_connection",
-    "fang::pool::extra_tests::a_silent_connection_expires_from_the_time_a_worker_accepts_it",
-    "fang::pool::extra_tests::a_stop_takes_in_the_connections_that_nobody_has_accepted",
-    "fang::pool::extra_tests::a_worker_accepts_waiting_connections_for_one_turn",
-    "fang::pool::extra_tests::a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor",
-    "fang::pool::extra_tests::a_worker_leaves_a_failed_listener_to_the_acceptor",
-    "fang::pool::extra_tests::a_worker_looks_for_new_connections_less_often_while_none_come",
-    "fang::pool::extra_tests::a_worker_serves_every_new_connection_at_its_turn",
-    "fang::pool::extra_tests::a_worker_takes_new_connections_until_its_turn_ends",
     "fang::pool::extra_tests::actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer",
     "fang::pool::extra_tests::an_answered_connection_closes_in_time_while_no_slot_is_due",
     "fang::pool::extra_tests::deferred_replies_and_sessions_end_in_time_beside_an_ordinary_wait",
     "fang::pool::extra_tests::failed_add_and_failed_arm_refund_and_remove_the_actual_wait_registration",
     "fang::pool::extra_tests::failed_reply_start_refunds_before_any_wait_is_published",
-    "fang::pool::extra_tests::new_connections_wait_in_line_only_with_requests_on_open_ones",
-    "fang::pool::extra_tests::new_connections_wait_in_the_order_of_their_arrival",
-    "fang::pool::extra_tests::no_worker_accepts_after_a_stop_or_the_end_of_admission",
     "fang::pool::extra_tests::ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit",
-    "fang::pool::extra_tests::workers_accept_and_answer_without_an_acceptor",
-    "fang::pool::extra_tests::workers_keep_the_limit_of_connections_during_a_sweep",
-    "fang::pool::extra_tests::workers_keep_up_if_they_accept_what_has_waited_since_the_last_look",
     "fang::pool::fatal_release_excludes_first_requests",
     "fang::pool::finishing_a_last_turn_does_not_store_a_linger_in_reusable_room",
     "fang::pool::graceful_release_excludes_first_requests",
@@ -362,7 +348,6 @@ NATIVE_NAMES = (
     "fang::protocol::wrong_payload_delimiter_bytes_are_malformed_without_appending",
     "fang::readiness::a_full_close_keeps_the_tokens_of_other_registrations",
     "fang::readiness::a_lasting_registration_reports_every_arrival",
-    "fang::readiness::a_listener_tells_how_many_connections_wait",
     "fang::readiness::a_registration_reports_once_until_it_is_armed_again",
     "fang::readiness::only_lasting_registrations_report_an_end",
     "fang::readiness::reusable_wake_remains_readable_across_drain_rearm_race",
@@ -374,7 +359,6 @@ NATIVE_NAMES = (
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
     "fang::routing::pattern_grammar_and_conflicts",
-    "fang::server::a_shared_listener_serves_connections_that_the_acceptor_never_gets",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
     "fang::server::adaptive_growth_serves_more_waiting_handlers_than_minimum",
     "fang::server::completion_route_actual_wire_precedence_and_one_worker_progress",
@@ -394,8 +378,6 @@ NATIVE_NAMES = (
     "fang::server::spurious_poll_wake_backs_off_before_polling_again",
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
-    "fang::server::the_acceptor_accepts_only_what_has_waited_since_its_last_look",
-    "fang::server::the_workers_accept_only_on_a_single_cpu",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::stopped_idle_worker_does_not_start_a_followup_head_or_body_read",
     "fang::stream::nonreading_peer_fills_socket_then_releases_only_worker",
@@ -405,6 +387,9 @@ NATIVE_NAMES = (
     "fang::stream_tests::unsupported_suppressed_and_replaced_producers_never_run",
     "fang::terminal_drain_progress_does_not_restart_total_budget",
     "fang::terminal_response_survives_kernel_buffered_pipeline_tail",
+    "fang::text_input::conversions_read_the_whole_value",
+    "fang::text_input::lookup_counts_exact_names_in_order",
+    "fang::text_input::repeated_names_are_refused_without_their_values",
     "fang::text_input::text_conversions_name_the_field",
     "fang::trusted_proxies::client_is_the_nearest_untrusted_hop",
     "fang::trusted_proxies::invalid_networks_are_rejected",
@@ -976,14 +961,19 @@ CLAIMS = {
 CONTRACTS = ("fang.contracts", "fang.tests.contracts")
 CONTRACT_SIDES = (".below", ".records", ".layouts")
 STD_CONTRACTS = {"core", "access", "alloc", "global", "heap", "os", "std"}
-CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt")
+CONTRACT_SPEC_PATHS = ("specs/Lib.antt", "specs/Framing.antt", "specs/HeadLines.antt",
+                       "specs/Html.antt", "specs/InputErrors.antt", "specs/Mime.antt",
+                       "specs/RecordErrors.antt", "specs/TextInput.antt")
 LOCAL_PROOF_PATHS = ("proofs/Lib.antt", "proofs/Framing.antt",
-                     "proofs/HeadLines.antt", "proofs/Invariants.antt")
+                     "proofs/HeadLines.antt", "proofs/Html.antt",
+                     "proofs/InputErrors.antt", "proofs/Invariants.antt",
+                     "proofs/Mime.antt", "proofs/TextInput.antt")
 FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS),
                      "src/protocol.rt", "src/protocol/head_lines.rt",
                      "src/pool/extra_budget.rt", "src/pool/extra_budget/extra_policy.rt",
                      "src/pool/extra_tests.rt", "src/pool/completion.rt", "src/pool/due_policy.rt",
-                     "src/routing.rt", "src/cors.rt", "src/server.rt")
+                     "src/routing.rt", "src/cors.rt", "src/server.rt",
+                     "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt")
 
 
 def local_antt_sources(name):
@@ -3147,9 +3137,9 @@ def check_graph_data(graph):
 
         # The pinned root globs all local specs and proofs. Bind exactly the
         # named files of the current root to source artifact IDs, not just
-        # Lib.antt. Contracts read all three specs; the three Fang theorem
-        # actions read all four proofs. Only the nonlinked test theorem
-        # additionally reads the three original specs, via --spec.
+        # Lib.antt. Contracts read all the specs; the three Fang theorem
+        # actions read all the proofs. Only the nonlinked test theorem
+        # additionally reads the original specs, via --spec.
         expected = local_antt_sources(name)
         named_by_flag = {}
         local_ids = set()
