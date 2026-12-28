@@ -1,0 +1,157 @@
+name: Narrowed comparison of the cheaper slot sweep
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  fang:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: base, revision: dce855a079850ae300f01f4e996a20fa1ece9ce4 }
+          - { name: prev, revision: 1f878ffa30ad7c87fa10aea59990ed54fc214ba9 }
+          - { name: head, revision: a9c54c210b4686d181952cbef86c2d122c97cade }
+    timeout-minutes: 60
+    env:
+      REVISION: ${{ matrix.revision }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require a full commit hash
+        run: '[[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]'
+      # Only the measurement and the budget come from here. On a pull request this is its merge with the base branch,
+      # like this workflow, so both are there even if the branch is older. The server is built from REVISION.
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.REVISION }}
+          path: measured
+          persist-credentials: false
+      - name: Verify the measured checkout and test the measurement
+        run: |
+          test "$(git -C measured rev-parse HEAD)" = "$REVISION"
+          python3 -I tools/hot-path/test_hot_path.py
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server
+        working-directory: measured/benchmarks
+        run: |
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/fang_server"
+          sha256sum "$RUNNER_TEMP/fang_server"
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/bin/${{ matrix.name }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-${{ matrix.name }}
+          path: ${{ runner.temp }}/bin/
+  others:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      GOTOOLCHAIN: local
+      GOAMD64: v1
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: benchmarks/gin/go.mod
+          cache: false
+      - name: Build the client, Gin and Axum as the benchmark does
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          go build -trimpath -o "$RUNNER_TEMP/bin/client" benchmarks/client/main.go
+          (cd benchmarks/gin && go build -mod=readonly -trimpath -o "$RUNNER_TEMP/bin/gin" .)
+          cd benchmarks/axum
+          rustup toolchain install "$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)" --profile minimal
+          cargo build --release --locked
+          install -m 755 target/release/axum-server "$RUNNER_TEMP/bin/axum"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-others
+          path: ${{ runner.temp }}/bin/
+  measure:
+    needs: [fang, others]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {sample: 0, part: shared, rounds: 20}
+          - {sample: 1, part: shared, rounds: 20}
+          - {sample: 2, part: shared, rounds: 20}
+          - {sample: 3, part: shared, rounds: 20}
+          - {sample: 4, part: shared, rounds: 20}
+          - {sample: 5, part: shared, rounds: 20}
+          - {sample: 6, part: shared, rounds: 20}
+          - {sample: 7, part: shared, rounds: 20}
+          - {sample: 8, part: shared, rounds: 20}
+          - {sample: 9, part: shared, rounds: 20}
+          - {sample: 10, part: shared, rounds: 20}
+          - {sample: 11, part: shared, rounds: 20}
+          - {sample: 0, part: single, rounds: 10}
+          - {sample: 1, part: single, rounds: 10}
+          - {sample: 2, part: single, rounds: 10}
+          - {sample: 3, part: single, rounds: 10}
+          - {sample: 4, part: single, rounds: 10}
+          - {sample: 5, part: single, rounds: 10}
+          - {sample: 6, part: single, rounds: 10}
+          - {sample: 7, part: single, rounds: 10}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/built
+      - name: Measure in a separate network namespace
+        run: |
+          # Every file comes from the same kind of copy, so that no server has another page cache.
+          mkdir "$RUNNER_TEMP/bin"
+          for pair in base:base same:base prev:prev head:head twin:head axum:axum gin:gin client:client; do
+            install -m 755 "$RUNNER_TEMP/built/${pair#*:}" "$RUNNER_TEMP/bin/${pair%:*}"
+          done
+          sha256sum "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo 'no cpu.max'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          inside() {
+            sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+              env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
+          }
+          inside .github/side/narrow64.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.part }} ${{ matrix.rounds }} ${{ matrix.sample }}
