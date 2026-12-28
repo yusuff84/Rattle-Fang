@@ -1,4 +1,4 @@
-name: Controlled comparison on few CPUs
+name: Controlled comparison of the slot sweep on the current master
 
 on:
   push:
@@ -14,10 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: accept, sample: 1, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 9158078e7da2004106db7a00e61a8104237ae401}
-          - {part: accept, sample: 2, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 9158078e7da2004106db7a00e61a8104237ae401}
-          - {part: demand, sample: 1, base: 9158078e7da2004106db7a00e61a8104237ae401, head: b3423a2928e0c1e0f5008546324b348089133ed1}
-          - {part: demand, sample: 2, base: 9158078e7da2004106db7a00e61a8104237ae401, head: b3423a2928e0c1e0f5008546324b348089133ed1}
+          - {part: sweep, sample: 1, base: 64b344032e96686cedd2f38d7e6056feeba48cab, head: cef973174e27f52433f513781b73bfafde0a7399}
+          - {part: sweep, sample: 2, base: 64b344032e96686cedd2f38d7e6056feeba48cab, head: cef973174e27f52433f513781b73bfafde0a7399}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:

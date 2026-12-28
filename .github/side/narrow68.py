@@ -1,4 +1,4 @@
-"""The rate matrix of benchmarks/run.py with several Fang binaries. Arguments: directory with the binaries, output directory, placement, repetitions, number of this runner."""
+"""A few cells of the rate matrix of benchmarks/run.py, with two copies of the base and two of the head. Arguments: directory with the binaries, output directory, placement, repetitions, number of this runner."""
 import importlib.util, json, os, shutil, sys
 from pathlib import Path
 
@@ -10,7 +10,8 @@ spec = importlib.util.spec_from_file_location("run", root / "run.py")
 run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run)
 
-RATED = {"single": ("base", "same", "due", "single", "pace", "axum"), "split": ("base", "same", "due", "pace", "axum"), "shared": ("base", "same", "due", "pace", "axum")}
+RATED = dict.fromkeys(("single", "shared"), ("base", "same", "head", "twin"))
+CELLS = {"single": ((1024,), (50, 65, 80)), "shared": ((64,), (65, 80))}
 CALIBRATED = ("base", "axum", "gin")  # As in the matrix, the slowest server sets the rate of a cell.
 
 
@@ -28,8 +29,8 @@ def compact(row):
 
 
 def measure(case, binaries, output, env):
-    """One sample of the harness. Its raw times take several megabytes, so only the values stay."""
-    # A new copy of the file, as in gap_common.
+    """One sample of the harness, whose server starts from a new copy of its file. A file that stays keeps the same memory pages for the
+    whole job, and so gives one server the same small advantage in every round. The raw times take several megabytes, so only the values stay."""
     fresh = output / "server"
     shutil.copyfile(binaries[case[0]], fresh)
     fresh.chmod(0o755)
@@ -53,6 +54,7 @@ def balanced_cases(names, places, capacities, runner):
 def main():
     bin_dir, output, placement = Path(sys.argv[1]).resolve(), Path(sys.argv[2]), sys.argv[3]
     run.RATE_REPETITIONS = int(sys.argv[4])
+    run.RATE_CLIENTS, run.RATE_SHARES = CELLS[placement]
     output.mkdir(parents=True, exist_ok=True)
     binaries = {name: bin_dir / name for name in dict.fromkeys((*RATED[placement], *CALIBRATED, "client"))}
     cpus = sorted(os.sched_getaffinity(0))

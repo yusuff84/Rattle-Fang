@@ -1,4 +1,4 @@
-name: Request path of all parts
+name: Request path of the slot sweep on the current master
 
 on:
   push:
@@ -15,9 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: due, revision: 9569ecd9cd9755acb8d99df072b8cdc067a6881e }
-          - { name: first, revision: 9158078e7da2004106db7a00e61a8104237ae401 }
-          - { name: second, revision: b3423a2928e0c1e0f5008546324b348089133ed1 }
+          - { name: base, revision: 64b344032e96686cedd2f38d7e6056feeba48cab }
+          - { name: head, revision: cef973174e27f52433f513781b73bfafde0a7399 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}

@@ -1,5 +1,5 @@
 """Start a server, load it and measure both processes."""
-import json, math, os, shutil, statistics, subprocess, sys, tempfile, time
+import json, math, os, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[2] / "benchmarks"))
@@ -25,21 +25,10 @@ def layouts():
     return {"shared": (every, every), "split": (server, client), "one": (first, ",".join(rest))}
 
 
-def fresh(command):
-    """Run a new copy of the file of the server. A file that stays keeps the same memory pages for the whole job, and so gives one
-    server the same small advantage in every round. The server of the previous sample has ended."""
-    path, *options = command.split()
-    copy = Path(path).parent / "server"
-    copy.unlink(missing_ok=True)
-    shutil.copyfile(path, copy)
-    copy.chmod(0o755)
-    return [str(copy), *options]
-
-
 def arms(place, others=False):
     """The builds of Fang that differ on the CPUs of a place, and the base and Axum if they are wanted."""
     kind = place.split("-")[0]
-    parts = ["due", "copy", "single", "pace"] if kind == "one" else ["due", "copy", "pace"]
+    parts = {"one": ["due", "copy", "single", "pace"], "shared": ["due", "copy", "few"]}.get(kind, ["due", "copy", "pace", "few"])
     return ["base", *parts, "axum"] if others else parts
 
 
@@ -121,10 +110,7 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
     after = [i for i in slow if i % per and report["dial_ns"][i - 1]]
     kinds = {"first": len(first), "slow_first": sum(report["dial_ns"][i] != 0 for i in slow) / len(slow), "slow_second": len(after) / len(slow),
              "slow_early": sum(i % per < 4 for i in slow) / len(slow)}
-    # Without the delays of the client and the connect.
-    exchange = [t - sum(rest) for t, *rest in zip(report["latency_ns"], report["blocked_ns"], report["late_ns"], report["dial_ns"])]
-    parts = [sorted(t for t, dial in zip(exchange, report["dial_ns"]) if bool(dial) == is_first) for is_first in (True, False)]
-    for name, values in (("first", first), ("kept", kept), ("dial", dials), ("first_exchange", parts[0]), ("kept_exchange", parts[1])):
+    for name, values in (("first", first), ("kept", kept), ("dial", dials)):
         kinds.update({f"{name}_p{q}": values[math.ceil(len(values) * q / 100) - 1] / 1e6 for q in (50, 90, 99) if values})
     load = harness.rate_metrics(report, rate, len(cpus.split(",")))
     return seconds, count, {"errors": 0, "rps": round(count / seconds), "connections": report["connections"], "kinds": kinds,
@@ -138,7 +124,7 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
 def measure(client, command, layout, clients, batch, rate=0, total=None, keep=False, watch=None, extra=(), env=None):
     server_cpus, client_cpus = layout
     with tempfile.TemporaryFile("w+") as out:
-        server = subprocess.Popen(["taskset", "-c", server_cpus] + fresh(command), stdin=subprocess.PIPE, stdout=out)
+        server = subprocess.Popen(["taskset", "-c", server_cpus] + command.split(), stdin=subprocess.PIPE, stdout=out)
         try:
             while True:
                 out.seek(0)

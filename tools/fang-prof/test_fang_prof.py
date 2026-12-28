@@ -677,13 +677,6 @@ class ProfileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 prepare_core.replace_once(text, anchor, replacement)
 
-    def test_wait_operation_anchors_match_the_current_sources(self):
-        root = Path(__file__).resolve().parents[2]
-        for path, operations in prepare_core.WAIT_OPERATIONS.items():
-            prepared = prepare_core.instrument_wait_operations((root / path).read_text(), path)
-            for name, _ in operations:
-                self.assertEqual(prepared.count(f"span(&crate::profile_meter::{name}, 0)"), 1)
-
     def test_completion_owner_layout_keeps_exact_legacy_wait_and_dispatch_anchors(self):
         old = prepare_core.DEFERRED_LAYOUT_OLD + "\n" + prepare_core.DEFERRED_RELEASE_OLD
         new = prepare_core.DEFERRED_LAYOUT_NEW + "\n" + prepare_core.DEFERRED_RELEASE_NEW

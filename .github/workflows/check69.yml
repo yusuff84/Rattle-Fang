@@ -1,4 +1,4 @@
-name: Direct check of all parts
+name: Direct check of the slot sweep on the current master
 on:
   push:
     branches: [chore/425-sweep]
@@ -15,13 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0-3'}
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0,1'}
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0-3'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0-2'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0,1'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0'}
+          - {revision: cef973174e27f52433f513781b73bfafde0a7399, cpus: '0-3 0,1 0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -54,7 +48,7 @@ jobs:
             grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
             if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
           }
-          for repetition in 1 2 3; do run --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}'; done
+          for cpus in ${{ matrix.cpus }}; do for repetition in 1 2 3; do run --run_under="/usr/bin/taskset -c $cpus"; done; done
           exit "$failed"
   consumer:
     runs-on: ubuntu-24.04
@@ -63,13 +57,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0-3'}
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0,1'}
-          - {revision: 9158078e7da2004106db7a00e61a8104237ae401, cpus: '0'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0-3'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0-2'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0,1'}
-          - {revision: b3423a2928e0c1e0f5008546324b348089133ed1, cpus: '0'}
+          - {revision: cef973174e27f52433f513781b73bfafde0a7399, cpus: '0-3 0,1 0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -97,10 +85,10 @@ jobs:
           options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors --nocache_test_results)
           tests=(//:standalone_server_test //:interruption_example_test //:routing_loopback_test //:compose_serving_test //:context_loopback_test //:app_loopback_test
             //:large_body_example_test //:body_reader_example_test //:in_process_test //:upload_example_test //:sse_example_test //:rest_example_test //:request_log_example_test)
-          for repetition in 1 2; do bazel test "${options[@]}" --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}' "${tests[@]}"; done
+          for cpus in ${{ matrix.cpus }}; do for repetition in 1 2; do bazel test "${options[@]}" --run_under="/usr/bin/taskset -c $cpus" "${tests[@]}"; done; done
           bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
-          prefix='taskset -c ${{ matrix.cpus }}'
-          for repetition in 1 2; do
+          for cpus in ${{ matrix.cpus }} ${{ matrix.cpus }}; do
+            prefix="taskset -c $cpus"
             echo "== ${prefix:-every CPU}"
             timeout 20s $prefix python3 -I check-app-example.py
             timeout 60s $prefix python3 -I check-body-budget.py
@@ -112,7 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [9158078e7da2004106db7a00e61a8104237ae401, b3423a2928e0c1e0f5008546324b348089133ed1]
+        revision: [afcfb709695fa068cbc65cfd0619a05d6ba7002b]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
