@@ -1,8 +1,24 @@
 name: Fang JSON byte bounds
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/json*.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'src/protocol.rt'
+      - 'tests/check_json_bounds_proofs.py'
+      - 'tests/consumer/large_body_example.rt'
+      - 'tests/consumer/body_budget_fixture.rt'
+      - 'tests/consumer/check-body-budget.py'
+      - 'tests/consumer/BUILD.bazel'
+      - 'tests/consumer/MODULE.bazel'
+      - '.github/workflows/json-bounds.yml'
+
 permissions:
   contents: read
 

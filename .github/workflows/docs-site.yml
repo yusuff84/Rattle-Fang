@@ -1,8 +1,17 @@
 name: Documentation website
 
 on:
+  pull_request:
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+    paths:
+      - ".github/workflows/docs-site.yml"
+      - "CONTRIBUTING.md"
+      - "PLAN.md"
+      - "README.md"
+      - "docs/**"
+      - "site/**"
+
 permissions:
   contents: read
 

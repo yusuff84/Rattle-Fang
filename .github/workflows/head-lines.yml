@@ -1,8 +1,23 @@
 name: Fang request-head lines
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/protocol/head_lines.rt'
+      - 'src/protocol.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
+      - 'tests/check_head_lines_proofs.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/test_proof_graph.py'
+      - '.github/workflows/head-lines.yml'
+
 permissions:
   contents: read
 

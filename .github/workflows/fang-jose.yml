@@ -1,8 +1,47 @@
 name: Fang optional HS256 JWT profile
 
 on:
+  pull_request:
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+    paths:
+      - 'packages/fang-jose/**'
+      - 'packages/fang-crypto/**'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - 'packages/fang-tls-openssl/**'
+      - 'packages/fang-openssl-backend/BUILD.bazel'
+      - 'packages/fang-openssl-backend/MODULE.bazel*'
+      - 'packages/fang-openssl-backend/*.bzl'
+      - 'packages/fang-openssl-backend/build-provider.sh'
+      - 'packages/fang-openssl-backend/ci/check_graph.py'
+      - 'packages/fang-openssl-backend/include/**'
+      - 'packages/fang-openssl-backend/provenance/**'
+      - '.github/workflows/fang-jose.yml'
+      - '.bazelversion'
+  workflow_dispatch:
+
 permissions:
   contents: read
 

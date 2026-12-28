@@ -1,8 +1,24 @@
 name: Fang HTTP/2 connection close
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/http2_server.rt'
+      - 'src/http2_server/**'
+      - 'src/readiness.rt'
+      - 'src/lib.rt'
+      - 'proofs/**'
+      - 'specs/**'
+      - '.bazelversion'
+      - 'MODULE.bazel'
+      - 'BUILD.bazel'
+      - 'tests/BUILD.bazel'
+      - 'tests/exchange.rt'
+      - 'tests/check_http2_close.py'
+      - 'tests/check_proof_graph.py'
+      - 'tests/test_proof_graph.py'
+      - '.github/workflows/http2-close.yml'
+
 permissions:
   contents: read
 

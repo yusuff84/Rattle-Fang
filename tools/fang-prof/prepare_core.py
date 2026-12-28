@@ -36,7 +36,7 @@ INJECTIONS = {
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
         ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
-        ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
+        ("fn write_in_time<F: FnMut() -> Option<Duration>, C: pool::Crew>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    crew: &C, mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -70,11 +70,10 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
-        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
-        ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
-         "ADMISSION", "0"),
+        ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {", "WATCH_JOIN", "0"),
+        ("fn leave_watch<W: Worker>(&self, worker: &mut W) {", "WATCH_LEAVE", "0"),
+        ("stream: TcpStream, peer: Option<SocketAddr>,\n        now: Instant) -> Lease {", "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
         ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
@@ -182,6 +181,18 @@ HANDLERS = {
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values).map_err(ErrorClass::Typed)\n        },\n        Handler::Reading(f, _) => {\n            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values, body).map_err(ErrorClass::Typed)\n        },",
 }
 
+
+# The workers accept as well. Their calls share the stage of the acceptor's call.
+WORKER_ACCEPT = {
+    "        let accepted = listener.accept();":
+        "        let accepted = {\n"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
+        "            listener.accept()\n"
+        "        };",
+}
+
+# One call can take many reports. It shares the stage of the calls that take one.
+LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
@@ -1167,6 +1178,9 @@ def transform(root, sample_rate=16, capacity=16384):
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
+        if path == "src/readiness.rt":
+            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
+                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
@@ -1194,7 +1208,7 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in WS_POOL.items():
                 text = replace_once(text, old, new)
             stages.extend(WS_POOL_STAGES)
-            for old, new in TAIL_HANDOFFS.items():
+            for old, new in (WORKER_ACCEPT | TAIL_HANDOFFS).items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.

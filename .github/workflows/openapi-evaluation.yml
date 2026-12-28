@@ -1,8 +1,23 @@
 name: Fang OpenAPI description evaluation
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'tests/openapi/**'
+      - 'tests/check_proof_graph.py'
+      - 'src/**'
+      - 'proofs/**'
+      - 'specs/**'
+      - 'lemmas/**'
+      - 'bazel/**'
+      - 'BUILD.bazel'
+      - 'MODULE.bazel*'
+      - '.bazelversion'
+      - 'docs/OPENAPI_EVALUATION.md'
+      - '.github/workflows/openapi-evaluation.yml'
+      - '.github/workflows/proof-cache.yml'
+  workflow_dispatch:
+
 permissions:
   contents: read
 
