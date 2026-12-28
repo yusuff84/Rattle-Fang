@@ -25,6 +25,7 @@ SHARE, ANSWER = "workers_share_the_reports", "a_worker_that_is_called_finds"
 EMPTY, TOGETHER = "a_busy_worker_leaves_no_report", "reports_that_leave_the_kernel_together"
 BEGINS, GONE = "a_step_begins_with_a_report", "reports_that_have_left_the_kernel_do_not_outlive"
 GONE_ON, DURING, EXPECT = "connections_that_arrive_during_a_step", "reports_that_come_during_a_step", "workers_expect_slow_requests_after"
+LONG = "a_long_request_needs_one_call"
 UNKNOWN, TIME = "requests_of_an_unknown_kind", "only_the_time_of_the_handler"
 # What the mistakes change.
 FEW_CPUS = "if cpus > MAX_CPUS || workers < 2 { return None; }"
@@ -161,7 +162,11 @@ CONTROLS = {
     "any-end": (PACE, [("for bytes in [rest, method] {", "let _ = rest;\n        for bytes in [method] {")], KIND),
     "any-start": (PACE, [("for &word in words { hash = mix(hash, u64::from_le_bytes(word)); }", "let _ = words;")], KIND),
     "over-limit": (PACE, [("{ nanos >= SLOW_NANOS }", "{ nanos > SLOW_NANOS }")], LIMIT),
-    "no-crew": (POOL, [("{ if self.habits.is_some() { self.call_cover(); } }", "{ if self.habits.is_none() { self.call_cover(); } }")], CODE),
+    "no-crew": (POOL, [("if self.pool.habits.is_some() {", "if self.pool.habits.is_none() {")], CODE),
+    "no-pool-crew": (POOL, [("{ if self.habits.is_some() { self.call_cover(true); } }", "{ if self.habits.is_none() { self.call_cover(true); } }")], CODE),
+    "free-cover": (POOL, [("{ if self.habits.is_some() { self.call_cover(true); } }", "{ if self.habits.is_some() { self.call_cover(false); } }")], SAVE),
+    "each-read": (PACE, [("        if is_first { self.overlaps = self.overlaps.saturating_sub(1); }\n", "        let _ = is_first;\n        self.overlaps = self.overlaps.saturating_sub(1);\n")], LONG),
+    "forgets-cover": (POOL, [("!self.has_covered.replace(true)", "!self.has_covered.replace(false)")], LONG),
     "every-crew": (POOL, [("self.habits = pace.as_ref().map(|_| Habits::new());", "self.habits = Some(Habits::new());")], UNKNOWN),
     "wrong-loop": (POOL, [("if is_paced { self.work_as(", "if is_paced && spare == usize::MAX { self.work_as(")], TAKE_OVER),
     "never-finishes": (POOL, [("            worker.finish(now);\n", "            let _ = now;\n")], EMPTY),
@@ -177,8 +182,8 @@ CONTROLS = {
     "patrol-watches": (POOL, [("            Need::Patrol => true,\n", "            Need::Patrol => watch.call(),\n")], TAKE_OVER),
     "covers-nobody": (POOL, [("let is_called = watch.is_unwatched() && watch.call();", "let is_called = watch.is_unwatched() && watch.resting == 0 && watch.call();")], CODE),
     "covers-again": (POOL, [("let is_called = watch.is_unwatched() && watch.call();", "let is_called = watch.call();")], NOBODY),
-    "cover-saves": (POOL, [("        if let Some(pace) = &mut watch.pace { pace.cover(is_unwatched); }\n", "        let _ = is_unwatched;\n")], SAVE),
-    "begin-alone": (POOL, [("        self.call_cover();\n        // On one CPU", "        // On one CPU")], CODE),
+    "cover-saves": (POOL, [("        if let Some(pace) = &mut watch.pace { pace.cover(is_first, is_unwatched); }\n", "        let _ = (is_first, is_unwatched);\n")], SAVE),
+    "begin-alone": (POOL, [("        self.cover();\n        // On one CPU", "        // On one CPU")], CODE),
     "covers-every": (POOL, [("let is_covered = habits.may_be_slow(kind);", "let is_covered = habits.may_be_slow(kind) || kind < usize::MAX;")], REST),
     "surprise-watched": (POOL, [(ALONE, "{ self.resting != 0 }")], EXPECT),
     "surprise-alone": (POOL, [(ALONE, "{ self.watchers == 0 }")], EXPECT),
@@ -204,7 +209,7 @@ CONTROLS = {
     "no-cover-body": (LIB, [("&mut held, " + READ + ", &head,", "&mut held, || may_dispatch(), &head,")], CLIENT),
     "no-cover-write": (LIB, [("    if offset < wire.len() { crew.cover(); }\n", "    let _ = crew;\n")], CLIENT),
     "no-cover-response": (LIB, [("matches!(next, Next::Request), crew,", "matches!(next, Next::Request), &pool::InAdvance,")], CLIENT),
-    "no-cover-completion": (POOL, [("wire.bytes(), reuse, self,", "wire.bytes(), reuse, &InAdvance,")], CLIENT),
+    "no-cover-completion": (POOL, [("wire.bytes(), reuse, &Exchange::new(self),", "wire.bytes(), reuse, &InAdvance,")], CLIENT),
     # A call for help.
     "no-help": (PACE, [("        " + HELP + "\n", "")], HELPS),
     "helps-late": (PACE, [(HELP, HELP.replace(">=", ">"))], HELPED),

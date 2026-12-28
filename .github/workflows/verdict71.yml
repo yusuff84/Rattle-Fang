@@ -18,11 +18,11 @@ jobs:
         include:
           - {name: base, revision: e1edd7c45efb0979cbbcb20b659db88fbc29efbc, kind: bin}
           - {name: due, revision: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, kind: bin}
-          - {name: single, revision: 0ed23b303947a76b168cfedde6424065227eff91, kind: bin}
-          - {name: pace, revision: ca30a511c1729019b164cea94c85d73c3a69d159, kind: bin}
+          - {name: single, revision: 9158078e7da2004106db7a00e61a8104237ae401, kind: bin}
+          - {name: pace, revision: b3423a2928e0c1e0f5008546324b348089133ed1, kind: bin}
           - {name: due, revision: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, kind: echo}
-          - {name: single, revision: 0ed23b303947a76b168cfedde6424065227eff91, kind: echo}
-          - {name: pace, revision: ca30a511c1729019b164cea94c85d73c3a69d159, kind: echo}
+          - {name: single, revision: 9158078e7da2004106db7a00e61a8104237ae401, kind: echo}
+          - {name: pace, revision: b3423a2928e0c1e0f5008546324b348089133ed1, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

@@ -176,10 +176,11 @@ impl Pace {
         Need::Patrol
     }
 
-    /// A worker makes sure that another one waits for reports. This is no call to save. `is_unwatched`
-    /// tells that nobody waits, because it could not call anybody.
-    pub(super) fn cover(&mut self, is_unwatched: bool) {
-        self.overlaps = self.overlaps.saturating_sub(1);
+    /// A worker makes sure that another one waits for reports. This is no call to save, but its report has
+    /// needed only one. `is_first` tells that the worker has not done this for the same report before.
+    /// `is_unwatched` tells that nobody waits, because it could not call anybody.
+    pub(super) fn cover(&mut self, is_first: bool, is_unwatched: bool) {
+        if is_first { self.overlaps = self.overlaps.saturating_sub(1); }
         self.is_wanted = is_unwatched;
     }
 
@@ -449,7 +450,7 @@ impl Worker for OnDemand {
     }
     // A worker that gets its first report from another one has not read the clock yet.
     fn arrival(&self) -> Option<Instant> { self.clock.or_else(|| Instant::try_now().ok()) }
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(pool, lease, input, false) }
+    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange_from(lease, input, false) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {
@@ -670,12 +671,16 @@ fn workers_call_on_demand_only_with_many_overlaps() {
         (MANY_OVERLAPS, 1, false), (MANY_OVERLAPS + 1, 1, true)] {
         let (mut pace, mut one) = (Pace::new(1, 2).unwrap(), worker());
         // There is nothing to take from the count yet.
-        pace.cover(false);
+        pace.cover(true, false);
         for _ in 0..overlaps { assert_eq!(takes(&mut pace, &mut one, now), Need::Watcher); }
-        for _ in 0..covers { pace.cover(false); }
+        for _ in 0..covers {
+            pace.cover(true, false);
+            // The same report needs no other call.
+            pace.cover(false, false);
+        }
         assert_eq!(takes(&mut pace, &mut one, after(now, 9_999)), Need::Watcher);
         // The last report has come during a step too.
-        pace.cover(false);
+        pace.cover(true, false);
         let need = if is_on_demand { Need::Patrol } else { Need::Watcher };
         assert_eq!((overlaps, covers, takes(&mut pace, &mut one, after(now, 10_000))), (overlaps, covers, need));
     }

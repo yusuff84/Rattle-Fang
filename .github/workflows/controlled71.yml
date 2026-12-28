@@ -14,10 +14,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: accept, sample: 1, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 0ed23b303947a76b168cfedde6424065227eff91}
-          - {part: accept, sample: 2, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 0ed23b303947a76b168cfedde6424065227eff91}
-          - {part: demand, sample: 1, base: 0ed23b303947a76b168cfedde6424065227eff91, head: ca30a511c1729019b164cea94c85d73c3a69d159}
-          - {part: demand, sample: 2, base: 0ed23b303947a76b168cfedde6424065227eff91, head: ca30a511c1729019b164cea94c85d73c3a69d159}
+          - {part: accept, sample: 1, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 9158078e7da2004106db7a00e61a8104237ae401}
+          - {part: accept, sample: 2, base: 9569ecd9cd9755acb8d99df072b8cdc067a6881e, head: 9158078e7da2004106db7a00e61a8104237ae401}
+          - {part: demand, sample: 1, base: 9158078e7da2004106db7a00e61a8104237ae401, head: b3423a2928e0c1e0f5008546324b348089133ed1}
+          - {part: demand, sample: 2, base: 9158078e7da2004106db7a00e61a8104237ae401, head: b3423a2928e0c1e0f5008546324b348089133ed1}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:

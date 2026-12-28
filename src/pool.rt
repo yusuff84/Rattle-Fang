@@ -12,6 +12,7 @@ use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, write_in_time, write_response, Input, Next,
     Service, CLOSE_DRAIN_BYTES};
 use crate::websocket::{EventHandler, Session, SessionOutcome, WebSocketError};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io;
 use std::mem;
@@ -288,17 +289,30 @@ pub(super) struct Pool<'a> {
     habits: Option<Habits>,
 }
 
-/// Only the worker loop knows its kind of worker. Elsewhere the pool tells whether its workers may call each
-/// other on demand.
-impl Crew for Pool<'_> {
-    fn cover(&self) { if self.habits.is_some() { self.call_cover(); } }
+/// Hears from a worker that answers the requests of one connection. Only the worker loop knows its kind of
+/// worker. Elsewhere the pool tells whether its workers may call each other on demand.
+struct Exchange<'a, 'b> {
+    pool: &'a Pool<'b>,
+    /// The worker has already made sure that another one waits for reports. It does so before every read of
+    /// a long request.
+    has_covered: Cell<bool>,
+}
+
+impl<'a, 'b> Exchange<'a, 'b> {
+    fn new(pool: &'a Pool<'b>) -> Self { Self { pool, has_covered: Cell::new(false) } }
+}
+
+impl Crew for Exchange<'_, '_> {
+    fn cover(&self) {
+        if self.pool.habits.is_some() { self.pool.call_cover(!self.has_covered.replace(true)); }
+    }
 
     fn begin(&self, method: &[u8], path: &[u8], now: Instant) -> Option<Run> {
-        let habits = self.habits.as_ref()?;
+        let habits = self.pool.habits.as_ref()?;
         let kind = Habits::kind(method, path);
         let is_covered = habits.may_be_slow(kind);
         if !is_covered { return Some(Run { kind, start: now, is_covered }); }
-        self.call_cover();
+        self.cover();
         // On one CPU the other worker may have run first.
         Some(Run { kind, start: Instant::try_now().ok()?, is_covered })
     }
@@ -306,7 +320,7 @@ impl Crew for Pool<'_> {
     fn end(&self, run: Option<Run>) -> Option<Instant> {
         let run = run?;
         let now = Instant::try_now().ok()?;
-        self.learn(run, now);
+        self.pool.learn(run, now);
         Some(now)
     }
 }
@@ -359,11 +373,14 @@ impl<'a> Pool<'a> {
         self.watch.lock().unwrap().pace = pace;
     }
 
-    fn call_cover(&self) {
+    /// The worker is about to run code of the application that does not belong to an exchange.
+    fn cover(&self) { if self.habits.is_some() { self.call_cover(true); } }
+
+    fn call_cover(&self, is_first: bool) {
         let mut watch = self.watch.lock().unwrap();
         let is_called = watch.is_unwatched() && watch.call();
         let is_unwatched = watch.watchers == 0;
-        if let Some(pace) = &mut watch.pace { pace.cover(is_unwatched); }
+        if let Some(pace) = &mut watch.pace { pace.cover(is_first, is_unwatched); }
         drop(watch);
         if is_called { self.call.notify_one(); }
     }
@@ -788,7 +805,8 @@ impl<'a> Pool<'a> {
     }
 
     fn leave_watch<W: Worker>(&self, worker: &mut W) {
-        self.leave(self.watch.lock().unwrap(), worker);
+        let watch = self.watch.lock().unwrap();
+        self.leave(watch, worker);
     }
 
     fn leave<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
@@ -957,9 +975,9 @@ impl<'a> Pool<'a> {
         worker.exchange(self, lease, input);
     }
 
-    /// Go on with the requests behind the one that waited for its response.
+    /// Answer requests without knowing the kind of worker, for example those behind a deferred response.
     fn exchange_from(&self, lease: Lease, input: &mut Input, followup: bool) {
-        self.exchange(self, lease, input, followup);
+        self.exchange(&Exchange::new(self), lease, input, followup);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
@@ -995,7 +1013,7 @@ impl<'a> Pool<'a> {
     }
 
     fn reject_deferred(&self, mut lease: Lease, version: crate::protocol::Version, is_head: bool) {
-        // The continuation goes afterwards, and its destructor belongs to the application.
+        // If there was no room, the continuation goes afterwards. Its destructor belongs to the application.
         self.cover();
         if let (Ok(start), Some(wire)) = (Instant::try_now(), crate::protocol::application_error(version,
             crate::ApplicationError::ServiceUnavailable, is_head)) {
@@ -1260,7 +1278,7 @@ impl<'a> Pool<'a> {
                 let wire = result.into_wire(pending.reply.version, pending.reply.is_head, reuse);
                 let written = match (wire.as_ref(), Instant::try_now()) {
                     (Some(wire), Ok(start)) if start < pending.reply.owner.deadline && self.may_continue() =>
-                        write_in_time(&mut lease.connection.stream, wire.bytes(), reuse, self,
+                        write_in_time(&mut lease.connection.stream, wire.bytes(), reuse, &Exchange::new(self),
                             || remaining(start, self.config.write_timeout, self.config.write_timeout)),
                     _ => None,
                 };
@@ -1449,11 +1467,12 @@ impl<'a> Pool<'a> {
     }
 
     /// Give slots to the connections that a stop has left in the listen queue. The workers no longer
-    /// accept, and the acceptor would only have looked for connections later.
+    /// accept, and the acceptor would only have looked for connections later. If the kernel does not tell
+    /// how many wait, there can be one for each slot.
     fn admit_rest(&self) {
         let shared = self.arrivals.read().unwrap().clone();
         let Some(listener) = shared else { return };
-        for _ in 0..readiness::count_waiting(&listener).unwrap_or(0) {
+        for _ in 0..readiness::count_waiting(&listener).unwrap_or(self.slots.len()) {
             match (listener.accept(), Instant::try_now()) {
                 (Ok((stream, peer)), Ok(now)) => self.admit(stream, Some(peer), now),
                 (Err(error), _) if retry_accept(&error) => (),

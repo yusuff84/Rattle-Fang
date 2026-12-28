@@ -339,9 +339,10 @@ WAIT_OPERATIONS = {
     ),
     "src/pool.rt": (
         ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
-        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
-        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
-        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let is_full = room.lingering.len()"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        let duty = watch.join(worker, &self.readiness)?;\n"
+                            "        if let Duty::Act(_)"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        self.leave(watch, worker)"),
         ("DEFERRED_RESERVE", "self.reserve_deferred()"),
         ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
     ),

@@ -15,36 +15,37 @@ jobs:
       fail-fast: false
       matrix:
         controls:
-          - none busy-again unknown-away calls-twice begin-alone helps-crowded
-          - every-cpu keeps-count joins-on-demand still-only-looks covers-every helps-watched
-          - one-worker never-counted late-unnoticed still-seen surprise-watched rests-active
-          - fewer-cpus looks-and-waits late-watched known surprise-alone rests-twice
-          - always-busy active-again late-on-demand never-forgets begin-early helps-again
-          - no-advance never-active looks-always forgets-all always-slow fills-early
-          - busy-ends-advance goes-uncounted looks-never count-wraps slow-once fills-late
-          - stand-in-departs goes-twice looks-crowded count-shrinks no-memory fills-beside
-          - nobody-departs stands-in-for-ever rests-in-advance one-kind always-remembers fills-in-advance
-          - counts-late never-stands-in watched any-method late-forgotten lost-in-advance
-          - never-taken stands-in-without-place in-advance any-end no-cover-cancel streak-for-ever
-          - first-taken one-place advance-only any-start no-cover-suspend asks-again
-          - every-report two-places never-soon over-limit release-suspend streak-through-rest
-          - only-calls only-looks-on always-soon no-crew no-cover-resume old-place
-          - only-at-once all-patrol soon-too-long every-crew no-cover-upgrade one-less
-          - calls-on-demand patrol-unseen no-cap wrong-loop no-cover-socket called-in-vain
-          - whole-step patrol-pending advance-overflows never-finishes no-close unread-clock
-          - calls-nobody sleeps-unwatched no-square first-goes-on no-cover-reader called-without-clock
-          - never-in-advance one-round harm-wraps not-going-on no-cover-stream called-still-watches
-          - patrols-again active-stays unsurprised no-hand-over no-begin found-without-hand-over
-          - forgets-patrol never-seen any-surprise found-without-begin no-end rest-without-hand-over
-          - cover-counts same-time own-surprise waited-without-begin old-start queue-without-stand-in
-          - cover-wraps patrol-stays part-of-noticed never-wakes no-cover-head queue-after-close
-          - cover-forgets old-step whole-time call-lost no-cover-body timeless
-          - always-wanted no-clock since-report still-resting no-cover-write never-allowed
-          - still-wanted look-uncounted any-time patrol-not-woken no-cover-response allowed-everywhere
-          - always-counts watched-away closed-places patrol-watches no-cover-completion allowed-wakeable
-          - counts-longer no-away closed-takes covers-nobody no-help no-spare
-          - one-more every-away closed-rests covers-again helps-late
-          - never-ends short-away closed-looks cover-saves helps-early
+          - none keeps-count late-unnoticed known begin-alone helps-watched
+          - every-cpu never-counted late-watched never-forgets covers-every rests-active
+          - one-worker looks-and-waits late-on-demand forgets-all surprise-watched rests-twice
+          - fewer-cpus active-again looks-always count-wraps surprise-alone helps-again
+          - always-busy never-active looks-never count-shrinks begin-early fills-early
+          - no-advance goes-uncounted looks-crowded one-kind always-slow fills-late
+          - busy-ends-advance goes-twice rests-in-advance any-method slow-once fills-beside
+          - stand-in-departs stands-in-for-ever watched any-end no-memory fills-in-advance
+          - nobody-departs never-stands-in in-advance any-start always-remembers lost-in-advance
+          - counts-late stands-in-without-place advance-only over-limit late-forgotten streak-for-ever
+          - never-taken one-place never-soon no-crew no-cover-cancel asks-again
+          - first-taken two-places always-soon no-pool-crew no-cover-suspend streak-through-rest
+          - every-report only-looks-on soon-too-long free-cover release-suspend old-place
+          - only-calls all-patrol no-cap each-read no-cover-resume one-less
+          - only-at-once patrol-unseen advance-overflows forgets-cover no-cover-upgrade called-in-vain
+          - calls-on-demand patrol-pending no-square every-crew no-cover-socket unread-clock
+          - whole-step sleeps-unwatched harm-wraps wrong-loop no-close called-without-clock
+          - calls-nobody one-round unsurprised never-finishes no-cover-reader called-still-watches
+          - never-in-advance active-stays any-surprise first-goes-on no-cover-stream found-without-hand-over
+          - patrols-again never-seen own-surprise not-going-on no-begin rest-without-hand-over
+          - forgets-patrol same-time part-of-noticed no-hand-over no-end queue-without-stand-in
+          - cover-counts patrol-stays whole-time found-without-begin old-start queue-after-close
+          - cover-wraps old-step since-report waited-without-begin no-cover-head timeless
+          - cover-forgets no-clock any-time never-wakes no-cover-body never-allowed
+          - always-wanted look-uncounted closed-places call-lost no-cover-write allowed-everywhere
+          - still-wanted watched-away closed-takes still-resting no-cover-response allowed-wakeable
+          - always-counts no-away closed-rests patrol-not-woken no-cover-completion no-spare
+          - counts-longer every-away closed-looks patrol-watches no-help
+          - one-more short-away calls-twice covers-nobody helps-late
+          - never-ends unknown-away still-only-looks covers-again helps-early
+          - busy-again joins-on-demand still-seen cover-saves helps-crowded
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -52,7 +53,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control50b.py "$RUNNER_TEMP/control.py"
-          git checkout --detach ca30a511c1729019b164cea94c85d73c3a69d159
+          git checkout --detach b3423a2928e0c1e0f5008546324b348089133ed1
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:

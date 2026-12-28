@@ -36,6 +36,8 @@ FULL = "a_worker_leaves_a_connection_without_a_free_slot"
 FAILS = "a_worker_leaves_a_failed_listener"
 FIRST, STOPS = "a_worker_serves_every_new_connection", "no_worker_accepts_after"
 EMPTY, SOON = "a_report_without_a_connection", "a_connection_can_suspend_or_upgrade"
+REST = "count_waiting(&listener).unwrap_or(self.slots.len()) {"
+ENDS = "admission_ends_after_an_accept"
 SWEEP, BACK = "workers_keep_the_limit_of_connections", "a_connection_gets_the_slot_that_a_worker_gives_back"
 # On which CPUs the tests of a control run.
 CPUS = {}
@@ -82,10 +84,14 @@ CONTROLS = {
     # The connections that wait when the server stops.
     "rest-refused": (POOL, [(ADMITS_REST, "")], TAKES_IN),
     "rest-after-failure": (POOL, [(ADMITS_REST, "        self.admit_rest();\n")], STOPS),
-    "rest-of-one": (POOL, [("count_waiting(&listener).unwrap_or(0) {", "count_waiting(&listener).unwrap_or(0).min(1) {")], TAKES_IN),
+    "rest-of-one": (POOL, [(REST, REST.replace(" {", ".min(1) {"))], TAKES_IN),
+    "rest-uncounted": (POOL, [(REST, REST.replace("self.slots.len()", "0"))], "a_stop_takes_in_a_connection_that_the_kernel"),
     "silent-sweep": (POOL, [("        if let Some(listener) = self.arrivals.read().unwrap().as_ref() { self.announce(listener); }\n", "")], SWEEP),
     "after-stop": (POOL, [(CHECK + TAKE, TAKE)], STOPS),
     "keep-listener": (POOL, [("        *self.arrivals.write().unwrap() = None;\n", "")], STOPS),
+    "ends-at-once": (POOL, [("        *self.arrivals.write().unwrap() = None;\n", "        if let Ok(mut arrivals) = self.arrivals.try_write() { *arrivals = None; }\n")], ENDS),
+    "accepts-unguarded": (POOL, [("        let arrivals = self.arrivals.read().unwrap();\n        let listener = arrivals.as_ref()?;\n        if !self.may_continue()", "        let arrivals = self.arrivals.read().unwrap().clone();\n        let listener = arrivals.as_ref()?;\n        if !self.may_continue()")], ENDS),
+    "reports-again": (READINESS, [("        self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)\n", "        self.register(fd, READABLE | PEER_CLOSED, token | LASTING_TOKEN)\n")], TURNS),
     "lose-slot": (POOL, [(LEAVE, LEAVE.split("\n", 1)[1])], EMPTY),
     "lose-linger": (POOL, [(LEAVE, LEAVE.split("\n", 1)[0] + "\n        let _ = evicted;\n")], EMPTY),
     "accept-before-slot": (POOL, [(TAKE + ACCEPT, ACCEPT + TAKE)], "a_worker_leaves_a_connection_without_a_free_slot"),
@@ -107,6 +113,7 @@ CONTROLS = {
     "early-release": (POOL, [("            let _accepting = self.arrivals.write().unwrap();\n", "            drop(self.arrivals.write().unwrap());\n")], BACK),
     "every-server": (SERVER, [("{ cpus == Some(1) }", "{ cpus.is_some() }")], "the_workers_accept_only_on"),
     "no-server": (SERVER, [("{ cpus == Some(1) }", "{ cpus.is_none() }")], "the_workers_accept_only_on"),
+    "stays-with-acceptor": (SERVER, [("    let is_shared = workers_accept(cpus);\n", "    let is_shared = workers_accept(cpus) && cpus.is_none();\n")], "a_server_on_one_cpu_leaves"),
     "never-shared": (SERVER, [("shared.map_or(Ok(()), |listener| pool.share(listener))", "shared.map_or(Ok(()), |_| Ok(()))")], "a_shared_listener_serves"),
 }
 

@@ -15,16 +15,17 @@ jobs:
       fail-fast: false
       matrix:
         controls:
-          - none counts-nothing takes-none never-marks keep-listener sweep-hides
-          - no-step counts-twice other-field marks-first lose-slot sweep-blocks
-          - no-serve counts-attempts never-tells not-shared lose-linger sweep-stays
-          - no-turns acceptor-uncounted always-tells stays-in-loop accept-before-slot refuses-at-once
-          - yields-only old-goal never-queues reversed keeps-slot no-wait
-          - turn-is-over no-goal always-queues rest-refused late-clock early-release
-          - no-rearm one-late queues-one rest-after-failure suspend-unregistered every-server
-          - waits-for-handler one-early endless-turn rest-of-one upgrade-unregistered no-server
-          - one-each blind forgets-others silent-sweep completion-unregistered never-shared
-          - others-wait takes-all stays-marked after-stop unregistered
+          - none counts-twice never-tells stays-in-loop reports-again sweep-blocks
+          - no-step counts-attempts always-tells reversed lose-slot sweep-stays
+          - no-serve acceptor-uncounted never-queues rest-refused lose-linger refuses-at-once
+          - no-turns old-goal always-queues rest-after-failure accept-before-slot no-wait
+          - yields-only no-goal queues-one rest-of-one keeps-slot early-release
+          - turn-is-over one-late endless-turn rest-uncounted late-clock every-server
+          - no-rearm one-early forgets-others silent-sweep suspend-unregistered no-server
+          - waits-for-handler blind stays-marked after-stop upgrade-unregistered stays-with-acceptor
+          - one-each takes-all never-marks keep-listener completion-unregistered never-shared
+          - others-wait takes-none marks-first ends-at-once unregistered
+          - counts-nothing other-field not-shared accepts-unguarded sweep-hides
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -32,7 +33,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control69a.py "$RUNNER_TEMP/control.py"
-          git checkout --detach 0ed23b303947a76b168cfedde6424065227eff91
+          git checkout --detach 9158078e7da2004106db7a00e61a8104237ae401
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
