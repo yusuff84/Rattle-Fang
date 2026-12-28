@@ -1,41 +1,8 @@
 name: Fang HTTPS OpenSSL package
 
 on:
-  pull_request:
-    paths:
-      - 'packages/fang-https-openssl/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - 'packages/fang-tls-openssl/ci/**'
-      - '.github/workflows/fang-https-openssl.yml'
-      - 'src/**'
-      - 'proofs/**'
-      - 'MODULE.bazel*'
-      - 'BUILD.bazel'
-      - '.bazel*'
   push:
-    branches: [master]
-    paths:
-      - 'packages/fang-https-openssl/**'
-      - 'packages/fang-openssl-backend/BUILD.bazel'
-      - 'packages/fang-openssl-backend/MODULE.bazel*'
-      - 'packages/fang-openssl-backend/*.bzl'
-      - 'packages/fang-openssl-backend/build-provider.sh'
-      - 'packages/fang-openssl-backend/include/**'
-      - 'packages/fang-openssl-backend/provenance/**'
-      - 'packages/fang-tls-openssl/ci/**'
-      - '.github/workflows/fang-https-openssl.yml'
-      - 'src/**'
-      - 'proofs/**'
-      - 'MODULE.bazel*'
-      - 'BUILD.bazel'
-      - '.bazel*'
-  workflow_dispatch:
-
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 

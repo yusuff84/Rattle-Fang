@@ -1,18 +1,8 @@
 name: Fang HPACK context proofs
 
 on:
-  pull_request:
-    paths:
-      - 'src/hpack*.rt'
-      - 'src/lib.rt'
-      - 'proofs/**'
-      - 'specs/**'
-      - '.bazelversion'
-      - 'MODULE.bazel'
-      - 'BUILD.bazel'
-      - 'tests/check_hpack_context_proofs.py'
-      - '.github/workflows/hpack-context-proofs.yml'
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 

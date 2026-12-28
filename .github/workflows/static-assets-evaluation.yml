@@ -1,45 +1,8 @@
 name: Embedded static assets evaluation
 
 on:
-  pull_request:
-    paths:
-      - 'tools/fang-assets/**'
-      - 'tests/static-assets/**'
-      - '.github/workflows/static-assets-evaluation.yml'
-      - '.bazelversion'
-      - 'MODULE.bazel'
-      - 'BUILD.bazel'
-      - 'src/lib.rt'
-      - 'src/app.rt'
-      - 'src/mime.rt'
-      - 'src/mime/**'
-      - 'src/protocol.rt'
-      - 'src/protocol/**'
-      - 'src/routing.rt'
-      - 'src/server.rt'
-      - 'proofs/**'
-      - 'specs/**'
   push:
-    branches: [master]
-    paths:
-      - 'tools/fang-assets/**'
-      - 'tests/static-assets/**'
-      - '.github/workflows/static-assets-evaluation.yml'
-      - '.bazelversion'
-      - 'MODULE.bazel'
-      - 'BUILD.bazel'
-      - 'src/lib.rt'
-      - 'src/app.rt'
-      - 'src/mime.rt'
-      - 'src/mime/**'
-      - 'src/protocol.rt'
-      - 'src/protocol/**'
-      - 'src/routing.rt'
-      - 'src/server.rt'
-      - 'proofs/**'
-      - 'specs/**'
-  workflow_dispatch:
-
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 

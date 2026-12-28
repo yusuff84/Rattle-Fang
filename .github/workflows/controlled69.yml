@@ -1,4 +1,4 @@
-name: Controlled comparison of the exact candidate
+name: Controlled comparison of the slot sweep on the current master
 
 on:
   push:
@@ -14,8 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: sweep, sample: 1, base: dce855a079850ae300f01f4e996a20fa1ece9ce4, head: b4f80e0c4caff76c3148949f980729f289ad41cc}
-          - {part: sweep, sample: 2, base: dce855a079850ae300f01f4e996a20fa1ece9ce4, head: b4f80e0c4caff76c3148949f980729f289ad41cc}
+          - {part: sweep, sample: 1, base: e1edd7c45efb0979cbbcb20b659db88fbc29efbc, head: 9569ecd9cd9755acb8d99df072b8cdc067a6881e}
+          - {part: sweep, sample: 2, base: e1edd7c45efb0979cbbcb20b659db88fbc29efbc, head: 9569ecd9cd9755acb8d99df072b8cdc067a6881e}
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:

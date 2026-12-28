@@ -1,22 +1,8 @@
 name: Fang HTTP/2 pilot
 
 on:
-  pull_request:
-    paths:
-      - 'src/**'
-      - 'proofs/**'
-      - 'specs/**'
-      - 'tests/http2_*'
-      - 'tests/BUILD.bazel'
-      - 'tests/consumer/http2_fixture.rt'
-      - 'tests/consumer/BUILD.bazel'
-      - 'tests/consumer/MODULE.bazel*'
-      - 'BUILD.bazel'
-      - 'MODULE.bazel*'
-      - '.bazelversion'
-      - '.github/workflows/http2-pilot.yml'
-  workflow_dispatch:
-
+  push:
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 

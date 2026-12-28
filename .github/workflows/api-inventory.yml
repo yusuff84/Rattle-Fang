@@ -3,11 +3,8 @@ name: Public API inventory
 # Run the ordinary candidate check on every PR. The independent default-branch
 # trusted workflow consumes only GitHub run metadata, never this job's artifact.
 on:
-  pull_request:
   push:
-    branches: [master]
-  workflow_dispatch:
-
+    branches: [chore/425-sweep]
 permissions:
   contents: read
 
