@@ -1248,11 +1248,12 @@ impl<'a> Pool<'a> {
     }
 
     /// Give slots to the connections that a stop has left in the listen queue. The workers no longer
-    /// accept, and the acceptor would only have looked for connections later.
+    /// accept, and the acceptor would only have looked for connections later. If the kernel does not tell
+    /// how many wait, there can be one for each slot.
     fn admit_rest(&self) {
         let shared = self.arrivals.read().unwrap().clone();
         let Some(listener) = shared else { return };
-        for _ in 0..readiness::count_waiting(&listener).unwrap_or(0) {
+        for _ in 0..readiness::count_waiting(&listener).unwrap_or(self.slots.len()) {
             match (listener.accept(), Instant::try_now()) {
                 (Ok((stream, peer)), Ok(now)) => self.admit(stream, Some(peer), now),
                 (Err(error), _) if retry_accept(&error) => (),

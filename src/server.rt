@@ -40,7 +40,8 @@ const EHOSTUNREACH: i32 = 113;
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
-    /// Linux caps it at `net.core.somaxconn`.
+    /// Linux caps it at `net.core.somaxconn`. On one CPU it has to hold the connections
+    /// that arrive in about 20 ms, see `Server::run_concurrent`.
     pub listen_backlog: u32,
     /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
     /// must arrive within `read_timeout`, so raise both together.
@@ -189,6 +190,9 @@ impl Server {
     /// unparsed. The first request's read budget includes its wait for a worker. A
     /// follow-up can wait for one more read timeout, and its read budget starts when
     /// a worker receives it.
+    /// If the server may run on one CPU only, the workers accept connections themselves.
+    /// While they are too busy or no slot is free, a new connection can then wait about
+    /// 20 ms in the listen queue before the server takes or closes it.
     /// Uses the same one-way stop flag and idle polling interval as `run`.
     /// On stop the listener closes before accepted connections drain, and connections
     /// between requests close. At the cutoff requests that have not started are
@@ -197,7 +201,7 @@ impl Server {
     /// close waiting connections and join started workers.
     pub fn run_concurrent(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
-        concurrent_on(listener, &config, router, stop, limits, max_requests, None)
+        concurrent_on(count_cpus(), listener, &config, router, stop, limits, max_requests, None)
     }
 
     /// Serve the same fixed pool as run_concurrent with wakeable shutdown.
@@ -218,10 +222,11 @@ impl Server {
     /// owns the socket. Wait from dispatch is at most read_timeout or the
     /// earlier handler_timeout (sampled, not hard real-time). No normal,
     /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
+    /// On one CPU the workers accept connections as in run_concurrent.
     pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
         completion: CompletionConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
-        concurrent_on(listener, &config, router, stop, limits, max_requests, Some(completion))
+        concurrent_on(count_cpus(), listener, &config, router, stop, limits, max_requests, Some(completion))
     }
 
     /// Serve with an explicit bounded worker range. The acceptor adds workers
@@ -320,12 +325,15 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 /// with them for each connection.
 fn workers_accept(cpus: Option<usize>) -> bool { cpus == Some(1) }
 
-fn concurrent_on(listener: TcpListener, config: &ServerConfig, router: &Router, stop: &AtomicBool,
+/// The number of CPUs that this thread may use. None means that the system does not tell.
+fn count_cpus() -> Option<usize> { thread::available_parallelism().ok().map(|cpus| cpus.get()) }
+
+fn concurrent_on(cpus: Option<usize>, listener: TcpListener, config: &ServerConfig, router: &Router, stop: &AtomicBool,
     limits: ConcurrentConfig, max_requests: usize, completion: Option<CompletionConfig>) -> io::Result<()> {
     let listener = Arc::new(listener);
     // The accept closure owns the descriptor until admit finishes waiting.
     let fd = listener.as_raw_fd();
-    let is_shared = workers_accept(thread::available_parallelism().ok().map(|cpus| cpus.get()));
+    let is_shared = workers_accept(cpus);
     let shared = if is_shared { Some(listener.clone()) } else { None };
     let poll = || if is_shared { pause() } else { poll_listener(fd) };
     concurrent_mode(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion, None)
@@ -719,6 +727,38 @@ fn a_shared_listener_serves_connections_that_the_acceptor_never_gets() {
         let mut wire = Vec::new();
         client.read_to_end(&mut wire).unwrap();
         assert!(wire.starts_with(b"HTTP/1.0 404 Not Found\r\n"));
+        stop.store(true, Ordering::Release);
+        served.join().unwrap().unwrap();
+    });
+}
+
+#[test]
+fn a_server_on_one_cpu_leaves_new_connections_to_its_workers_at_first() {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = crate::RouterBuilder::new(&[]).build().unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let limits = ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO };
+    thread::scope(|scope| {
+        let served = scope.spawn(|| concurrent_on(Some(1), listener, &config, &router, &stop, limits, 2, None));
+        // Both slots belong to connections that can send another request.
+        let mut open = Vec::new();
+        for _ in 0..2 {
+            let mut client = TcpStream::connect(address).unwrap();
+            client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            client.write_all(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n").unwrap();
+            assert_ne!(client.read(&mut [0; 256]).unwrap(), 0);
+            open.push(client);
+        }
+        let start = Instant::now();
+        let mut refused = TcpStream::connect(address).unwrap();
+        refused.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_unanswered(&mut refused);
+        // The acceptor only refuses a connection that it has seen at its last look too.
+        assert!(start.elapsed() >= Duration::from_millis(POLL_MILLIS));
         stop.store(true, Ordering::Release);
         served.join().unwrap().unwrap();
     });
