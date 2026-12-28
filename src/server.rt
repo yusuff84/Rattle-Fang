@@ -40,8 +40,8 @@ const EHOSTUNREACH: i32 = 113;
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
-    /// Linux caps it at `net.core.somaxconn`. On one CPU it has to hold the connections
-    /// that arrive in about 20 ms, see `Server::run_concurrent`.
+    /// Linux caps it at `net.core.somaxconn`. On at most three CPUs it has to hold the
+    /// connections that arrive in about 20 ms, see `Server::run_concurrent`.
     pub listen_backlog: u32,
     /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
     /// must arrive within `read_timeout`, so raise both together.
@@ -190,9 +190,10 @@ impl Server {
     /// unparsed. The first request's read budget includes its wait for a worker. A
     /// follow-up can wait for one more read timeout, and its read budget starts when
     /// a worker receives it.
-    /// If the server may run on one CPU only, the workers accept connections themselves.
-    /// While they are too busy or no slot is free, a new connection can then wait about
-    /// 20 ms in the listen queue before the server takes or closes it.
+    /// If the server may run on at most three CPUs and has at least one worker for each,
+    /// the workers accept connections themselves. While they are too busy or no slot is
+    /// free, a new connection can then wait about 20 ms in the listen queue before the
+    /// server takes or closes it.
     /// Uses the same one-way stop flag and idle polling interval as `run`.
     /// On stop the listener closes before accepted connections drain, and connections
     /// between requests close. At the cutoff requests that have not started are
@@ -222,7 +223,7 @@ impl Server {
     /// owns the socket. Wait from dispatch is at most read_timeout or the
     /// earlier handler_timeout (sampled, not hard real-time). No normal,
     /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
-    /// On one CPU the workers accept connections as in run_concurrent.
+    /// On at most three CPUs the workers accept connections as in run_concurrent.
     pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
         completion: CompletionConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
@@ -1479,83 +1480,6 @@ fn deferred_socket_releases_the_only_worker_and_cancels_pending_on_stop() {
         for mut client in pending { assert_unanswered(&mut client); }
         assert_eq!(completed.load(Ordering::Acquire), 1);
     });
-}
-
-#[test]
-fn a_busy_server_runs_the_handler_that_another_one_waits_for() {
-    use crate::{App, Response};
-    use std::io::{Read, Write};
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicUsize;
-
-    fn ask(address: SocketAddr, request: &[u8]) -> TcpStream {
-        let mut client = TcpStream::connect(address).unwrap();
-        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        client.write_all(request).unwrap();
-        client
-    }
-
-    fn reply(mut client: TcpStream) {
-        let mut wire = Vec::new();
-        client.read_to_end(&mut wire).unwrap();
-        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
-    }
-
-    for _ in 0..3 {
-        let is_waiting = Arc::new(AtomicBool::new(false));
-        let has_run = Arc::new(AtomicBool::new(false));
-        let count = Arc::new(AtomicUsize::new(0));
-        let mut app = App::new();
-        let short = count.clone();
-        app.get(b"/short", move |_, _| {
-            short.fetch_add(1, Ordering::Release);
-            Response::text("ok")
-        }).unwrap();
-        let (waits, run) = (is_waiting.clone(), has_run.clone());
-        app.get(b"/wait", move |_, _| {
-            waits.store(true, Ordering::Release);
-            wait_for_test_flag(&run);
-            Response::text("ok")
-        }).unwrap();
-        let signal = has_run.clone();
-        app.get(b"/signal", move |_, _| {
-            signal.store(true, Ordering::Release);
-            Response::text("ok")
-        }).unwrap();
-        let router = app.into_router().unwrap();
-        let server = Server::bind("127.0.0.1:0", ServerConfig::default()).unwrap();
-        let address = server.local_addr().unwrap();
-        let (stop, is_over) = (AtomicBool::new(false), AtomicBool::new(false));
-        thread::scope(|scope| {
-            let (stop, is_over, router) = (&stop, &is_over, &router);
-            let served = scope.spawn(move || server.run_concurrent(router, stop,
-                ConcurrentConfig { workers: 2, queue_capacity: 64, drain_timeout: Duration::ZERO }));
-            // Requests that come during the step of a worker let the workers call each other on demand on few CPUs.
-            let mut clients = Vec::new();
-            for _ in 0..4 {
-                clients.push(scope.spawn(move || {
-                    while !is_over.load(Ordering::Acquire) { reply(ask(address, b"GET /short HTTP/1.0\r\n\r\n")); }
-                }));
-            }
-            let start = Instant::now();
-            while count.load(Ordering::Acquire) < 1_000 {
-                assert!(start.elapsed() < Duration::from_secs(20), "the server is too slow");
-                thread::sleep(Duration::from_millis(1));
-            }
-            // This handler is fast at first, so the workers do not expect that it is slow later.
-            has_run.store(true, Ordering::Release);
-            for _ in 0..8 { reply(ask(address, b"GET /wait HTTP/1.0\r\n\r\n")); }
-            for flag in [&has_run, &is_waiting] { flag.store(false, Ordering::Release); }
-            let waiting = ask(address, b"GET /wait HTTP/1.0\r\n\r\n");
-            wait_for_test_flag(&is_waiting);
-            reply(ask(address, b"GET /signal HTTP/1.0\r\n\r\n"));
-            reply(waiting);
-            is_over.store(true, Ordering::Release);
-            for client in clients { client.join().unwrap(); }
-            stop.store(true, Ordering::Release);
-            served.join().unwrap().unwrap();
-        });
-    }
 }
 
 #[test]

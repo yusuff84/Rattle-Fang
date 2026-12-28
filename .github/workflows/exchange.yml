@@ -151,7 +151,7 @@ jobs:
           timeout 60s python3 -I check-body-budget.py
           timeout 60s python3 -I check-sigterm.py
           # On few CPUs the workers accept connections themselves.
-          for cpus in 0 0,1; do
+          for cpus in 0 0,1 0-2; do
             timeout 20s taskset -c "$cpus" python3 -I check-app-example.py
             timeout 60s taskset -c "$cpus" python3 -I check-body-budget.py
             timeout 60s taskset -c "$cpus" python3 -I check-sigterm.py
