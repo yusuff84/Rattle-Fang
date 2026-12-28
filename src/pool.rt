@@ -24,8 +24,6 @@ use std::time::{Duration, Instant};
 const TICK_MILLIS: u64 = 10;
 /// A worker that was busy this long lets other workers run before its next report.
 const TURN_MICROS: u64 = 100;
-/// While no new connections come, the workers look for them only once in so many turns.
-const MOST_TURNS: usize = 8;
 /// Workers that wait for reports at the same time. Every report wakes a waiting
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
@@ -237,20 +235,6 @@ pub(super) struct Pool<'a> {
     accepted: AtomicUsize,
     /// Whether requests have come on open connections since new ones were last put in line.
     has_followups: AtomicBool,
-    lookout: Lookout,
-}
-
-/// When the workers look for new connections to put in line: at the end of each turn while some come, and
-/// less and less often while none do. They share the count, because under full load all of them take
-/// turns. If each one counted its own, new connections could wait for many turns of the others.
-struct Lookout {
-    /// How many turns have ended since the last look, and how many have to.
-    turns: AtomicUsize,
-    pause: AtomicUsize,
-}
-
-impl Lookout {
-    fn new() -> Self { Self { turns: AtomicUsize::new(0), pause: AtomicUsize::new(1) } }
 }
 
 impl<'a> Pool<'a> {
@@ -288,7 +272,6 @@ impl<'a> Pool<'a> {
             is_shared: AtomicBool::new(false),
             accepted: AtomicUsize::new(0),
             has_followups: AtomicBool::new(false),
-            lookout: Lookout::new(),
         })
     }
 
@@ -334,32 +317,23 @@ impl<'a> Pool<'a> {
 
     /// Put the new connections in line behind what is ready. Otherwise requests that come later on
     /// open connections would overtake them. If this takes longer than a turn, the rest follows
-    /// after the next one. Returns whether there were any.
-    fn queue_arrivals(&self, start: Instant, turn: Duration) -> bool {
+    /// after the next one.
+    fn queue_arrivals(&self, start: Instant, turn: Duration) {
         self.has_followups.store(false, Ordering::Relaxed);
-        let count = self.count_arrivals().unwrap_or(0);
-        for _ in 0..count {
-            let Some(lease) = self.arrive() else { break };
+        for _ in 0..self.count_arrivals().unwrap_or(0) {
+            let Some(lease) = self.arrive() else { return };
             let is_over = lease.connection.since.duration_since(start) >= turn;
             self.park(lease);
-            if is_over {
-                self.has_followups.store(true, Ordering::Relaxed);
-                break;
-            }
+            if is_over { return self.has_followups.store(true, Ordering::Relaxed); }
         }
-        count != 0
     }
 
     /// A turn of a worker has ended. The report of the listener has its own place in line, but if
     /// several connections come before a worker takes it, the later ones have none.
     fn end_turn(&self, now: Instant, turn: Duration) {
-        if !self.is_shared.load(Ordering::Relaxed) { return; }
-        let turns = self.lookout.turns.fetch_add(1, Ordering::Relaxed) + 1;
-        let pause = self.lookout.pause.load(Ordering::Relaxed);
-        if turns < pause || !self.has_followups.load(Ordering::Relaxed) { return; }
-        self.lookout.turns.store(0, Ordering::Relaxed);
-        let has_found = self.queue_arrivals(now, turn);
-        self.lookout.pause.store(if has_found { 1 } else { MOST_TURNS.min(2 * pause) }, Ordering::Relaxed);
+        if self.is_shared.load(Ordering::Relaxed) && self.has_followups.load(Ordering::Relaxed) {
+            self.queue_arrivals(now, turn);
+        }
     }
 
     /// The length of the listen queue, if the workers accept and the kernel tells it.

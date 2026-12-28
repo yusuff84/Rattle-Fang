@@ -279,7 +279,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::a_worker_accepts_waiting_connections_for_one_turn",
     "fang::pool::extra_tests::a_worker_leaves_a_connection_without_a_free_slot_to_the_acceptor",
     "fang::pool::extra_tests::a_worker_leaves_a_failed_listener_to_the_acceptor",
-    "fang::pool::extra_tests::a_worker_looks_for_new_connections_less_often_while_none_come",
+    "fang::pool::extra_tests::a_worker_looks_for_new_connections_after_a_turn_with_followups",
     "fang::pool::extra_tests::a_worker_serves_every_new_connection_at_its_turn",
     "fang::pool::extra_tests::a_worker_takes_new_connections_until_its_turn_ends",
     "fang::pool::extra_tests::actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer",
