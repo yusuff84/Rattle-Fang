@@ -2,7 +2,9 @@ name: Documentation
 
 on:
   push:
-    branches: [chore/425-sweep]
+    branches: [master]
+  pull_request:
+
 permissions:
   contents: read
 

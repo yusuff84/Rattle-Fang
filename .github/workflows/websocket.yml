@@ -1,8 +1,22 @@
 name: Fang WebSocket conformance
 
 on:
-  push:
-    branches: [chore/425-sweep]
+  pull_request:
+    paths:
+      - 'src/websocket.rt'
+      - 'src/readiness.rt'
+      - 'src/pool.rt'
+      - 'src/server.rt'
+      - 'src/protocol.rt'
+      - 'src/protocol/**'
+      - 'src/routing.rt'
+      - 'src/lib.rt'
+      - 'src/app.rt'
+      - 'tests/consumer/websocket_fixture.rt'
+      - 'tests/consumer/check-websocket.py'
+      - 'tests/consumer/BUILD.bazel'
+      - '.github/workflows/websocket.yml'
+
 permissions:
   contents: read
 

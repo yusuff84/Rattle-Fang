@@ -700,6 +700,45 @@ mod tests {
     }
 
     #[test]
+    fn a_connection_can_wait_for_a_completion_before_it_has_waited_for_a_request() {
+        use super::super::extra_tests::{dial, input, serve_arrival, waits};
+        use super::super::Pool;
+        use crate::{CompletionConfig, RouterBuilder, ServerConfig, Service};
+        use std::io::Read;
+        use std::net::TcpListener;
+
+        let config = ServerConfig::default();
+        let stop = AtomicBool::new(false);
+        let handoff: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+        let capture = handoff.clone();
+        let mut router = RouterBuilder::new(&[]);
+        router.add_pattern_with_completion(b"GET", b"/", 1, move |_, _, sender| {
+            *capture.lock().unwrap() = Some(sender);
+            Ok(())
+        }, &[]).unwrap();
+        let router = router.build().unwrap();
+        let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
+        pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16514 }).unwrap();
+        let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+        listener.set_nonblocking(true).unwrap();
+        pool.share(listener.clone()).unwrap();
+        let mut client = dial(&listener, b"GET / HTTP/1.0\r\n\r\n");
+        serve_arrival(&pool);
+        assert!(waits(&pool, 0));
+        let mut sender = handoff.lock().unwrap().take().unwrap();
+        assert!(sender.set_status(Status::Created));
+        assert!(sender.append(b"x"));
+        assert!(sender.publish().unwrap());
+        let token = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
+        pool.resume_completion(pool.claim(token).unwrap(), &mut input());
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 201 Created\r\n") && wire.ends_with(b"\r\n\r\nx"));
+        assert!(pool.is_empty());
+        assert_eq!(pool.extra.as_ref().unwrap().completion_counts(), (0, 0, 0, 0, 1, false));
+    }
+
+    #[test]
     fn owned_completion_checks_capacity_draft_and_cancellation() {
         let issuer = ExtraBudget::with_completion_limits(2, 16518, 3).unwrap();
         let open = AtomicBool::new(true);
