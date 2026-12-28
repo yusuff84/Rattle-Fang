@@ -718,10 +718,19 @@ fn new_connections_wait_in_line_only_with_requests_on_open_ones() {
         crate::Response::text("ok")
     }, &[]).unwrap();
     let router = builder.build().unwrap();
-    let (pool, listener) = sharing(4, Service::Compiled(&router), &config, &stop);
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let pool = Pool::new(4, Service::Compiled(&router), &config, &stop, 1).unwrap();
     let mut left = Vec::new();
     thread::scope(|scope| {
         scope.spawn(|| pool.work(0));
+        // In a server the worker already waits when it begins to accept.
+        let start = Instant::now();
+        while pool.watch.lock().unwrap().watchers == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5), "the worker did not start");
+            thread::yield_now();
+        }
+        pool.share(listener.clone()).unwrap();
         for is_followup in [true, false] {
             for flag in [&has_begun, &may_end, &is_held, &is_released] { flag.store(false, Ordering::Release); }
             let mut client = dial(&listener, if is_followup { KEPT_REQUEST } else { b"" });
