@@ -336,7 +336,7 @@ WAIT_OPERATIONS = {
     ),
     "src/pool.rt": (
         ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
-        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let is_full = room.lingering.len()"),
         ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
         ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
         ("DEFERRED_RESERVE", "self.reserve_deferred()"),
