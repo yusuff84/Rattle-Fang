@@ -49,7 +49,7 @@ fn source_pair() -> (TcpStream, TcpStream) {
     (peer, source)
 }
 
-pub(super) fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0 } }
+pub(super) fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
 
 fn deferred_reply(source: TcpStream, flag: Arc<AtomicBool>) -> Box<Reply> {
     Box::new(Reply { version: Version::V10, is_head: false,
@@ -633,8 +633,15 @@ fn a_worker_takes_new_connections_until_its_turn_ends() {
         assert_eq!(ready(&pool), LISTENER);
         // Until then the listener is silent, or the workers would never rest while a connection waits.
         assert_eq!(pool.readiness.look().unwrap(), None);
-        pool.serve_arrivals(turn, &mut input());
+        let mut input = input();
+        pool.serve_arrivals(turn, &mut input);
         assert_eq!(pool.room.lock().unwrap().free.len(), left);
+        // The worker loop goes on with the time after the last one.
+        let seen = input.seen.unwrap();
+        assert!(pool.slots.iter().all(|slot| match &slot.lock().unwrap().parked {
+            Some(connection) => connection.since <= seen,
+            None => true,
+        }));
     }
 }
 
@@ -798,9 +805,13 @@ fn a_worker_looks_for_new_connections_after_a_turn_with_followups() {
     // Without requests on open connections the report of the listener is enough.
     for (has_followups, left) in [(false, 1), (true, 0)] {
         pool.has_followups.store(has_followups, Ordering::Relaxed);
-        pool.end_turn(Instant::now(), long_turn());
+        let now = Instant::now();
+        let next = pool.end_turn(now, long_turn());
         assert_eq!(pool.count_arrivals(), Some(left));
         assert!(!pool.has_followups.load(Ordering::Relaxed));
+        // The next turn begins after the last connection has been accepted.
+        let accepted = pool.slots[0].lock().unwrap().parked.as_ref().map(|connection| connection.since);
+        assert!(next == accepted.unwrap_or(now));
     }
 }
 
