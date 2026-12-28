@@ -2080,18 +2080,44 @@ fn a_worker_that_has_rested_for_a_while_can_look_for_reports() {
     let (mut one, mut other) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
     assert!(joins(pool, &mut one));
     assert!(joins(pool, &mut other));
+    let has_to_look = AtomicBool::new(false);
     thread::scope(|scope| {
-        let rested = scope.spawn(|| {
+        scope.spawn(|| {
             let mut worker = OnDemand::new(pool.epoch);
             worker.finish(Some(Instant::now()));
-            pool.rest(&mut worker)
+            assert!(matches!(pool.rest(&mut worker), Ok(Duty::Look)));
+            has_to_look.store(true, Ordering::Release);
         });
         wait_until("the rest of the worker", || resting(pool) == 1);
         // Only now the workers begin to call on demand.
         let now = Instant::now();
         pool.watch.lock().unwrap().pace = Some(pace::busy(1, pace::nanos(now, pool.epoch)));
         leave(pool, &mut other, now);
-        assert!(matches!(rested.join().unwrap(), Ok(Duty::Look)));
+        wait_until("the end of the rest", || has_to_look.load(Ordering::Acquire));
+    });
+}
+
+#[test]
+fn a_step_begins_when_a_report_comes() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.call_on_demand(1, 2);
+    let pool = &pool;
+    let mut worker = OnDemand::new(pool.epoch);
+    worker.finish(Some(Instant::now()));
+    thread::scope(|scope| {
+        let request = scope.spawn(|| {
+            wait_until("the wait for a report", || pool.watch.lock().unwrap().watchers == 1);
+            let (client, stream) = requested(&listener);
+            let now = Instant::now();
+            pool.admit(stream, None, now);
+            (client, now)
+        });
+        assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
+        let (_client, now) = request.join().unwrap();
+        assert!(worker.began() >= pace::nanos(now, pool.epoch));
     });
 }
 
@@ -2120,7 +2146,7 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for is_slow in [false, true] {
+    for (is_slow, is_measured) in [(false, true), (true, true), (true, false)] {
         let mut app = App::new();
         app.get(b"/", move |_, _| {
             if is_slow { thread::sleep(Duration::from_millis(1)); }
@@ -2131,16 +2157,23 @@ fn only_the_time_of_the_handler_makes_a_request_slow() {
         let is_always_slow = (0..20).all(|_| {
             let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
             on_demand(&mut pool);
+            // After so long a worker measures the handlers of its first step, but not those of the second one.
+            pool.epoch = pool.epoch.checked_sub(Duration::from_secs(10)).unwrap();
+            let mut worker = OnDemand::new(pool.epoch);
+            if !is_measured {
+                assert!(joins(&pool, &mut worker));
+                leave(&pool, &mut worker, Instant::now());
+            }
             pool.watch.lock().unwrap().resting = 1;
             let mut client = dial(&listener, FIRST_REQUEST);
             let (stream, _) = listener.accept().unwrap();
-            // The connection is much older than the first step of a worker.
+            // The connection is much older than this step.
             pool.admit(stream, None, Instant::now().checked_sub(Duration::from_secs(1)).unwrap());
-            assert!(pool.step_as(&mut OnDemand::new(pool.epoch), &mut input()));
+            assert!(pool.step_as(&mut worker, &mut input()));
             assert_answered(&mut client);
             pool.habits.as_ref().unwrap().count(Habits::kind(b"GET", b"/")) >= 10_000
         });
-        assert_eq!(is_always_slow, is_slow);
+        assert_eq!((is_slow, is_measured, is_always_slow), (is_slow, is_measured, is_slow && is_measured));
     }
 }
 
