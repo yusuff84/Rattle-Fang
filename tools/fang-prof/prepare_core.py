@@ -39,7 +39,7 @@ INJECTIONS = {
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
         # An ordinary buffered response has its own sender. Neither calls the other.
-        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,\n    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {",
+        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -73,10 +73,11 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {", "WATCH_JOIN", "0"),
-        ("fn leave_watch<W: Worker>(&self, worker: &mut W) {", "WATCH_LEAVE", "0"),
-        ("stream: TcpStream, peer: Option<SocketAddr>,\n        now: Instant) -> Lease {", "ADMISSION", "0"),
+        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
+        ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
+         "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
         ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
@@ -183,18 +184,6 @@ HANDLERS = {
 }
 
 
-# The workers accept as well. Their calls share the stage of the acceptor's call.
-WORKER_ACCEPT = {
-    "        let accepted = listener.accept();":
-        "        let accepted = {\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
-        "            listener.accept()\n"
-        "        };",
-}
-
-# One call can take many reports. It shares the stage of the calls that take one.
-LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
-
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
 # during an upgrade, so suppress it before the separate session context.
@@ -243,14 +232,8 @@ DEFERRED_LIFECYCLE = {
 # The completion-enabled source uses the same legacy Suspended owner in
 # a distinct private Pending variant. Historical exact sources still use
 # the untagged owner. Select the whole coherent layout, never a partial guess.
-# The current layout also publishes the deadline of the wait before the wait.
 DEFERRED_PUBLISH_OLD = (
     "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
-    "            slot.parked = Some(lease.connection);"
-)
-DEFERRED_PUBLISH_NEW = (
-    "        if armed && self.readiness.arm_cancel(lease.connection.stream.as_raw_fd(), token).is_ok() {\n"
-    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);"
 )
 DEFERRED_RELEASE_OLD = "        if let Some(pending) = &connection.deferred { self.remove_wait(pending); }"
@@ -266,7 +249,6 @@ DEFERRED_COMPLETION_PUBLISH = (
     "                    pending.profile_wait = Some(wait);\n"
     "                }\n"
     "            }\n"
-    "            self.expect(&slot, &lease.connection);\n"
     "            slot.parked = Some(lease.connection);\n"
     "            crate::profile_meter::note_deferred_publication();"
 )
@@ -300,7 +282,7 @@ def deferred_layout(text):
     if (old, new) == (1, 0) and text.count(DEFERRED_RELEASE_OLD) == 1 and not text.count(DEFERRED_RELEASE_NEW):
         return DEFERRED_LIFECYCLE
     if (old, new) == (0, 1) and not text.count(DEFERRED_RELEASE_OLD) and text.count(DEFERRED_RELEASE_NEW) == 1:
-        return {{DEFERRED_PUBLISH_OLD: DEFERRED_PUBLISH_NEW, DEFERRED_RELEASE_OLD: DEFERRED_RELEASE_NEW}.get(key, key):
+        return {key if key != DEFERRED_RELEASE_OLD else DEFERRED_RELEASE_NEW:
                 DEFERRED_COMPLETION_PUBLISH if key == DEFERRED_PUBLISH_OLD else
                 DEFERRED_COMPLETION_RELEASE if key == DEFERRED_RELEASE_OLD else value
                 for key, value in DEFERRED_LIFECYCLE.items()}
@@ -340,10 +322,9 @@ WAIT_OPERATIONS = {
     ),
     "src/pool.rt": (
         ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
-        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let is_full = room.lingering.len()"),
-        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        let duty = watch.join(worker, &self.readiness)?;\n"
-                            "        if let Duty::Act(_)"),
-        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        self.leave(watch, worker)"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
         ("DEFERRED_RESERVE", "self.reserve_deferred()"),
         ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
     ),
@@ -1183,9 +1164,6 @@ def transform(root, sample_rate=16, capacity=16384):
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
-        if path == "src/readiness.rt":
-            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
-                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
@@ -1213,7 +1191,7 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in WS_POOL.items():
                 text = replace_once(text, old, new)
             stages.extend(WS_POOL_STAGES)
-            for old, new in (WORKER_ACCEPT | TAIL_HANDOFFS).items():
+            for old, new in TAIL_HANDOFFS.items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.
