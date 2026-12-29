@@ -1,4 +1,4 @@
-name: Deliberate errors in both parts
+name: Deliberate errors in both parts, corrected test
 on:
   push:
     branches: [chore/425-sweep]
@@ -57,8 +57,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - run: |
-          cp .github/side/control140.py "$RUNNER_TEMP/control.py"
-          git checkout --detach b4f4930b7c2ead0f00d8bdd31302d4b92042727b
+          cp .github/side/control143.py "$RUNNER_TEMP/control.py"
+          git checkout --detach e5bbd969eb3baad27f4adf6479602fd1cedb0b3e
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
