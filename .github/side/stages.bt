@@ -1,0 +1,52 @@
+/* First requests of connections and one later request in sixteen: when each side of the loopback connection sends, gets and reads the bytes. $1 is the server port.
+   A reader can already be inside its call when the bytes come. Then its entry is too early to count, the stage takes no time, and the last number says so (1 server, 2 client). */
+BEGIN { printf("READY\n"); }
+tracepoint:sock:inet_sock_set_state
+/args->dport == $1 && args->newstate == 1/
+{ @fresh[args->sport] = 1; }
+kprobe:tcp_sendmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($far == $1) {
+    if (@fresh[$near]) { delete(@fresh[$near]); @kind[$near] = 2; @sent[$near] = nsecs; }
+    else if (rand % 16 == 0) { @kind[$near] = 1; @sent[$near] = nsecs; }
+  } else if ($near == $1 && @claimed[$far] && !@answered[$far]) {
+    @answered[$far] = nsecs;
+  }
+}
+kprobe:sock_def_readable
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1 && @sent[$far] && !@arrived[$far]) { @arrived[$far] = nsecs; }
+  else if ($far == $1 && @answered[$near] && !@returned[$near]) { @returned[$near] = nsecs; }
+}
+kprobe:tcp_recvmsg
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1 && @arrived[$far] && !@claimed[$far]) { @claimed[$far] = nsecs; }
+  else if ($far == $1 && @returned[$near]) {
+    printf("R %ld %ld %ld %ld %ld %ld %ld\n", @kind[$near], @arrived[$near] - @sent[$near], @claimed[$near] - @arrived[$near],
+      @answered[$near] - @claimed[$near], @returned[$near] - @answered[$near], nsecs - @returned[$near], @inside[$near]);
+    delete(@kind[$near]); delete(@sent[$near]); delete(@arrived[$near]); delete(@claimed[$near]); delete(@answered[$near]); delete(@returned[$near]); delete(@inside[$near]);
+  }
+}
+/* The kernel calls this after it has copied bytes to the reader. */
+kprobe:tcp_rcv_space_adjust
+{
+  $sk = (struct sock *)arg0;
+  $far = (uint16)bswap($sk->__sk_common.skc_dport);
+  $near = $sk->__sk_common.skc_num;
+  if ($near == $1 && @arrived[$far] && !@claimed[$far]) { @claimed[$far] = @arrived[$far]; @inside[$far] = 1; }
+  else if ($far == $1 && @returned[$near]) {
+    printf("R %ld %ld %ld %ld %ld %ld %ld\n", @kind[$near], @arrived[$near] - @sent[$near], @claimed[$near] - @arrived[$near],
+      @answered[$near] - @claimed[$near], @returned[$near] - @answered[$near], 0, @inside[$near] + 2);
+    delete(@kind[$near]); delete(@sent[$near]); delete(@arrived[$near]); delete(@claimed[$near]); delete(@answered[$near]); delete(@returned[$near]); delete(@inside[$near]);
+  }
+}
+END { clear(@fresh); clear(@kind); clear(@sent); clear(@arrived); clear(@claimed); clear(@answered); clear(@returned); clear(@inside); }
