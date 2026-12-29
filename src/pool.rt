@@ -222,10 +222,7 @@ impl Watch {
     /// Take a report that has left the kernel, or join the watch unless it is full.
     fn join<W: Worker>(&mut self, worker: &mut W, readiness: &Readiness) -> io::Result<Duty> {
         let found = worker.come_back(&mut self.pace, self.watchers, readiness)?;
-        if let Some(report) = found {
-            worker.stand_in();
-            return Ok(Duty::Act(report));
-        }
+        if let Some(report) = found { return Ok(Duty::Act(report)); }
         if self.watchers >= worker.places(&mut self.pace) { return Ok(Duty::Look); }
         self.watchers += 1;
         Ok(Duty::Wait)
@@ -739,7 +736,7 @@ impl<'a> Pool<'a> {
             }
             let ready = self.readiness.look()?;
             if ready.is_some() && ready != Some(LISTENER_HINT) {
-                if worker.stand_in() { self.hand_over(self.watch.lock().unwrap(), worker); } else { worker.begin(); }
+                if worker.only_looks() { self.hand_over(self.watch.lock().unwrap(), worker); } else { worker.begin(); }
                 return Ok(ready);
             }
             match self.rest(worker)? {
