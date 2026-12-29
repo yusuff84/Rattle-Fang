@@ -41,7 +41,10 @@ const LOOK_NANOS: u64 = 1_000_000;
 /// The workers count the reports of this time that came during a step, and call on demand if there
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
-pub(super) const MANY_OVERLAPS: u32 = 100;
+const MANY_OVERLAPS: u32 = 20;
+/// With one CPU they need more. While another program uses it for a moment, the only busy worker cannot take the
+/// next report. If the workers call in advance, another one wakes up for it and often gets the CPU at once.
+const MANY_ON_ONE_CPU: u32 = 100;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -168,6 +171,9 @@ fn work_nanos(system_cpus: usize) -> u64 {
     factor * WORK_NANOS
 }
 
+/// How many reports in one count are enough for calls on demand.
+pub(super) fn many_overlaps(cpus: usize) -> u32 { if cpus == 1 { MANY_ON_ONE_CPU } else { MANY_OVERLAPS } }
+
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
     cpus: usize,
@@ -261,11 +267,13 @@ impl Pace {
 
     /// At most so many overlaps are missing now until this count is enough for calls on demand.
     #[cfg(test)]
-    pub(super) fn lack(&mut self, count: u32) { self.overlaps = self.overlaps.max(MANY_OVERLAPS - count); }
+    pub(super) fn lack(&mut self, count: u32) {
+        self.overlaps = self.overlaps.max(many_overlaps(self.cpus) - count);
+    }
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
-        if self.overlaps < MANY_OVERLAPS { self.on_demand_from = u64::MAX; }
+        if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
         self.next_count = now.saturating_add(COUNT_NANOS);
@@ -722,7 +730,7 @@ fn looks(pace: &mut Pace, worker: &mut OnDemand, now: u64, is_unwatched: bool) -
 pub(super) fn busy(cpus: usize, now: u64) -> Pace {
     let (mut pace, mut worker) = (Pace::new(cpus, 2).unwrap(), worker());
     let start = now - COUNT_NANOS;
-    for _ in 0..MANY_OVERLAPS {
+    for _ in 0..many_overlaps(cpus) {
         assert_eq!(takes(&mut pace, &mut worker, start), Need::Watcher);
         assert_eq!(comes_back(&mut pace, &mut worker, start), WATCHERS);
     }
@@ -792,10 +800,10 @@ fn workers_call_on_demand_only_with_many_overlaps() {
     // The count starts again every ten milliseconds, and there have been few reports.
     assert_eq!(takes(&mut pace, &mut one, after(now, 10_000)), Need::Watcher);
     assert_eq!(comes_back(&mut pace, &mut one, after(now, 10_010)), WATCHERS);
-    // Calls that the workers have to make anyway do not count.
-    for (overlaps, covers, is_on_demand) in [(MANY_OVERLAPS - 1, 0, false), (MANY_OVERLAPS, 0, true),
-        (MANY_OVERLAPS, 1, false), (MANY_OVERLAPS + 1, 1, true)] {
-        let (mut pace, mut one) = (Pace::new(1, 2).unwrap(), worker());
+    // One CPU needs more of them. Calls that the workers have to make anyway do not count.
+    for (cpus, overlaps, covers, is_on_demand) in [(1, 99, 0, false), (1, 100, 0, true), (1, 100, 1, false),
+        (1, 101, 1, true), (2, 19, 0, false), (2, 20, 0, true), (3, 19, 0, false), (3, 20, 0, true)] {
+        let (mut pace, mut one) = (Pace::new(cpus, 2).unwrap(), worker());
         // There is nothing to take from the count yet.
         pace.cover(true, false);
         for _ in 0..overlaps { assert_eq!(takes(&mut pace, &mut one, now), Need::Watcher); }
@@ -808,7 +816,8 @@ fn workers_call_on_demand_only_with_many_overlaps() {
         // The last report has come during a step too.
         pace.cover(true, false);
         let need = if is_on_demand { Need::Patrol } else { Need::Watcher };
-        assert_eq!((overlaps, covers, takes(&mut pace, &mut one, after(now, 10_000))), (overlaps, covers, need));
+        let found = takes(&mut pace, &mut one, after(now, 10_000));
+        assert_eq!((cpus, overlaps, covers, found), (cpus, overlaps, covers, need));
     }
 }
 
@@ -1142,7 +1151,7 @@ fn a_surprise_that_comes_soon_after_the_last_one_counts_more() {
         pace.count(after(start, 10_000));
         assert!(!pace.is_on_demand(after(start, 10_000)));
         for time in [20_000, 30_000] {
-            pace.overlaps = MANY_OVERLAPS;
+            pace.overlaps = many_overlaps(1);
             pace.count(after(start, time));
         }
         assert_eq!(pace.surprise(after(start, 19_980 + lasted), after(start, 20_000 + lasted), true), 20_000);
@@ -1157,7 +1166,7 @@ fn a_busy_time_does_not_end_calls_in_advance_after_a_surprise() {
     let end = after(now, 200);
     assert_eq!(pace.surprise(now, end, true), 200_000);
     // Meanwhile few reports come during a step, and later many again.
-    for (time, overlaps) in [(10_000, 0), (20_000, MANY_OVERLAPS)] {
+    for (time, overlaps) in [(10_000, 0), (20_000, many_overlaps(1))] {
         pace.overlaps = overlaps;
         pace.count(after(now, time));
     }
