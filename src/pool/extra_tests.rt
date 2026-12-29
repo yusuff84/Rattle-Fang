@@ -1133,12 +1133,12 @@ fn resting_workers_take_over_if_the_others_are_late_or_do_not_come_back() {
 }
 
 #[test]
-fn a_resting_worker_takes_a_report_from_a_late_one_and_then_waits_beside_it() {
+fn a_resting_worker_takes_reports_from_a_late_one_and_then_waits_beside_it() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for cpus in 1..=3 {
-        let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+        let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
         pool.call_on_demand(cpus, 2);
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::always_busy(cpus)));
         let (mut late, mut worker) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
@@ -1148,20 +1148,24 @@ fn a_resting_worker_takes_a_report_from_a_late_one_and_then_waits_beside_it() {
         leave(&pool, &mut late, now);
         late.finish(Some(now));
         assert!(joins(&pool, &mut late));
-        assert!(is_on_demand(&pool, now));
         worker.finish(Some(now));
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                wait_until("the rest of the worker", || resting(&pool) == 1);
-                let (_client, stream) = requested(&listener);
-                pool.admit(stream, None, Instant::now());
+        let mut clients = Vec::new();
+        for is_on_demand_then in [true, false] {
+            assert!(is_on_demand(&pool, now));
+            thread::scope(|scope| {
+                let arrival = scope.spawn(|| {
+                    wait_until("the rest of the worker", || resting(&pool) == 1);
+                    let (client, stream) = requested(&listener);
+                    pool.admit(stream, None, Instant::now());
+                    client
+                });
+                assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
+                clients.push(arrival.join().unwrap());
             });
-            assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
-        });
-        assert_eq!((cpus, resting(&pool)), (cpus, 0));
-        // This was a surprise, so two workers wait for reports now.
-        assert!(!is_on_demand(&pool, now));
-        worker.finish(Some(now));
+            assert_eq!((cpus, resting(&pool), is_on_demand(&pool, now)), (cpus, 0, is_on_demand_then));
+            worker.finish(Some(now));
+        }
+        // The second time was a surprise, so two workers wait for reports now.
         assert!(joins(&pool, &mut worker));
     }
 }
