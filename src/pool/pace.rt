@@ -15,11 +15,10 @@
 //! The workers compare times at every step, so a time is a number here: the nanoseconds since the pool
 //! was created. It is zero if the clock cannot be read, and then the workers call in advance.
 
-use super::{Exchange, Lease, Pool};
+use super::{Crew, Pool};
 use crate::readiness::{Readiness, MANY_REPORTS};
 #[cfg(test)]
 use crate::readiness::Wake;
-use crate::Input;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -296,7 +295,7 @@ impl Pace {
 
 /// What a worker does when it comes back for a report, when it takes one and when it rests. A pool has
 /// workers of one kind only. Each kind has its own worker loop, so one that calls in advance runs no
-/// code for calls on demand.
+/// code for calls on demand there.
 pub(super) trait Worker {
     /// The worker has waited for a report or has rested. Read the clock if this kind of worker needs it.
     fn wake(&mut self);
@@ -314,8 +313,8 @@ pub(super) trait Worker {
     fn stand_in(&mut self) -> bool;
     /// A step begins.
     fn begin(&mut self);
-    /// Answer the requests of a connection that have arrived.
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input);
+    /// Who hears from the worker while it answers the requests of a connection.
+    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>>;
     /// During this step the worker accepts one more connection.
     fn go_on(&mut self);
     /// Whether this kind of worker needs the time at the end of every step.
@@ -328,20 +327,8 @@ pub(super) trait Worker {
     fn look(&mut self, pace: &mut Option<Pace>, is_unwatched: bool) -> bool;
 }
 
-/// Hears from a worker that answers a request. Each kind of worker has its own code for this too.
-pub(crate) trait Crew {
-    /// The worker may not come back soon: it waits for a client or runs code of the application. If the
-    /// workers call each other on demand, another one has to wait for reports.
-    fn cover(&self);
-    /// The handler of a request is about to run. If it may be slow, another worker has to wait for reports.
-    /// None if the worker does not measure this one.
-    fn begin(&self, method: &[u8], path: &[u8]) -> Option<Run>;
-    /// The handler has run.
-    fn end(&self, run: Run);
-}
-
 /// A worker that always calls in advance. While it answers a request, nobody has to hear from it.
-pub(crate) struct InAdvance;
+pub(super) struct InAdvance;
 
 impl Worker for InAdvance {
     fn wake(&mut self) {}
@@ -352,18 +339,12 @@ impl Worker for InAdvance {
     fn take(&mut self, _pace: &mut Option<Pace>, watchers: usize, _resting: usize) -> Need { in_advance(watchers) }
     fn stand_in(&mut self) -> bool { false }
     fn begin(&mut self) {}
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) { pool.exchange(self, lease, input, false) }
+    fn crew<'a, 'b>(&self, _pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { None }
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
     fn finish(&mut self, _now: Option<Instant>) {}
     fn rest(&mut self, _pace: &mut Option<Pace>, watchers: usize) -> Rest { rest_in_advance(watchers) }
     fn look(&mut self, _pace: &mut Option<Pace>, _is_unwatched: bool) -> bool { true }
-}
-
-impl Crew for InAdvance {
-    fn cover(&self) {}
-    fn begin(&self, _method: &[u8], _path: &[u8]) -> Option<Run> { None }
-    fn end(&self, _run: Run) {}
 }
 
 fn in_advance(watchers: usize) -> Need { if watchers == 0 { Need::Watcher } else { Need::Nothing } }
@@ -460,9 +441,7 @@ impl Worker for OnDemand {
         self.only_looks = false;
         self.seen = None;
     }
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
-        pool.exchange(&Exchange::new(pool, self.is_timed), lease, input, false)
-    }
+    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {

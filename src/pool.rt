@@ -44,8 +44,7 @@ pub(super) mod completion;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-pub(super) use pace::{Crew, InAdvance};
-use pace::{Habits, Need, OnDemand, Pace, Rest, Run, Worker};
+use pace::{Habits, InAdvance, Need, OnDemand, Pace, Rest, Run, Worker};
 #[cfg(test)]
 use pace::WATCHERS;
 
@@ -289,10 +288,11 @@ pub(super) struct Pool<'a> {
     habits: Option<Habits>,
 }
 
-/// Hears from a worker that answers the requests of one connection. Only the worker loop knows its kind of
-/// worker. Elsewhere the pool tells whether its workers may call each other on demand.
-struct Exchange<'a, 'b> {
+/// Hears from a worker that answers the requests of one connection. Only a pool whose workers may call each
+/// other on demand has it.
+pub(super) struct Crew<'a, 'b> {
     pool: &'a Pool<'b>,
+    habits: &'a Habits,
     /// It measures every handler, not only those that may be slow.
     is_timed: bool,
     /// The worker has already made sure that another one waits for reports. It does so before every read of
@@ -300,25 +300,23 @@ struct Exchange<'a, 'b> {
     has_covered: Cell<bool>,
 }
 
-impl<'a, 'b> Exchange<'a, 'b> {
-    fn new(pool: &'a Pool<'b>, is_timed: bool) -> Self { Self { pool, is_timed, has_covered: Cell::new(false) } }
-}
+impl Crew<'_, '_> {
+    /// The worker may not come back soon: it waits for a client or runs code of the application. If the
+    /// workers call each other on demand, another one has to wait for reports.
+    pub(super) fn cover(&self) { self.pool.call_cover(!self.has_covered.replace(true)); }
 
-impl Crew for Exchange<'_, '_> {
-    fn cover(&self) {
-        if self.pool.habits.is_some() { self.pool.call_cover(!self.has_covered.replace(true)); }
-    }
-
-    fn begin(&self, method: &[u8], path: &[u8]) -> Option<Run> {
-        let habits = self.pool.habits.as_ref()?;
+    /// The handler of a request is about to run. If it may be slow, another worker has to wait for reports.
+    /// None if the worker does not measure this one.
+    pub(super) fn begin(&self, method: &[u8], path: &[u8]) -> Option<Run> {
         let kind = Habits::kind(method, path);
-        let is_covered = habits.may_be_slow(kind);
+        let is_covered = self.habits.may_be_slow(kind);
         if is_covered { self.cover(); } else if !self.is_timed { return None; }
         // On one CPU the other worker may have run first.
         Some(Run { kind, start: Instant::try_now().ok()?, is_covered })
     }
 
-    fn end(&self, run: Run) {
+    /// The handler has run.
+    pub(super) fn end(&self, run: Run) {
         if let Ok(now) = Instant::try_now() { self.pool.learn(run, now); }
     }
 }
@@ -369,6 +367,12 @@ impl<'a> Pool<'a> {
         let pace = Pace::new(cpus, workers);
         self.habits = pace.as_ref().map(|_| Habits::new());
         self.watch.lock().unwrap().pace = pace;
+    }
+
+    /// Who hears from a worker that answers requests now. None if the workers always call in advance.
+    fn crew(&self, is_timed: bool) -> Option<Crew<'_, 'a>> {
+        let habits = self.habits.as_ref()?;
+        Some(Crew { pool: self, habits, is_timed, has_covered: Cell::new(false) })
     }
 
     /// The worker is about to run code of the application that does not belong to an exchange.
@@ -982,17 +986,19 @@ impl<'a> Pool<'a> {
         if lease.connection.served != 0 && self.is_shared.load(Ordering::Relaxed) {
             self.has_followups.store(true, Ordering::Relaxed);
         }
-        worker.exchange(self, lease, input);
+        let crew = worker.crew(self);
+        self.exchange(crew.as_ref(), lease, input, false);
     }
 
     /// Answer requests without knowing the kind of worker, for example those behind a deferred response.
     fn exchange_from(&self, lease: Lease, input: &mut Input, followup: bool) {
-        self.exchange(&Exchange::new(self, true), lease, input, followup);
+        let crew = self.crew(true);
+        self.exchange(crew.as_ref(), lease, input, followup);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange<C: Crew>(&self, crew: &C, mut lease: Lease, input: &mut Input, mut followup: bool) {
+    fn exchange(&self, crew: Option<&Crew<'_, '_>>, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
             // The first request has its read budget from accept, the others from their first wait.
@@ -1291,7 +1297,7 @@ impl<'a> Pool<'a> {
                 let written = match (wire.as_ref(), Instant::try_now()) {
                     (Some(wire), Ok(now)) if now < pending.reply.owner.deadline && self.may_continue() =>
                         send_response(&mut lease.connection.stream, wire.bytes(), reuse, self.config,
-                            &Exchange::new(self, true)),
+                            self.crew(true).as_ref()),
                     _ => None,
                 };
                 // Its Drop disposes wire, response/body and original issuer
