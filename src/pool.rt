@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 
 const TICK_MILLIS: u64 = 10;
 const RECENT_HTTP_MILLIS: u64 = 7 * TICK_MILLIS;
-/// A worker that was busy this long lets other workers run before its next report.
+/// A worker that was busy this long looks for new connections before its next report and may let other
+/// workers run. One that calls on demand may work longer before it does the latter.
 const TURN_MICROS: u64 = 100;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
