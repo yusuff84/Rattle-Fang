@@ -1,0 +1,50 @@
+name: Data-only export of retained numbers
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The numbers behind pull request 552, copied from the logs by run 52444292026.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: pr552-samples
+          run-id: 52444292026
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/pr552-samples
+      # The numbers behind the report with 16 clients in issue 425, copied by run 52447491822.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: few-clients-samples
+          run-id: 52447491822
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/few-clients-samples
+      - name: Keep only the numerical files, unchanged
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p data/pr552 data/few-clients
+          for file in samples.csv rounds.csv runners.csv summary.json; do cp "pr552-samples/$file" data/pr552/; done
+          for file in samples.csv rounds.csv runners.csv capacity.csv stages.csv wakes.csv queue.csv summary.json; do cp "few-clients-samples/$file" data/few-clients/; done
+          test -z "$(find data -type f ! -name '*.csv' ! -name '*.json')"
+          cd data && sha256sum */* && wc -l */*.csv
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: pr552-data
+          path: ${{ runner.temp }}/data/pr552/
+          retention-days: 90
+          if-no-files-found: error
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: few-clients-data
+          path: ${{ runner.temp }}/data/few-clients/
+          retention-days: 90
+          if-no-files-found: error
