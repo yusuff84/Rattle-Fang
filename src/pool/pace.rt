@@ -15,9 +15,8 @@
 //! The workers compare times at every step, so a time is a number here: the nanoseconds since the pool
 //! was created. It is zero if the clock cannot be read, and then the workers call in advance.
 
-use super::{Crew, Lease, Nobody, Pool};
+use super::{Crew, Pool, Watch};
 use crate::readiness::{Readiness, MANY_REPORTS};
-use crate::Input;
 #[cfg(test)]
 use crate::readiness::Wake;
 use std::io;
@@ -76,7 +75,7 @@ enum Patrol {
 
 /// What a worker that takes a report has to do for the others.
 #[derive(Debug, PartialEq)]
-pub(super) enum Need {
+enum Need {
     Nothing,
     /// Another worker has to wait for reports.
     Watcher,
@@ -293,27 +292,28 @@ impl Pace {
 }
 
 /// What a worker does when it comes back for a report, when it takes one and when it rests. A pool has
-/// workers of one kind only. Each kind has its own loop and its own exchange, so an ordinary request on a
-/// worker that calls in advance needs no code for calls on demand.
+/// workers of one kind only. Each kind has its own worker loop, so one that calls in advance runs no
+/// code for calls on demand there.
 pub(super) trait Worker {
     /// The worker has waited for a report or has rested. Read the clock if this kind of worker needs it.
     fn wake(&mut self);
     /// The worker looks for a report, while `watchers` wait for others. Returns one that has left the kernel.
-    fn come_back(&mut self, pace: &mut Option<Pace>, watchers: usize, readiness: &Readiness)
+    fn come_back(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize, readiness: &Readiness)
         -> io::Result<Option<u64>>;
     /// It has found none. Returns how many may wait for one now.
-    fn places(&mut self, pace: &mut Option<Pace>) -> usize;
+    fn places(&mut self, pace: &mut Option<Box<Pace>>) -> usize;
     /// The worker has been called to wait for reports. Returns one that has left the kernel.
-    fn answer(&mut self, pace: &mut Option<Pace>) -> Option<u64>;
-    /// The worker takes a report. `watchers` still wait for the next one, and `resting` can be called.
-    fn take(&mut self, pace: &mut Option<Pace>, watchers: usize, resting: usize) -> Need;
+    fn answer(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64>;
+    /// The worker takes a report. If another one has to wait for the next, call it. Returns whether to wake a
+    /// resting worker.
+    fn take(&mut self, watch: &mut Watch) -> bool;
     /// The worker has found a report without waiting. If it was the one that looks for them now and then, it
     /// goes on in place of a late one. Returns whether it does that.
     fn stand_in(&mut self) -> bool;
     /// A step begins.
     fn begin(&mut self);
-    /// Answer the requests that have arrived on a connection.
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input);
+    /// Who hears from the worker while it answers the requests of a connection.
+    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>>;
     /// During this step the worker accepts one more connection.
     fn go_on(&mut self);
     /// Whether this kind of worker needs the time at the end of every step.
@@ -321,9 +321,9 @@ pub(super) trait Worker {
     /// The step is over.
     fn finish(&mut self, now: Option<Instant>);
     /// The worker rests, while `watchers` wait for reports.
-    fn rest(&mut self, pace: &mut Option<Pace>, watchers: usize) -> Rest;
+    fn rest(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize) -> Rest;
     /// `Rest::AtMost` is over. Returns whether the worker has to look for reports, or can go on resting.
-    fn look(&mut self, pace: &mut Option<Pace>, is_unwatched: bool) -> bool;
+    fn look(&mut self, pace: &mut Option<Box<Pace>>, is_unwatched: bool) -> bool;
 }
 
 /// A worker that always calls in advance. While it answers a request, nobody has to hear from it.
@@ -331,21 +331,19 @@ pub(super) struct InAdvance;
 
 impl Worker for InAdvance {
     fn wake(&mut self) {}
-    fn come_back(&mut self, _pace: &mut Option<Pace>, _watchers: usize, _readiness: &Readiness)
+    fn come_back(&mut self, _pace: &mut Option<Box<Pace>>, _watchers: usize, _readiness: &Readiness)
         -> io::Result<Option<u64>> { Ok(None) }
-    fn places(&mut self, _pace: &mut Option<Pace>) -> usize { WATCHERS }
-    fn answer(&mut self, _pace: &mut Option<Pace>) -> Option<u64> { None }
-    fn take(&mut self, _pace: &mut Option<Pace>, watchers: usize, _resting: usize) -> Need { in_advance(watchers) }
+    fn places(&mut self, _pace: &mut Option<Box<Pace>>) -> usize { WATCHERS }
+    fn answer(&mut self, _pace: &mut Option<Box<Pace>>) -> Option<u64> { None }
+    fn take(&mut self, watch: &mut Watch) -> bool { watch.watchers == 0 && watch.call() }
     fn stand_in(&mut self) -> bool { false }
     fn begin(&mut self) {}
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
-        pool.exchange(&Nobody, lease, input, false);
-    }
+    fn crew<'a, 'b>(&self, _pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { None }
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
     fn finish(&mut self, _now: Option<Instant>) {}
-    fn rest(&mut self, _pace: &mut Option<Pace>, watchers: usize) -> Rest { rest_in_advance(watchers) }
-    fn look(&mut self, _pace: &mut Option<Pace>, _is_unwatched: bool) -> bool { true }
+    fn rest(&mut self, _pace: &mut Option<Box<Pace>>, watchers: usize) -> Rest { rest_in_advance(watchers) }
+    fn look(&mut self, _pace: &mut Option<Box<Pace>>, _is_unwatched: bool) -> bool { true }
 }
 
 fn in_advance(watchers: usize) -> Need { if watchers == 0 { Need::Watcher } else { Need::Nothing } }
@@ -404,9 +402,6 @@ impl OnDemand {
     #[cfg(test)]
     pub(super) fn began(&self) -> u64 { self.began }
 
-    /// Who hears from the worker during this step.
-    pub(super) fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
-
     /// Whether the worker finds its next report almost as soon as it has come back. Less than half
     /// of the last step is no rest. A fixed limit would not suit every machine.
     fn has_no_rest(&self) -> bool {
@@ -424,24 +419,33 @@ impl OnDemand {
 // Without a pace the workers always call in advance.
 impl Worker for OnDemand {
     fn wake(&mut self) { self.set_now(Instant::try_now().ok()); }
-    fn come_back(&mut self, pace: &mut Option<Pace>, watchers: usize, readiness: &Readiness)
+    fn come_back(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize, readiness: &Readiness)
         -> io::Result<Option<u64>> {
         let Some(pace) = pace else { return Ok(None) };
         pace.come_back(self);
         pace.next(self, watchers, readiness)
     }
-    fn places(&mut self, pace: &mut Option<Pace>) -> usize {
+    fn places(&mut self, pace: &mut Option<Box<Pace>>) -> usize {
         let Some(pace) = pace else { return WATCHERS };
         pace.places(self)
     }
-    fn answer(&mut self, pace: &mut Option<Pace>) -> Option<u64> {
+    fn answer(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64> {
         let report = pace.as_mut()?.ready.take()?;
         self.wake();
         Some(report)
     }
-    fn take(&mut self, pace: &mut Option<Pace>, watchers: usize, resting: usize) -> Need {
-        let Some(pace) = pace else { return in_advance(watchers) };
-        pace.take(self, watchers, resting)
+    fn take(&mut self, watch: &mut Watch) -> bool {
+        let (watchers, resting) = (watch.watchers, watch.resting);
+        let need = match &mut watch.pace {
+            Some(pace) => pace.take(self, watchers, resting),
+            None => in_advance(watchers),
+        };
+        match need {
+            Need::Nothing => false,
+            Need::Watcher => watch.call(),
+            // It does not wait for reports, so it has no place in the watch.
+            Need::Patrol => true,
+        }
     }
     fn stand_in(&mut self) -> bool {
         if self.seen.is_some() { self.stands_in = self.seen; }
@@ -452,9 +456,7 @@ impl Worker for OnDemand {
         self.only_looks = false;
         self.seen = None;
     }
-    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
-        pool.exchange(&self.crew(pool), lease, input, false);
-    }
+    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {
@@ -463,11 +465,11 @@ impl Worker for OnDemand {
         // If it finds the next report while enough others wait, a slow handler delays nobody.
         self.is_timed = false;
     }
-    fn rest(&mut self, pace: &mut Option<Pace>, watchers: usize) -> Rest {
+    fn rest(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize) -> Rest {
         let Some(pace) = pace else { return rest_in_advance(watchers) };
         pace.rest(self, watchers)
     }
-    fn look(&mut self, pace: &mut Option<Pace>, is_unwatched: bool) -> bool {
+    fn look(&mut self, pace: &mut Option<Box<Pace>>, is_unwatched: bool) -> bool {
         let Some(pace) = pace else { return true };
         self.wake();
         pace.look(self, is_unwatched)
@@ -716,8 +718,11 @@ fn workers_without_a_pace_call_in_advance() {
         assert_eq!(worker.answer(&mut None), None);
         assert_eq!(worker.places(&mut None), WATCHERS);
         assert!(worker.look(&mut None, false));
-        for (watchers, need, rest) in [(0, Need::Watcher, Rest::Not), (1, Need::Nothing, Rest::UntilCall)] {
-            assert_eq!((watchers, worker.take(&mut None, watchers, 1)), (watchers, need));
+        for (watchers, is_called, rest) in [(0, true, Rest::Not), (1, false, Rest::UntilCall)] {
+            let mut watch = Watch { watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None };
+            assert_eq!((watchers, worker.take(&mut watch)), (watchers, is_called));
+            // Either way one worker waits then.
+            assert_eq!((watch.watchers, watch.called == 1, watch.resting == 0), (1, is_called, is_called));
             assert_eq!((watchers, worker.rest(&mut None, watchers)), (watchers, rest));
         }
     }

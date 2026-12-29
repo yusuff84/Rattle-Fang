@@ -7,7 +7,7 @@ use crate::body_budget::BodyBudget;
 use crate::readiness::{self, AdmissionWait, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
 use crate::server::{retry_accept, CompletionConfig, ServerConfig};
 use crate::protocol::CompletionFields;
-use crate::{ApplicationError, Request};
+use crate::ApplicationError;
 use crate::worker_policy::Demand;
 use crate::{close_budget, discard_unread, exchange_message_mode, remaining, send_response, write_response, Input, Next,
     Service, CLOSE_DRAIN_BYTES};
@@ -44,7 +44,7 @@ pub(super) mod completion;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-use pace::{Habits, InAdvance, Need, OnDemand, Pace, Rest, Run, Worker};
+use pace::{Habits, InAdvance, OnDemand, Pace, Rest, Run, Worker};
 #[cfg(test)]
 use pace::WATCHERS;
 
@@ -200,8 +200,9 @@ struct Watch {
     retiring: usize,
     /// Reserved or active adaptive workers. Fixed pools do not use this count.
     live: usize,
-    /// Lets the workers call each other on demand. Without it they always call in advance.
-    pace: Option<Pace>,
+    /// Lets the workers call each other on demand. Without it they always call in advance. It has its own
+    /// memory, so that every worker finds the lock and the counts above close together.
+    pace: Option<Box<Pace>>,
 }
 
 /// What a worker does that has come back for a report.
@@ -288,33 +289,8 @@ pub(super) struct Pool<'a> {
     habits: Option<Habits>,
 }
 
-/// Who hears from a worker that answers the requests of one connection.
-pub(super) trait Audience {
-    /// The worker may not come back soon: it waits for a client or runs code of the application.
-    fn cover(&self);
-    /// The handler of this request is about to run. None if the worker does not measure it.
-    fn begin(&self, request: &Request) -> Option<Run>;
-    /// The handler has run.
-    fn end(&self, run: Run);
-}
-
-/// While the workers call each other in advance, nobody has to hear anything. An exchange with this audience
-/// has no code for calls on demand.
-pub(super) struct Nobody;
-
-impl Audience for Nobody {
-    fn cover(&self) {}
-    fn begin(&self, _request: &Request) -> Option<Run> { None }
-    fn end(&self, _run: Run) {}
-}
-
-impl Audience for Option<Crew<'_, '_>> {
-    fn cover(&self) { if let Some(crew) = self { crew.cover(); } }
-    fn begin(&self, request: &Request) -> Option<Run> { self.as_ref()?.begin(request.method(), request.path()) }
-    fn end(&self, run: Run) { if let Some(crew) = self { crew.end(run); } }
-}
-
-/// The other workers. Only a pool whose workers may call each other on demand has a crew.
+/// Hears from a worker that answers the requests of one connection. Only a pool whose workers may call each
+/// other on demand has it.
 pub(super) struct Crew<'a, 'b> {
     pool: &'a Pool<'b>,
     habits: &'a Habits,
@@ -391,7 +367,7 @@ impl<'a> Pool<'a> {
     pub(super) fn call_on_demand(&mut self, cpus: usize, workers: usize) {
         let pace = Pace::new(cpus, workers);
         self.habits = pace.as_ref().map(|_| Habits::new());
-        self.watch.lock().unwrap().pace = pace;
+        self.watch.lock().unwrap().pace = pace.map(Box::new);
     }
 
     /// Who hears from a worker that answers requests now. None if the workers always call in advance.
@@ -861,13 +837,7 @@ impl<'a> Pool<'a> {
     /// worker first, so that this one never waits for a handler. At the end the workers call each other this
     /// way. On demand it only makes sure that a resting worker looks for reports now and then.
     fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
-        let (watchers, resting) = (watch.watchers, watch.resting);
-        let need = worker.take(&mut watch.pace, watchers, resting);
-        let is_called = match need {
-            Need::Nothing => false,
-            Need::Watcher => watch.call(),
-            Need::Patrol => true,
-        };
+        let is_called = worker.take(&mut *watch);
         drop(watch);
         if is_called { self.call.notify_one(); }
         worker.begin();
@@ -1013,17 +983,19 @@ impl<'a> Pool<'a> {
         if lease.connection.served != 0 && self.is_shared.load(Ordering::Relaxed) {
             self.has_followups.store(true, Ordering::Relaxed);
         }
-        worker.exchange(self, lease, input);
+        let crew = worker.crew(self);
+        self.exchange(crew.as_ref(), lease, input, false);
     }
 
     /// Answer requests without knowing the kind of worker, for example those behind a deferred response.
     fn exchange_from(&self, lease: Lease, input: &mut Input, followup: bool) {
-        self.exchange(&self.crew(true), lease, input, followup);
+        let crew = self.crew(true);
+        self.exchange(crew.as_ref(), lease, input, followup);
     }
 
     /// Answer every request that is already buffered. A stop ends the requests behind
     /// the first one, and the end of the drain also ends a follow-up that is incomplete.
-    fn exchange<A: Audience>(&self, audience: &A, mut lease: Lease, input: &mut Input, mut followup: bool) {
+    fn exchange(&self, crew: Option<&Crew<'_, '_>>, mut lease: Lease, input: &mut Input, mut followup: bool) {
         loop {
             let served = lease.connection.served;
             // The first request has its read budget from accept, the others from their first wait.
@@ -1033,7 +1005,7 @@ impl<'a> Pool<'a> {
             let next = exchange_message_mode(&mut lease.connection.stream, input, peer, start, &self.service, self.config,
                 self.budget.as_ref(), followup, served + 1 < self.max_requests, &|| self.may_continue(),
                 &|| if followup { self.may_continue() } else { served == 0 || self.may_start() }, self.upgrade_limit != 0,
-                self.defer_limit != 0, Some(&self.open), completion, audience);
+                self.defer_limit != 0, Some(&self.open), completion, crew);
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
@@ -1322,7 +1294,7 @@ impl<'a> Pool<'a> {
                 let written = match (wire.as_ref(), Instant::try_now()) {
                     (Some(wire), Ok(now)) if now < pending.reply.owner.deadline && self.may_continue() =>
                         send_response(&mut lease.connection.stream, wire.bytes(), reuse, self.config,
-                            &self.crew(true)),
+                            self.crew(true).as_ref()),
                     _ => None,
                 };
                 // Its Drop disposes wire, response/body and original issuer
