@@ -642,7 +642,9 @@ fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &Serv
     send_rest(stream, wire, sent, reuse, config, crew)
 }
 
-/// The rest of a response fits only after the client has read some of it.
+// The rest of a response fits only after the client has read some of it. Not inlined, so that `send_response`
+// stays small enough to become part of the exchange.
+#[inline(never)]
 fn send_rest(stream: &mut TcpStream, wire: &[u8], sent: usize, reuse: bool, config: &ServerConfig,
     crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {
     cover(crew);
