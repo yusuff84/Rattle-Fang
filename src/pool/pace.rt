@@ -533,11 +533,11 @@ impl Worker for OnDemand {
         let since = nanos(start, self.epoch).max(self.resumed);
         Duration::from_nanos(nanos(now, self.epoch).saturating_sub(since))
     }
-    fn needs_break(&mut self, _is_over: bool, now: Option<Instant>) -> bool {
+    fn needs_break(&mut self, is_over: bool, now: Option<Instant>) -> bool {
         // Without a clock it does so after every step.
         let Some(now) = now else { return true };
         let now = nanos(now, self.epoch);
-        if self.saves_breaks { return now.saturating_sub(self.resumed) >= self.work_nanos; }
+        if self.saves_breaks { return is_over && now.saturating_sub(self.resumed) >= self.work_nanos; }
         // The time in which it has waited for reports counts here.
         if now.saturating_sub(self.asked) < 1_000 * TURN_MICROS { return false; }
         self.asked = now;
@@ -1309,13 +1309,15 @@ fn a_worker_that_saves_breaks_needs_one_after_enough_work() {
         let mut one = saving(OnDemand::new(epoch));
         one.end_break(at(990), at(1_000));
         for (time, needs_break) in [(1_000, false), (1_099, false), (1_100, true)] {
-            assert_eq!((time, one.needs_break(false, at(time))), (time, needs_break));
+            assert_eq!((time, one.needs_break(true, at(time))), (time, needs_break));
         }
         one.finish(at(1_050));
         one.set_now(at(1_050 + wait));
         one.begin();
-        assert_eq!((wait, one.needs_break(false, at(1_149 + wait))), (wait, !is_break));
-        assert!(one.needs_break(false, at(1_150 + wait)) && one.needs_break(false, None));
+        assert_eq!((wait, one.needs_break(true, at(1_149 + wait))), (wait, !is_break));
+        assert!(one.needs_break(true, at(1_150 + wait)) && one.needs_break(true, None));
+        // During a turn it does not ask whether the workers are too many.
+        assert!(!one.needs_break(false, at(1_150 + wait)));
     }
 }
 
@@ -1327,7 +1329,7 @@ fn a_worker_that_saves_breaks_works_for_longer_if_the_system_has_more_cpus() {
         pace.work_nanos = work_nanos(system_cpus);
         let mut one = saving(pace.worker(epoch));
         for (time, needs_break) in [(micros - 1, false), (micros, true)] {
-            let found = one.needs_break(false, Some(later(epoch, time)));
+            let found = one.needs_break(true, Some(later(epoch, time)));
             assert_eq!((system_cpus, found), (system_cpus, needs_break));
         }
     }

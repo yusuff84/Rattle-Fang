@@ -2579,11 +2579,11 @@ fn a_worker_lets_others_run_only_if_they_are_too_many_and_it_has_worked_long_eno
             for saves_breaks in [false, true] {
                 let mut worker = OnDemand::new(pool.epoch);
                 if saves_breaks { worker = pace::saving(worker); }
-                let next = pool.take_break(&mut worker, false, Some(now), 1).unwrap();
+                let next = pool.take_break(&mut worker, true, Some(now), 1).unwrap();
                 let found = (watchers, micros, saves_breaks, next > now);
                 assert_eq!(found, (watchers, micros, saves_breaks, is_crowded && is_tired));
                 // Its work counts from then on. If it saves breaks, it takes one as soon as there are too many.
-                let found = (watchers, micros, saves_breaks, worker.needs_break(false, Some(next)));
+                let found = (watchers, micros, saves_breaks, worker.needs_break(true, Some(next)));
                 assert_eq!(found, (watchers, micros, saves_breaks, saves_breaks && !is_crowded && is_tired));
             }
             // A worker that always calls in advance does so after every turn.
@@ -2631,13 +2631,13 @@ fn a_long_break_of_one_worker_makes_the_others_save_breaks() {
     let at = |micros| Some(pace::later(pool.epoch, micros));
     // A break that begins only in a minute has no length. The other one has begun 0.9 milliseconds ago or earlier.
     for (start, is_long) in [(60_000_000, false), (100, true)] {
-        pool.take_break(&mut OnDemand::new(pool.epoch), false, at(start), 1);
+        pool.take_break(&mut OnDemand::new(pool.epoch), true, at(start), 1);
         let mut other = OnDemand::new(pool.epoch);
         other.set_now(at(100));
         other.take(&mut *pool.watch.lock().unwrap());
         // It has just waited for a report. The time of the wait counts only if it saves no breaks.
         other.begin();
-        assert_eq!((start, other.needs_break(false, at(100))), (start, !is_long));
+        assert_eq!((start, other.needs_break(true, at(100))), (start, !is_long));
     }
 }
 
