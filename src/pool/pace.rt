@@ -41,7 +41,7 @@ const LOOK_NANOS: u64 = 1_000_000;
 /// The workers count the reports of this time that came during a step, and call on demand if there
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
-const MANY_OVERLAPS: u32 = 100;
+pub(super) const MANY_OVERLAPS: u32 = 100;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -257,6 +257,10 @@ impl Pace {
         }
         self.saves_breaks_until = now.saturating_add(self.saving);
     }
+
+    /// Only so many overlaps are missing until this count is enough for calls on demand.
+    #[cfg(test)]
+    pub(super) fn lack(&mut self, count: u32) { self.overlaps = MANY_OVERLAPS - count; }
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
