@@ -141,8 +141,6 @@ pub(super) struct Pace {
     surprised: u64,
     /// When a worker last took a report.
     taken: u64,
-    /// A resting worker took it, because the one that waited for it was late.
-    was_late: bool,
     /// Somebody has begun slow work and found nobody to call. The next worker that comes back has to wait
     /// for reports, even if it only looks for them.
     is_wanted: bool,
@@ -158,7 +156,7 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         Some(Self {
             cpus, ready: Ready::new(), overlaps: 0, next_count: 1,
-            on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0, was_late: false,
+            on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
             is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -168,11 +166,6 @@ impl Pace {
     /// A worker takes a report. `watchers` still wait for the next one and `resting` can be called.
     fn take(&mut self, worker: &mut OnDemand, watchers: usize, resting: usize) -> Need {
         let now = worker.now;
-        // A resting worker has found this report although another one waits for it, so that one is late. If that
-        // happens twice in a row, another program holds it up and may do so again. It is as if nobody waited.
-        let is_late = worker.only_looks && watchers != 0;
-        if is_late && self.was_late { self.surprise(self.taken, now, true); }
-        self.was_late = is_late;
         self.activate(worker);
         self.count(now);
         self.taken = now;
@@ -423,11 +416,7 @@ impl OnDemand {
 
 // Without a pace the workers always call in advance.
 impl Worker for OnDemand {
-    fn wake(&mut self) {
-        self.set_now(Instant::try_now().ok());
-        // One that has waited for its report has not found it by chance.
-        self.only_looks = false;
-    }
+    fn wake(&mut self) { self.set_now(Instant::try_now().ok()); }
     fn come_back(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize, readiness: &Readiness)
         -> io::Result<Option<u64>> {
         let Some(pace) = pace else { return Ok(None) };
@@ -934,59 +923,6 @@ fn a_worker_that_has_been_called_counts_as_soon_as_it_takes_a_report() {
     assert_eq!(takes(&mut pace, &mut other, now), Need::Nothing);
     comes_back(&mut pace, &mut one, after(now, 10));
     assert_eq!(takes(&mut pace, &mut one, after(now, 10)), Need::Nothing);
-}
-
-#[test]
-fn a_worker_that_is_late_twice_in_a_row_is_a_surprise() {
-    let now = START;
-    // The number of CPUs, the time between the two reports that resting workers take from the late one, and for how
-    // long the workers call in advance then.
-    for (cpus, nanos, time) in [(1, 1_000_000, 1_000_000), (2, 500_000, 250_000), (3, 333_333, 108_900)] {
-        // Whether it takes a report between them.
-        for is_back in [false, true] {
-            let (mut pace, mut late, mut first, mut second) = (busy(cpus, now), worker(), worker(), worker());
-            takes(&mut pace, &mut late, now);
-            assert_eq!(comes_back(&mut pace, &mut late, now), 1);
-            rests(&mut pace, &mut first, now, 1);
-            // The server may have had nothing to do for a long time, so the first time means nothing.
-            let start = after(now, 8_000);
-            assert!(looks(&mut pace, &mut first, start, false));
-            assert_eq!(takes_beside(&mut pace, &mut first, start, 1, 1), Need::Patrol);
-            assert_eq!(comes_back(&mut pace, &mut first, start), 1);
-            if is_back {
-                takes(&mut pace, &mut late, start);
-                assert_eq!(comes_back(&mut pace, &mut late, start), 1);
-            }
-            rests(&mut pace, &mut second, start, 1);
-            let end = start + nanos;
-            assert!(looks(&mut pace, &mut second, end, false));
-            assert!(pace.is_on_demand(end));
-            let need = takes_beside(&mut pace, &mut second, end, 1, 1);
-            let places = comes_back(&mut pace, &mut second, end);
-            if is_back {
-                assert_eq!((cpus, need, places), (cpus, Need::Patrol, 1));
-                assert!(pace.is_on_demand(end));
-            } else {
-                // From now on it can wait beside the late one.
-                assert_eq!((cpus, need, places), (cpus, Need::Nothing, WATCHERS));
-                assert_on_demand_from(&pace, after(end, time));
-            }
-        }
-    }
-    // Neither one that has not rested, nor one that has waited for its report, nor one that finds it while nobody
-    // waits takes it from a late worker.
-    for (rests_first, wakes, watchers) in [(false, false, 1), (true, true, 1), (true, false, 0)] {
-        let (mut pace, mut one) = (busy(1, now), worker());
-        for time in [after(now, 1_000), after(now, 2_000)] {
-            if rests_first {
-                rests(&mut pace, &mut one, time, watchers);
-                assert!(looks(&mut pace, &mut one, time, false));
-            }
-            if wakes { one.wake(); }
-            takes_beside(&mut pace, &mut one, time, watchers, 1);
-            assert_eq!((rests_first, wakes, pace.is_on_demand(time)), (rests_first, wakes, true));
-        }
-    }
 }
 
 #[test]

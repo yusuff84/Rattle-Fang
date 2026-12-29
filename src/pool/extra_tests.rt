@@ -1133,7 +1133,7 @@ fn resting_workers_take_over_if_the_others_are_late_or_do_not_come_back() {
 }
 
 #[test]
-fn a_resting_worker_takes_reports_from_a_late_one_and_then_waits_beside_it() {
+fn a_resting_worker_takes_reports_from_a_late_one() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1150,8 +1150,7 @@ fn a_resting_worker_takes_reports_from_a_late_one_and_then_waits_beside_it() {
         assert!(joins(&pool, &mut late));
         worker.finish(Some(now));
         let mut clients = Vec::new();
-        for is_on_demand_then in [true, false] {
-            assert!(is_on_demand(&pool, now));
+        for _ in 0..3 {
             thread::scope(|scope| {
                 let arrival = scope.spawn(|| {
                     wait_until("the rest of the worker", || resting(&pool) == 1);
@@ -1162,11 +1161,11 @@ fn a_resting_worker_takes_reports_from_a_late_one_and_then_waits_beside_it() {
                 assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
                 clients.push(arrival.join().unwrap());
             });
-            assert_eq!((cpus, resting(&pool), is_on_demand(&pool, now)), (cpus, 0, is_on_demand_then));
+            assert_eq!((cpus, resting(&pool), is_on_demand(&pool, now)), (cpus, 0, true));
             worker.finish(Some(now));
         }
-        // The second time was a surprise, so two workers wait for reports now.
-        assert!(joins(&pool, &mut worker));
+        // The late one still waits for the next.
+        assert!(!joins(&pool, &mut worker));
     }
 }
 
