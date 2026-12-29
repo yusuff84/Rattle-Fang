@@ -258,9 +258,9 @@ impl Pace {
         self.saves_breaks_until = now.saturating_add(self.saving);
     }
 
-    /// Only so many overlaps are missing until this count is enough for calls on demand.
+    /// At most so many overlaps are missing now until this count is enough for calls on demand.
     #[cfg(test)]
-    pub(super) fn lack(&mut self, count: u32) { self.overlaps = MANY_OVERLAPS - count; }
+    pub(super) fn lack(&mut self, count: u32) { self.overlaps = self.overlaps.max(MANY_OVERLAPS - count); }
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }

@@ -9,7 +9,7 @@ defaults:
   run:
     shell: bash
 env:
-  REVISION: 4bacaa0ce473122316c9fe785c330f0223d401a7
+  REVISION: 864daf34081c87863b47f6f297c0da4431689f05
 jobs:
   test:
     runs-on: ubuntu-24.04
