@@ -141,6 +141,19 @@ for client in CLIENT.values():
     for share in (50, 65, 80): summary(f'Three clients: {client}, {share}%', {CLIENTS}, client=client, percent_of_capacity=share)
 
 
+# Does the change between master and Axum depend on the client? The ratio of the two changes of the same round.
+against = []
+for share in (50, 65, 80):
+    for value in ('p99_ms', 'reused_exchange_p99_ms', 'first_exchange_p99_ms'):
+        for other in (CLIENT['short'], CLIENT['exact']):
+            of, rows = lambda c: ('2+2', c, 16, 64, share, ''), []
+            for (run, runner, cell, repetition), g in rounds.items():
+                if run != CLIENTS or cell != of(CLIENT['go']): continue
+                h = rounds[run, runner, of(other), repetition]
+                rows.append((f'{run}/{runner}', math.log(g[M][value] / g[A][value]) - math.log(h[M][value] / h[A][value])))
+            against.append({'percent_of_capacity': share, 'value': value, 'official client over': other, **interval(rows)})
+
+
 def table(name, rows):
     with open(out / name, 'w', newline='') as f:
         writer = csv.DictWriter(f, list(rows[0]), lineterminator='\n'); writer.writeheader(); writer.writerows(rows)
@@ -164,7 +177,7 @@ for run, title in ((STAGES_FIXED, 'fixed'), (STAGES_SHARE, 'share')):
 medians = {f'{cell}, {kind} requests': {b: {'samples': len(v), 'traced': sum(r['traced'] for r in v), **{k: st.median(r[k] for r in v) for k in v[0] if k.endswith('_us') or k.startswith('longest')}}
            for b in ('master', 'axum') for v in [[r for r in rows if (r['build'], r['copy']) == (b, 1)]]} for (cell, kind), rows in traced.items()}
 awake = {f'{share}%': {b: {k: st.median(r[k] for r in wakes if (r['build'], r['copy'], r['percent_of_capacity']) == (b, 1, share)) for k in wakes[0] if '_wakes_' in k or k.endswith('call_us')} for b in ('master', 'axum')} for share in (50, 65, 80)}
-(out / 'summary.json').write_text(json.dumps({'runners': runners, 'left_out': {f'{r} {n}': c for (r, n), c in left_out.items()}, 'cells': result, 'stages': medians, 'wakes': awake}, indent=1))
+(out / 'summary.json').write_text(json.dumps({'runners': runners, 'left_out': {f'{r} {n}': c for (r, n), c in left_out.items()}, 'cells': result, 'official_client_over_others': against, 'stages': medians, 'wakes': awake}, indent=1))
 
 one = lambda x: '0.0' if round(x, 1) == 0 else f'{x:+.1f}'.replace('-', '−')
 level = lambda x: f'{x:,.0f}' if x >= 99.5 else f'{x:.1f}' if x >= 9.95 else f'{x:.2f}'
@@ -184,5 +197,12 @@ for pair in PAIRS:
         if not shown: continue
         text += [f'## {pair}, {eligible} rounds', '', '| Cell | ' + ' | '.join(TITLES.values()) + ' |', '| --- |' + ' ---: |' * len(TITLES)]
         text += [f"| {e['title']} | " + ' | '.join(cell(e, v, pair) for v in TITLES) + ' |' for e in shown] + ['']
+mean = lambda v: f"{one(v['runner_mean'])}% ({one(v['runner_mean_interval'][0])} to {one(v['runner_mean_interval'][1])})"
+P99 = 'p99_ms', 'reused_exchange_p99_ms', 'first_exchange_p99_ms'
+text += ['## Second method: the mean of the runner means with Student\'s t', '', '| Cell | Comparison | ' + ' | '.join(TITLES[v].replace(', µs', '') for v in P99) + ' |', '| --- | --- | ---: | ---: | ---: |']
+text += [f"| {e['title']} | {pair} | " + ' | '.join(mean(e['values'][v][pair]) for v in P99) + ' |' for e in result if e['rounds'] == 'all' for pair in e['values']['p99_ms']] + ['']
+text += ['## Does the change between master and Axum depend on the client?', '', 'The change with the official client over the change with another client, from the same rounds. Zero means that both clients show the same change.', '',
+         '| Rate | Value | Other client | Median over the rounds | Mean of the runners |', '| --- | --- | --- | ---: | ---: |']
+text += [f"| {x['percent_of_capacity']}% | {TITLES[x['value']].replace(', µs', '')} | {x['official client over']} | {change(x)}, below zero in {x['lower_rounds']} of {x['rounds']} | {mean(x)} |" for x in against]
 (out / 'summary.md').write_text('\n'.join(text) + '\n')
 print(len(samples), 'samples', len(stages), 'traced rows', len(queue), 'queue', len(wakes), 'wakes', len(runners), 'runners', 'left out', dict(left_out))
