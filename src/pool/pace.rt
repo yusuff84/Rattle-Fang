@@ -62,10 +62,10 @@ const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
 /// A worker lets others run only when it has worked for this long since it last did so or waited for a report,
-/// and for longer if the system has several CPUs. This is a seventh of the time slice of Linux, which is 0.7 ms
-/// with one CPU. A yield uses up the rest of the slice: if the workers yield too often, another program on their
-/// CPU gets most of its time. If they yield too rarely, the slice ends first, and the kernel stops them in the
-/// middle of a request.
+/// and for longer if the system has several CPUs. This is a seventh of the time slice of Linux, which is about
+/// 0.7 ms with one CPU. In current kernels a yield uses up the rest of the slice, and another busy program on
+/// the CPU gets that time. After more work it gets less, but then the slice often ends first, and the kernel
+/// stops the worker in the middle of a request.
 const WORK_NANOS: u64 = 100_000;
 /// Linux lists its CPUs here, also those that this process may not use.
 const SYSTEM_CPUS: &str = "/sys/devices/system/cpu/online";
@@ -146,12 +146,8 @@ fn count_system_cpus() -> Option<usize> {
 fn count_listed(list: &str) -> Option<usize> {
     let mut count = 0usize;
     for range in list.trim_ascii().split(',') {
-        let mut ends = range.split('-');
-        let first = ends.next()?.parse::<usize>().ok()?;
-        let last = match ends.next() {
-            Some(last) => last.parse::<usize>().ok()?,
-            None => first,
-        };
+        let (first, last) = range.split_once('-').unwrap_or((range, range));
+        let (first, last) = (first.parse::<usize>().ok()?, last.parse::<usize>().ok()?);
         count = count.checked_add(last.checked_sub(first)?)?.checked_add(1)?;
     }
     Some(count)
@@ -1262,8 +1258,8 @@ fn a_worker_works_for_longer_if_the_system_has_more_cpus() {
 #[test]
 fn the_cpus_in_a_list_of_linux_are_counted() {
     for (list, count) in [("0\n", Some(1)), ("0-3\n", Some(4)), ("0,2-5\n", Some(5)), ("0-1,4-7,9", Some(7)),
-        ("", None), ("\n", None), ("0-", None), ("-3", None), ("3-1", None), ("0,", None), ("all", None),
-        ("0-18446744073709551615", None)] {
+        ("", None), ("\n", None), ("0-", None), ("-3", None), ("3-1", None), ("0,", None), ("0-1-2", None),
+        ("all", None), ("0-18446744073709551615", None)] {
         assert_eq!((list, count_listed(list)), (list, count));
     }
 }
