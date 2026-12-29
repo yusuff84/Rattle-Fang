@@ -13,7 +13,7 @@ spec = importlib.util.spec_from_file_location("run", root / "run.py")
 run = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(run)
 
-RATED = {"single": ("base", "same", "due", "single", "pace", "axum"), "split": ("base", "same", "due", "pace", "axum"), "shared": ("base", "same", "due", "pace", "axum")}
+RATED = {"single": ("base", "due", "single", "pace", "late7", "fair", "duefair", "axum"), "split": ("base", "due", "pace", "late7", "fair", "axum"), "shared": ("base", "due", "copy", "fair", "duefair", "axum")}
 CALIBRATED = ("base", "axum", "gin")  # As in the matrix, the slowest server sets the rate of a cell.
 
 
