@@ -1756,7 +1756,7 @@ fn another_worker_serves_requests_while_one_runs_code_of_the_application() {
 
 #[test]
 fn another_worker_serves_requests_while_one_waits_for_a_client() {
-    use crate::{CompletionConfig, Response, RouterBuilder, Status};
+    use crate::{CompletionConfig, CompletionSender, Response, RouterBuilder, Status};
     // The socket buffers cannot hold this response.
     const SIZE: usize = 16 << 20;
     // The client of the other request gives up long before the worker does.
@@ -1771,41 +1771,50 @@ fn another_worker_serves_requests_while_one_waits_for_a_client() {
     router.add_pattern_with_context(b"GET", b"/large", |_, _| {
         Ok(Response::new(Status::Ok, vec![0; SIZE]).unwrap())
     }, &[]).unwrap();
-    router.add_pattern_with_completion(b"GET", b"/later", SIZE, |_, _, mut sender| {
-        assert!(sender.set_status(Status::Ok));
-        assert!(sender.append(&vec![0; SIZE]));
-        assert!(sender.publish().unwrap());
-        Ok(())
-    }, &[]).unwrap();
-    router.add_pattern_with_completion(b"GET", b"/soon", 2, |_, _, mut sender| {
-        assert!(sender.set_status(Status::Ok));
-        assert!(sender.append(b"ok"));
-        assert!(sender.publish().unwrap());
+    let pending: Arc<Mutex<Option<CompletionSender>>> = Arc::new(Mutex::new(None));
+    let handoff = pending.clone();
+    router.add_pattern_with_completion(b"GET", b"/later", SIZE, move |_, _, sender| {
+        *handoff.lock().unwrap() = Some(sender);
         Ok(())
     }, &[]).unwrap();
     let router = router.build().unwrap();
-    // What the client sends at first and later, and whether it gets something before the worker waits.
-    let cases: [(&[u8], &[u8], bool); 6] = [
-        (b"GET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", false),
-        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 2\r\n\r\na", b"b", false),
+    // What the client sends at first and later, whether it gets something before the worker waits, and the size of the
+    // response that the test publishes.
+    let cases: [(&[u8], &[u8], bool, usize); 6] = [
+        (b"GET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", false, 0),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 2\r\n\r\na", b"b", false, 0),
         (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na",
-            b"b\r\n0\r\n\r\n", false),
+            b"b\r\n0\r\n\r\n", false, 0),
         // The client does not read these responses at first.
-        (b"GET /large HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true),
-        (b"GET /later HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true),
+        (b"GET /large HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true, 0),
+        (b"GET /later HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true, SIZE),
         // The worker that sends the first response goes on with the second request.
-        (b"GET /soon HTTP/1.1\r\nHost:x\r\n\r\nGET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", true),
+        (b"GET /later HTTP/1.1\r\nHost:x\r\n\r\nGET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", true, 2),
     ];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for (first, rest, has_answer) in cases {
+    for (first, rest, has_answer, size) in cases {
         let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 2).unwrap();
         pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16512 + 2 * SIZE }).unwrap();
         on_demand(&mut pool);
         // The first step of this one must not be a surprise.
-        expect_slow(&pool, b"/soon");
+        expect_slow(&pool, b"/later");
         with_two_workers(pool, &listener, |pool| {
             let mut client = dial(&listener, first);
             admit_next(pool, &listener);
+            if size != 0 {
+                let mut taken = None;
+                wait_until("the handler", || {
+                    taken = pending.lock().unwrap().take();
+                    taken.is_some()
+                });
+                let mut sender = taken.unwrap();
+                assert!(sender.set_status(Status::Ok));
+                assert!(sender.append(&vec![0; size]));
+                // One worker sends the response. The other one must not still be busy with the first step, because it
+                // would come back without a call.
+                settle(pool);
+                assert!(sender.publish().unwrap());
+            }
             // A worker has taken the request or has sent a part of the response.
             wait_until("the exchange", || if has_answer { readiness::has_bytes(&client) }
                 else { (0..2).all(|index| !waits(pool, index)) });
