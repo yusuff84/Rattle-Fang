@@ -1950,7 +1950,7 @@ fn a_call_before_slow_work_is_no_call_to_save() {
         let now = Instant::now();
         let mut worker = OnDemand::new(pool.epoch);
         // Just enough reports come while nobody else waits.
-        for _ in 0..pace::MANY_OVERLAPS {
+        for _ in 0..pace::many_overlaps(1) {
             assert!(joins(&pool, &mut worker));
             leave(&pool, &mut worker, now);
         }
@@ -1976,7 +1976,7 @@ fn a_long_request_needs_one_call_at_most() {
     let now = Instant::now();
     let mut worker = OnDemand::new(pool.epoch);
     // One more than enough, for the long request.
-    for _ in 0..=pace::MANY_OVERLAPS {
+    for _ in 0..=pace::many_overlaps(1) {
         assert!(joins(&pool, &mut worker));
         leave(&pool, &mut worker, now);
     }
