@@ -324,7 +324,9 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 
 /// Whether the workers accept connections themselves. On few CPUs, an acceptor would have to take turns with
 /// them for each connection. If there are fewer workers than CPUs, it has a CPU of its own.
-fn workers_accept(cpus: Option<usize>, workers: usize) -> bool { matches!(cpus, Some(cpus) if cpus <= 3 && workers >= cpus) }
+fn workers_accept(cpus: Option<usize>, workers: usize) -> bool {
+    matches!(cpus, Some(cpus) if cpus <= 3 && workers >= cpus)
+}
 
 /// The number of CPUs that this thread may use. None means that the system does not tell.
 fn count_cpus() -> Option<usize> { thread::available_parallelism().ok().map(|cpus| cpus.get()) }

@@ -393,11 +393,12 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     // The route reads the body, so it waits for the client itself.
     if limits.is_some() { cover(crew); }
     let mut body = request_reader(StreamTransport::Tcp(stream), input, &head, limits, config, &mut decision)?;
+    let response_limit = config.response_body_limit;
     let may_reuse = || below_cap && may_continue();
     let wire = match crew {
-        Some(crew) if limits.is_none() => timed_wire(crew, decision, service, config.response_body_limit, &mut body,
-            may_reuse, completion.as_ref())?,
-        _ => response_wire_mode(decision, service, config.response_body_limit, &mut body, may_reuse, completion.as_ref())?,
+        Some(crew) if limits.is_none() => timed_wire(crew, decision, service, response_limit, &mut body, may_reuse,
+            completion.as_ref())?,
+        _ => response_wire_mode(decision, service, response_limit, &mut body, may_reuse, completion.as_ref())?,
     };
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
@@ -425,13 +426,14 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
 // Tell the crew when the handler runs. Not inlined, so that this code and its frame stay off the path of a request
 // without a crew.
 #[inline(never)]
-fn timed_wire<F: Fn() -> bool>(crew: &pool::Crew<'_, '_>, decision: Progress, service: &Service, response_body_limit: usize,
-    body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>) -> Option<Wire> {
+fn timed_wire<F: Fn() -> bool>(crew: &pool::Crew<'_, '_>, decision: Progress, service: &Service,
+    response_limit: usize, body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>)
+    -> Option<Wire> {
     let run = match &decision {
         Progress::Complete(_, request) => crew.begin(request.method(), request.path()),
         _ => None,
     };
-    let wire = response_wire_mode(decision, service, response_body_limit, body, may_reuse, completion);
+    let wire = response_wire_mode(decision, service, response_limit, body, may_reuse, completion);
     // The crew has to know this even if there is no response.
     if let Some(run) = run { crew.end(run); }
     wire
@@ -637,6 +639,12 @@ fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &Serv
     // A response usually fits the send buffer. Without a wait it cannot be late, so it needs no clock.
     let sent = send_now(stream, wire)?;
     if sent == wire.len() { return Some(reuse); }
+    send_rest(stream, wire, sent, reuse, config, crew)
+}
+
+/// The rest of a response fits only after the client has read some of it.
+fn send_rest(stream: &mut TcpStream, wire: &[u8], sent: usize, reuse: bool, config: &ServerConfig,
+    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {
     cover(crew);
     let start = Instant::try_now().ok()?;
     write_rest(stream, wire, sent, reuse, || remaining(start, config.write_timeout, config.write_timeout))
