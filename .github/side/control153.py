@@ -282,7 +282,7 @@ CONTROLS = {
     "wrong-list": (PACE, [("/sys/devices/system/cpu/online", "/sys/devices/system/cpu/in-use")], LONGER),
     "counts-the-ends": (PACE, [("last.checked_sub(first)?", "last.checked_sub(first.min(0))?")], LISTS),
     "counts-the-gaps": (PACE, [(")?.checked_add(1)?;\n    }\n    Some(count)", ")?;\n    }\n    Some(count)")], LISTS),
-    "single-cpu-unknown": (PACE, [("            None => first,\n", "            None => return None,\n")], LISTS),
+    "single-cpu-unknown": (PACE, [("range.split_once('-').unwrap_or((range, range));", "range.split_once('-')?;")], LISTS),
     "list-with-line-end": (PACE, [("list.trim_ascii().split(',')", "list.split(',')")], LISTS),
     "count-stops-at-the-top": (PACE, [(")?.checked_add(1)?;\n    }\n    Some(count)", ")?.saturating_add(1);\n    }\n    Some(count)")], LISTS),
     "wait-is-work": (PACE, [(PAUSED, "")], TIRES),
