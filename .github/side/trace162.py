@@ -1,0 +1,145 @@
+"""Where does a slow request wait on a server with one CPU whose handlers take 30 or 50 microseconds, at 40% of the load that it can serve?
+Record what that CPU runs and when the segments of each request arrive.
+Arguments: echo servers, repetitions, number of this runner, folder for traces, servers. It has to run as root."""
+import gzip, json, math, os, re, statistics, subprocess, sys, threading, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+import gap_common as g
+
+TRACING = Path("/sys/kernel/tracing")
+SECONDS, RECORDED = 8, 6.5
+FIELD = re.compile(r"(\w+)[=:] ?([^\s,)]+)")
+HEAD = re.compile(r"\s*(.+)-(\d+)\s+\[(\d+)\]\s+\S+\s+([\d.]+): (\w+)(.*)")
+
+
+def put(name, value):
+    (TRACING / name).write_text(value)
+
+
+def prepare(cpu):
+    put("tracing_on", "0")
+    put("trace", "")
+    put("trace_clock", "mono")
+    put("buffer_size_kb", "131072")
+    for event, wanted in (("sched/sched_switch", f"CPU=={cpu}"), ("sched/sched_wakeup", f"target_cpu=={cpu}"), ("sched/sched_wakeup_new", f"target_cpu=={cpu}"),
+                          ("syscalls/sys_enter_sched_yield", f"CPU=={cpu}"), ("syscalls/sys_enter_epoll_wait", f"CPU=={cpu}"),
+                          ("syscalls/sys_exit_epoll_wait", f"CPU=={cpu}"), ("syscalls/sys_enter_futex", f"CPU=={cpu}"), ("tcp/tcp_probe", "data_len>0")):
+        put(f"events/{event}/filter", wanted)
+        put(f"events/{event}/enable", "1")
+
+
+def recorder(found):
+    def start(port):
+        def record():
+            time.sleep(0.8)
+            put("trace", "")
+            put("tracing_on", "1")
+            time.sleep(RECORDED)
+            put("tracing_on", "0")
+        thread = threading.Thread(target=record)
+        thread.start()
+
+        def end():
+            thread.join()
+            found["port"] = port
+            with open(TRACING / "trace") as trace:
+                found["events"] = compact(trace, port)
+        return end
+    return start
+
+
+def port_of(address):
+    return int(address.rsplit(":", 1)[1])
+
+
+def compact(lines, port):
+    """Switches (S), wakeups (W), yields (Y), waits and looks for reports (E, with the timeout), their answers (e), futex calls (F), requests (Q) that have
+    reached the server and responses (R) that have reached the client, with the port of the client. Times are microseconds."""
+    events, lost = [], 0
+    for line in lines:
+        if line.startswith("#"):
+            continue
+        if "LOST" in line:
+            lost += 1
+            continue
+        head = HEAD.match(line)
+        if not head:
+            continue
+        pid, at, name, rest = int(head[2]), round(float(head[4]) * 1e6, 1), head[5], head[6]
+        fields = dict(FIELD.findall(rest))
+        if name == "sched_switch":
+            events.append((at, "S", int(fields["prev_pid"]), fields["prev_state"], int(fields["next_pid"]), fields["next_comm"]))
+        elif name.startswith("sched_wakeup"):
+            events.append((at, "W", int(fields["pid"]), pid))
+        elif name == "sys_sched_yield":
+            events.append((at, "Y", pid))
+        elif name == "sys_epoll_wait":
+            if "->" in rest:
+                events.append((at, "e", pid, rest.rsplit("->", 1)[1].strip()))
+            else:
+                events.append((at, "E", pid, fields.get("timeout", rest)))
+        elif name == "sys_futex":
+            events.append((at, "F", pid, fields.get("op", rest)))
+        elif name == "tcp_probe":
+            local, remote = port_of(fields["src"]), port_of(fields["dest"])
+            if port in (local, remote):
+                events.append((at, "Q", remote) if local == port else (at, "R", local))
+    events.sort(key=lambda event: event[0])
+    if lost:
+        print("lost events", lost, flush=True)
+    # Every connection begins with a request. If most begin with a response, this kernel tells the addresses the other way round.
+    first = {}
+    for event in events:
+        if event[1] in ("Q", "R"):
+            first.setdefault(event[2], event[1])
+    # Connections from before the recording count too, but at a moderate load they are idle most of the time.
+    if list(first.values()).count("R") > len(first) / 2:
+        print("addresses are the other way round", flush=True)
+        events = [(event[0], {"Q": "R", "R": "Q"}.get(event[1], event[1]), *event[2:]) for event in events]
+    return events
+
+
+def residence(events):
+    """Microseconds from the arrival of each request to that of its response."""
+    waiting, times = {}, []
+    for event in events:
+        if event[1] == "Q":
+            waiting.setdefault(event[2], event[0])
+        elif event[1] == "R" and event[2] in waiting:
+            begin = waiting.pop(event[2])
+            times.append((event[0] - begin, begin, event[2]))
+    return times
+
+
+def main():
+    folder, repetitions, runner, out, names = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5].split(",")
+    place = g.layouts()["one"]
+    # This script stays away from the CPU of the server.
+    os.sched_setaffinity(0, {int(cpu) for cpu in place[1].split(",")})
+    client, clients = f"{folder}/client", 64
+    prepare(place[0])
+    for repetition in range(repetitions):
+        for cell, (spin, rate) in enumerate(((50, 6000), (30, 8500))):
+            total = clients * 64 * round(rate * SECONDS / clients / 64)
+            for server in g.balanced(names, runner * repetitions + repetition + cell):
+                found = {}
+                row = g.measure(client, f"{folder}/{server} --spin-us={spin} --spin-every=1", place, clients, 64, rate, total=total, watch=recorder(found), keep=True)
+                row.pop("trace", None)
+                row.pop("sent", None)
+                seen = [line.split()[1:] for line in row.pop("output", "").splitlines() if line.startswith("pace ")]
+                if seen:
+                    row["pace"] = [int(value) for value in seen[-1]]
+                events = found["events"]
+                times = sorted(time for time, *_ in residence(events))
+                at = lambda share: times[math.ceil(len(times) * share) - 1] if times else None
+                print(json.dumps({"kind": "fixed", "server": server, "place": f"trace-spin{spin}", "clients": clients, "batch": 64, "share": 0.4, "rate": rate, "repetition": repetition,
+                                  "events": len(events), "answered": len(times), "residence_us": [at(share) for share in (0.5, 0.9, 0.99, 0.999)], **row}), flush=True)
+                with gzip.open(f"{out}/spin{spin}-{server}-{repetition}.txt.gz", "wt") as file:
+                    file.write(json.dumps({"server": server, "cell": f"spin{spin}", "repetition": repetition, "rate": rate, "p99_ms": row["p99_ms"], "p99.9_ms": row["p99.9_ms"]}) + "\n")
+                    for event in events:
+                        file.write(" ".join(map(str, event)) + "\n")
+
+
+if __name__ == "__main__":
+    main()
