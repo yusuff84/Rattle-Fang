@@ -328,6 +328,8 @@ impl<'a> Pool<'a> {
     /// Put the new connections in line behind what is ready. Otherwise requests that come later on
     /// open connections would overtake them. If this takes longer than a turn, the rest follows
     /// after the next one. Returns when the last one was accepted, or `start`.
+    // Not inlined, so that this code and its frame stay out of the loop of a worker with nothing to accept.
+    #[inline(never)]
     fn queue_arrivals(&self, start: Instant, turn: Duration) -> Instant {
         self.has_followups.store(false, Ordering::Relaxed);
         let mut now = start;
