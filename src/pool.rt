@@ -44,7 +44,7 @@ pub(super) mod completion;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-use pace::{Habits, InAdvance, Need, OnDemand, Pace, Rest, Run, Worker};
+use pace::{Habits, InAdvance, OnDemand, Pace, Rest, Run, Worker};
 #[cfg(test)]
 use pace::WATCHERS;
 
@@ -200,8 +200,9 @@ struct Watch {
     retiring: usize,
     /// Reserved or active adaptive workers. Fixed pools do not use this count.
     live: usize,
-    /// Lets the workers call each other on demand. Without it they always call in advance.
-    pace: Option<Pace>,
+    /// Lets the workers call each other on demand. Without it they always call in advance. It has its own
+    /// memory, so that every worker finds the lock and the counts above close together.
+    pace: Option<Box<Pace>>,
 }
 
 /// What a worker does that has come back for a report.
@@ -366,7 +367,7 @@ impl<'a> Pool<'a> {
     pub(super) fn call_on_demand(&mut self, cpus: usize, workers: usize) {
         let pace = Pace::new(cpus, workers);
         self.habits = pace.as_ref().map(|_| Habits::new());
-        self.watch.lock().unwrap().pace = pace;
+        self.watch.lock().unwrap().pace = pace.map(Box::new);
     }
 
     /// Who hears from a worker that answers requests now. None if the workers always call in advance.
@@ -836,13 +837,7 @@ impl<'a> Pool<'a> {
     /// worker first, so that this one never waits for a handler. At the end the workers call each other this
     /// way. On demand it only makes sure that a resting worker looks for reports now and then.
     fn hand_over<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
-        let (watchers, resting) = (watch.watchers, watch.resting);
-        let need = worker.take(&mut watch.pace, watchers, resting);
-        let is_called = match need {
-            Need::Nothing => false,
-            Need::Watcher => watch.call(),
-            Need::Patrol => true,
-        };
+        let is_called = worker.take(&mut *watch);
         drop(watch);
         if is_called { self.call.notify_one(); }
         worker.begin();
