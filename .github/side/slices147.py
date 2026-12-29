@@ -1,4 +1,4 @@
-"""How long may a worker work before it yields, for each time slice that Linux gives threads on machines with 1, 2, 4 and at least 8 CPUs?
+"""How long may a worker work without a break before it yields, for each time slice that Linux gives threads on machines with 1, 2, 4 and at least 8 CPUs?
 Arguments: binaries, echo servers, part, repetitions, number of this runner."""
 import json, statistics, subprocess, sys
 from pathlib import Path
@@ -8,7 +8,7 @@ import gap_common as g
 
 SLICE = "/sys/kernel/debug/sched/base_slice_ns"
 SLICES = [700_000, 1_400_000, 2_100_000, 2_800_000]
-LIMITS = ["pace", "late2", "late3", "late5", "late7"]
+LIMITS = ["pace", "awake1", "awake2", "awake4", "late7"]
 ARMS = {"one": ["due", "single", *LIMITS, "axum"], "two": ["due", *LIMITS, "axum"], "spin": LIMITS}
 # clients, requests per connection, share of the capacity of the slower of master and Axum, or 0 for no limit
 CELLS = {"one": [(64, 64, 0.7), (64, 64, 0.85), (1024, 64, 0.85), (64, 64, 0)],

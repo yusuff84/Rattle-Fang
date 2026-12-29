@@ -1,4 +1,4 @@
-name: How long a worker may work before it yields
+name: How long a worker may work without a break before it yields
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,12 +16,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Both parts, with a yield after a quarter of a time slice of 0.7, 1.4 and 2.1 ms.
-          - {name: late2, kind: bin, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants146.py 175'}
-          - {name: late3, kind: bin, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants146.py 350'}
-          - {name: late2, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants146.py 175'}
-          - {name: late3, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants146.py 350'}
-          - {name: late5, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants146.py 525'}
+          # Both parts, with a yield after 100, 200 and 400 microseconds of work since the last break.
+          - {name: awake1, kind: bin, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 100'}
+          - {name: awake2, kind: bin, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 200'}
+          - {name: awake4, kind: bin, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 400'}
+          - {name: awake1, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 100'}
+          - {name: awake2, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 200'}
+          - {name: awake4, kind: echo, commit: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853, rule: 'variants147.py 400'}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -50,7 +51,7 @@ jobs:
       - name: Build the proof-enabled O3 server
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          cp .github/side/variants146.py .github/side/echo_server.rt "$RUNNER_TEMP/"
+          cp .github/side/variants147.py .github/side/echo_server.rt "$RUNNER_TEMP/"
           git checkout --detach ${{ matrix.commit }}
           python3 -I "$RUNNER_TEMP"/${{ matrix.rule }}
           git --no-pager diff
@@ -117,10 +118,10 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      # Both parts with a yield after 0.5 and 0.7 ms.
+      # Both parts with a yield 0.7 ms after the last one.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: bin-late[57]
+          pattern: bin-late7
           run-id: 52511830815
           github-token: ${{ github.token }}
           merge-multiple: true
@@ -172,4 +173,4 @@ jobs:
               nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
               env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
           }
-          inside .github/side/slices146.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} 3 ${{ matrix.sample }}
+          inside .github/side/slices147.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" ${{ matrix.part }} 3 ${{ matrix.sample }}
