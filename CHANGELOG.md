@@ -6,6 +6,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
+- The optional [OpenAPI schema generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a small OpenAPI 3.2.0 JSON subset. The standalone source candidate validates identifiers, finite schema references and limits before output; client/server generation and instance validation are not included. Hosted qualification is pending. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
+
 - [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 8 KiB per session by default, the usual size of a PostgreSQL TLS record, and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652) and [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 
 - [`JsonBuffer`](docs/DESIGN.md#write-nested-json-in-one-buffer) writes nested documents in one reusable vector. `JsonWriter` and `JsonArray` accept capacity hints. [`CompletionSender::set_body_owned`](docs/ASYNC_HANDLERS.md#owned-result-completion) accepts ownership of a bounded response body. See [#638](https://github.com/hvckfy/Rattle-Fang/issues/638).
@@ -51,6 +53,8 @@ This file lists the user-visible changes of each version of the `fang` module, n
 - `Http2Server` now avoids resetting a connection that it ends while bytes from the client are unread, for example a PING that follows the client's GOAWAY, when those bytes fit its limits. It ends its write side and then discards up to 64 KiB for about 100 ms, as the HTTP/1 servers do. It can still close with unread bytes, and so reset, when the byte or time limit is used up, a new connection takes the slot or the server's drain ends. The server compares the time limit at times it samples, so 100 ms is not a hard wall-clock bound. See [the listener's design](docs/DESIGN.md#experimental-cleartext-http2-listener) and [#497](https://github.com/hvckfy/Rattle-Fang/issues/497).
 
 ### Optional packages and tools
+
+- The optional [SQLite row decoder](packages/fang-sqlite/README.md#decode-a-typed-result-row) checks exact width, storage class and NULL when mapping materialized result rows. Text and blobs borrow from the row. See [#389](https://github.com/hvckfy/Rattle-Fang/issues/389).
 
 - The optional `fang_sha384` 0.1.0 [migration integrity adapter](packages/fang-sha384/README.md) adds a bounded unkeyed SHA-384 adapter over the existing shared OpenSSL backend. Input at most 65,536 bytes, exactly 48 bytes on success; no core or default SQLite dependency. Both selected provider build/test jobs completed in the [ordinary run](https://github.com/hvckfy/Rattle-Fang/actions/runs/52510027528); broad SQLite migration integration remains open under [#385](https://github.com/hvckfy/Rattle-Fang/issues/385).
 - The optional `fang_sqlx_sqlite` 0.1.0 [fixed Atuin SQLite migration adapter](packages/fang-sqlx-sqlite/README.md) adds an explicit existing-ledger candidate for the immutable nine-file Atuin v18.29.0 SQLite profile. Whole-source and span SHA-384 verification, fixed canonical ledger checks and per-file transactions use existing optional drivers/providers; actual stock/native acceptance remains pending under [#385](https://github.com/hvckfy/Rattle-Fang/issues/385). No automatic initialization or arbitrary SQL.
