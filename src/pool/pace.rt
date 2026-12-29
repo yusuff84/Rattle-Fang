@@ -41,7 +41,7 @@ const LOOK_NANOS: u64 = 1_000_000;
 /// The workers count the reports of this time that came during a step, and call on demand if there
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
-const MANY_OVERLAPS: u32 = 20;
+const MANY_OVERLAPS: u32 = 100;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -206,8 +206,8 @@ impl Pace {
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
-            is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
+            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0,
+            taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -1260,18 +1260,49 @@ fn no_order_of_requests_hides_a_slow_one() {
     }
 }
 
+/// Whether a worker that takes a report now saves breaks from then on.
+#[cfg(test)]
+fn saves_breaks(pace: &mut Pace, now: u64) -> bool {
+    let mut worker = worker();
+    takes(pace, &mut worker, now);
+    worker.saves_breaks
+}
+
 #[test]
-fn workers_save_breaks_while_they_call_on_demand_and_for_a_while_after_a_long_break() {
+fn workers_save_breaks_with_many_overlaps_and_for_a_while_after_a_long_break() {
     let now = START;
-    for is_on_demand in [false, true] {
-        let (mut pace, mut one) = (if is_on_demand { always_busy(1) } else { Pace::new(1, 2).unwrap() }, worker());
-        takes(&mut pace, &mut one, now);
-        assert_eq!((is_on_demand, one.saves_breaks), (is_on_demand, is_on_demand));
+    for is_busy in [false, true] {
+        let mut pace = if is_busy { always_busy(1) } else { Pace::new(1, 2).unwrap() };
+        assert_eq!((is_busy, saves_breaks(&mut pace, now)), (is_busy, is_busy));
         pace.save_breaks(now);
-        for (micros, saves_breaks) in [(0, true), (99_999, true), (100_000, is_on_demand)] {
-            takes(&mut pace, &mut one, after(now, micros));
-            assert_eq!((is_on_demand, micros, one.saves_breaks), (is_on_demand, micros, saves_breaks));
+        for (micros, is_saving) in [(0, true), (99_999, true), (100_000, is_busy)] {
+            let found = saves_breaks(&mut pace, after(now, micros));
+            assert_eq!((is_busy, micros, found), (is_busy, micros, is_saving));
         }
+    }
+    // After a surprise the workers call in advance for a while, but there are still many overlaps.
+    let (mut pace, end) = (busy(1, now), after(now, 20));
+    assert_eq!(pace.surprise(now, end, true), 20_000);
+    assert!(!pace.is_on_demand(end) && saves_breaks(&mut pace, end));
+}
+
+#[test]
+fn workers_save_breaks_for_longer_if_the_other_program_stays() {
+    let (mut pace, mut now) = (Pace::new(1, 2).unwrap(), START);
+    // How many milliseconds after such a time the next long break ends, and how long the workers save breaks then.
+    for (pause, time) in [(0, 100), (99, 200), (0, 400), (399, 800), (800, 100), (100, 100), (99, 200), (200, 100),
+        (0, 200), (0, 400), (0, 800), (0, 1_600), (0, 3_200), (3_199, 3_200), (3_200, 100)] {
+        now = after(now, 1_000 * pause);
+        pace.save_breaks(now);
+        now = after(now, 1_000 * time);
+        let found = (saves_breaks(&mut pace, now - 1), saves_breaks(&mut pace, now));
+        assert_eq!((pause, time, found), (pause, time, (true, false)));
+    }
+    // A long break in this time only starts it again.
+    let mut pace = Pace::new(1, 2).unwrap();
+    for micros in [0, 50_000, 149_999] { pace.save_breaks(after(START, micros)); }
+    for (micros, is_saving) in [(249_998, true), (249_999, false)] {
+        assert_eq!((micros, saves_breaks(&mut pace, after(START, micros))), (micros, is_saving));
     }
 }
 
