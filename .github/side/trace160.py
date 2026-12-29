@@ -1,4 +1,5 @@
-"""Where does a slow request wait on a server with one CPU? Record what that CPU runs and when the segments of each request arrive.
+"""Where does a slow request wait on a server with one CPU at 12,000 requests per second? Record what that CPU runs and when the segments of each
+request arrive. In the second cell another client asks for a large response three times per second.
 Arguments: echo servers, repetitions, number of this runner, folder for traces, servers. It has to run as root."""
 import gzip, json, math, os, re, statistics, subprocess, sys, threading, time
 from pathlib import Path
@@ -7,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 TRACING = Path("/sys/kernel/tracing")
-SECONDS, RECORDED = 3.5, 1.5
+RATE, SECONDS, RECORDED = 12000, 8, 6.5
 FIELD = re.compile(r"(\w+)[=:] ?([^\s,)]+)")
 HEAD = re.compile(r"\s*(.+)-(\d+)\s+\[(\d+)\]\s+\S+\s+([\d.]+): (\w+)(.*)")
 
@@ -20,7 +21,7 @@ def prepare(cpu):
     put("tracing_on", "0")
     put("trace", "")
     put("trace_clock", "mono")
-    put("buffer_size_kb", "49152")
+    put("buffer_size_kb", "131072")
     for event, wanted in (("sched/sched_switch", f"CPU=={cpu}"), ("sched/sched_wakeup", f"target_cpu=={cpu}"), ("sched/sched_wakeup_new", f"target_cpu=={cpu}"),
                           ("syscalls/sys_enter_sched_yield", f"CPU=={cpu}"), ("syscalls/sys_enter_epoll_wait", f"CPU=={cpu}"),
                           ("syscalls/sys_exit_epoll_wait", f"CPU=={cpu}"), ("syscalls/sys_enter_futex", f"CPU=={cpu}"), ("tcp/tcp_probe", "data_len>0")):
@@ -111,45 +112,53 @@ def residence(events):
     return times
 
 
+def large(program, cpus):
+    """A client that asks for a large response three times per second."""
+    def start(port):
+        process = subprocess.Popen(["taskset", "-c", cpus, program, str(port), "large", "0", "3"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+        def end():
+            process.communicate(timeout=30)
+            assert process.returncode == 0, process.returncode
+        return end
+    return start
+
+
+def both(*starts):
+    def start(port):
+        ends = [begin(port) for begin in starts]
+        return lambda: [end() for end in ends]
+    return start
+
+
 def main():
     folder, repetitions, runner, out, names = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], sys.argv[5].split(",")
     place = g.layouts()["one"]
     # This script stays away from the CPU of the server.
     os.sched_setaffinity(0, {int(cpu) for cpu in place[1].split(",")})
-    client = f"{folder}/client"
-    echo = subprocess.Popen(["taskset", "-c", place[1], f"{folder}/echo"], stdout=subprocess.PIPE, text=True)
-    try:
-        cells = [("spin15", " --spin-us=15 --spin-every=1", 64), ("echo", f" --echo={echo.stdout.readline().strip()}", 256)]
-        rates = {}
-        for name, options, clients in cells:
-            capacity = statistics.median(g.measure(client, f"{folder}/{names[0]}{options}", place, clients, 64, 0, total=32768)["rps"] for _ in range(3))
-            rates[name] = int(capacity * 0.4)
-            print(json.dumps(dict(kind="capacity", place=name, clients=clients, rps=capacity)), flush=True)
-        prepare(place[0])
-        for repetition in range(repetitions):
-            for cell, (name, options, clients) in enumerate(cells):
-                rate = rates[name]
-                total = clients * 64 * max(2, round(rate * SECONDS / clients / 64))
-                for server in g.balanced(names, runner * repetitions + repetition + cell):
-                    found = {}
-                    row = g.measure(client, f"{folder}/{server}{options}", place, clients, 64, rate, total=total, watch=recorder(found), keep=True)
-                    row.pop("trace", None)
-                    row.pop("sent", None)
-                    seen = [line.split()[1:] for line in row.pop("output", "").splitlines() if line.startswith("pace ")]
-                    if seen:
-                        row["pace"] = [int(value) for value in seen[-1]]
-                    events = found["events"]
-                    times = sorted(time for time, *_ in residence(events))
-                    at = lambda share: times[math.ceil(len(times) * share) - 1] if times else None
-                    print(json.dumps({"kind": "fixed", "server": server, "place": f"trace-{name}", "clients": clients, "batch": 64, "share": 0.4, "rate": rate, "repetition": repetition,
-                                      "events": len(events), "answered": len(times), "residence_us": [at(share) for share in (0.5, 0.9, 0.99, 0.999)], **row}), flush=True)
-                    with gzip.open(f"{out}/{name}-{server}-{repetition}.txt.gz", "wt") as file:
-                        file.write(json.dumps({"server": server, "cell": name, "repetition": repetition, "rate": rate, "p99_ms": row["p99_ms"], "p99.9_ms": row["p99.9_ms"]}) + "\n")
-                        for event in events:
-                            file.write(" ".join(map(str, event)) + "\n")
-    finally:
-        echo.kill()
-        echo.wait()
+    client, clients = f"{folder}/client", 256
+    total = RATE * SECONDS // clients * clients
+    prepare(place[0])
+    for repetition in range(repetitions):
+        for cell, (name, options) in enumerate((("plain", ""), ("large", " --large"))):
+            for server in g.balanced(names, runner * repetitions + repetition + cell):
+                found = {}
+                watch = recorder(found) if name == "plain" else both(recorder(found), large(f"{folder}/peer", place[1]))
+                row = g.measure(client, f"{folder}/{server}{options}", place, clients, 64, RATE, total=total, watch=watch, keep=True)
+                row.pop("trace", None)
+                row.pop("sent", None)
+                seen = [line.split()[1:] for line in row.pop("output", "").splitlines() if line.startswith("pace ")]
+                if seen:
+                    row["pace"] = [int(value) for value in seen[-1]]
+                events = found["events"]
+                times = sorted(time for time, *_ in residence(events))
+                at = lambda share: times[math.ceil(len(times) * share) - 1] if times else None
+                print(json.dumps({"kind": "fixed", "server": server, "place": f"trace-{name}", "clients": clients, "batch": 64, "share": RATE, "rate": RATE, "repetition": repetition,
+                                  "events": len(events), "answered": len(times), "residence_us": [at(share) for share in (0.5, 0.9, 0.99, 0.999)], **row}), flush=True)
+                with gzip.open(f"{out}/{name}-{server}-{repetition}.txt.gz", "wt") as file:
+                    file.write(json.dumps({"server": server, "cell": name, "repetition": repetition, "rate": RATE, "p99_ms": row["p99_ms"], "p99.9_ms": row["p99.9_ms"]}) + "\n")
+                    for event in events:
+                        file.write(" ".join(map(str, event)) + "\n")
 
 
 if __name__ == "__main__":
