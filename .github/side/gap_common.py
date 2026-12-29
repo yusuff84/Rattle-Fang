@@ -110,7 +110,7 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
     if report["errors"] or not rate:
         latency = sorted(report["latency_ns"])
         tail = {} if report["errors"] else {f"p{q}_ms": latency[math.ceil(count * q / 100) - 1] / 1e6 for q in (50, 90, 99, 99.9)}
-        return seconds, count, {"errors": len(report["errors"]), "rps": round(count / seconds), "client_all_us": round((usage.ru_utime + usage.ru_stime) / count * 1e6, 2), **tail}
+        return seconds, count, {"errors": len(report["errors"]), "rps": round(count / seconds), **tail}
     latency = sorted(report["latency_ns"])
     # A request with a dial time is the first one of its connection.
     first = sorted(t for t, dial in zip(report["latency_ns"], report["dial_ns"]) if dial)
