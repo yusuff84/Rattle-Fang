@@ -39,7 +39,7 @@ INJECTIONS = {
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
         # An ordinary buffered response has its own sender. Neither calls the other.
-        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,\n    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {",
+        ("fn send_response<A: pool::Audience>(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,\n    audience: &A) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [

@@ -15,8 +15,9 @@
 //! The workers compare times at every step, so a time is a number here: the nanoseconds since the pool
 //! was created. It is zero if the clock cannot be read, and then the workers call in advance.
 
-use super::{Crew, Pool};
+use super::{Crew, Lease, Nobody, Pool};
 use crate::readiness::{Readiness, MANY_REPORTS};
+use crate::Input;
 #[cfg(test)]
 use crate::readiness::Wake;
 use std::io;
@@ -292,8 +293,8 @@ impl Pace {
 }
 
 /// What a worker does when it comes back for a report, when it takes one and when it rests. A pool has
-/// workers of one kind only. Each kind has its own worker loop, so one that calls in advance runs no
-/// code for calls on demand there.
+/// workers of one kind only. Each kind has its own loop and its own exchange, so an ordinary request on a
+/// worker that calls in advance needs no code for calls on demand.
 pub(super) trait Worker {
     /// The worker has waited for a report or has rested. Read the clock if this kind of worker needs it.
     fn wake(&mut self);
@@ -311,8 +312,8 @@ pub(super) trait Worker {
     fn stand_in(&mut self) -> bool;
     /// A step begins.
     fn begin(&mut self);
-    /// Who hears from the worker while it answers the requests of a connection.
-    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>>;
+    /// Answer the requests that have arrived on a connection.
+    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input);
     /// During this step the worker accepts one more connection.
     fn go_on(&mut self);
     /// Whether this kind of worker needs the time at the end of every step.
@@ -337,7 +338,9 @@ impl Worker for InAdvance {
     fn take(&mut self, _pace: &mut Option<Pace>, watchers: usize, _resting: usize) -> Need { in_advance(watchers) }
     fn stand_in(&mut self) -> bool { false }
     fn begin(&mut self) {}
-    fn crew<'a, 'b>(&self, _pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { None }
+    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
+        pool.exchange(&Nobody, lease, input, false);
+    }
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
     fn finish(&mut self, _now: Option<Instant>) {}
@@ -401,6 +404,9 @@ impl OnDemand {
     #[cfg(test)]
     pub(super) fn began(&self) -> u64 { self.began }
 
+    /// Who hears from the worker during this step.
+    pub(super) fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
+
     /// Whether the worker finds its next report almost as soon as it has come back. Less than half
     /// of the last step is no rest. A fixed limit would not suit every machine.
     fn has_no_rest(&self) -> bool {
@@ -446,7 +452,9 @@ impl Worker for OnDemand {
         self.only_looks = false;
         self.seen = None;
     }
-    fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
+    fn exchange(&self, pool: &Pool<'_>, lease: Lease, input: &mut Input) {
+        pool.exchange(&self.crew(pool), lease, input, false);
+    }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
     fn finish(&mut self, now: Option<Instant>) {
