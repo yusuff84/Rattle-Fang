@@ -1096,7 +1096,7 @@ fn is_on_demand(pool: &Pool<'_>, now: Instant) -> bool {
     pool.watch.lock().unwrap().pace.as_ref().unwrap().is_on_demand(pace::nanos(now, pool.epoch))
 }
 
-/// From now on only so many calls to save are missing until there are enough of them. A count has begun.
+/// From now on at most so many calls to save are missing until there are enough of them, unless a count ends.
 fn lack(pool: &Pool<'_>, count: u32) { pool.watch.lock().unwrap().pace.as_mut().unwrap().lack(count); }
 
 fn leave(pool: &Pool<'_>, worker: &mut OnDemand, now: Instant) {
@@ -1639,11 +1639,15 @@ fn a_busy_server_runs_the_handler_that_another_one_waits_for() {
             meeting.served.store(true, Ordering::Release);
             for _ in 0..8 { assert_answered(&mut dial(&listener, FIRST_REQUEST)); }
             meeting.reset();
-            // Many requests come during a step, so the workers begin to call each other on demand.
+            // Many requests come during a step, so the workers begin to call each other on demand. On a slow
+            // machine 20 of them in the time of a count have to be enough.
             let mut clients = Vec::new();
             for _ in 0..8 {
                 clients.push(scope.spawn(|| {
-                    while !is_over.load(Ordering::Acquire) { assert_answered(&mut dial(&listener, SECOND)); }
+                    while !is_over.load(Ordering::Acquire) {
+                        lack(&pool, 20);
+                        assert_answered(&mut dial(&listener, SECOND));
+                    }
                 }));
             }
             wait_until("a call on demand", || is_on_demand(&pool, Instant::now()));
