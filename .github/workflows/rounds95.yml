@@ -17,7 +17,8 @@ jobs:
         with:
           persist-credentials: false
       # Every measuring job prints one JSON line per sample. 52427805069 is the comparison of 3ff181b and 2c93881.
-      # The other three runs add rounds only for 256 clients with one request per connection.
+      # The other three runs add rounds only for 256 clients with one request per connection. 52194903324 measured the
+      # first version of the pull request.
       - name: Download the logs of the measuring jobs
         env:
           GH_TOKEN: ${{ github.token }}

@@ -21,8 +21,11 @@ from pathlib import Path
 logs, jobs, out = Path(sys.argv[1]), json.loads(Path(sys.argv[2]).read_text()), Path(sys.argv[3])
 out.mkdir(parents=True, exist_ok=True)
 MAIN = 52427805069
-RUNS = 52202869190, 52194903324, 52406443912, MAIN
-jobs.sort(key=lambda job: (RUNS.index(job['run']), re.sub(r'[^A-Za-z0-9]+', '-', re.search(r'\((.*)\)', job['name'])[1])))
+# Run: revisions of `master` and of the pull request. In the first version every ordinary wait publishes its time. The other
+# three have the narrower version. The runs before MAIN add rounds only for 256 clients with one request per connection.
+RUNS = {52194903324: ('92908ef', '2a32d15'), 52202869190: ('dce855a', 'b4f80e0'), 52406443912: ('64b3440', 'cef9731'), MAIN: ('3ff181b', '2c93881')}
+NARROW = set(RUNS) - {52194903324}
+jobs.sort(key=lambda job: (list(RUNS).index(job['run']), re.sub(r'[^A-Za-z0-9]+', '-', re.search(r'\((.*)\)', job['name'])[1])))
 BUILD = {'base': ('master', 1), 'same': ('master', 2), 'head': ('pull request', 1), 'twin': ('pull request', 2)}
 CPUS = {'single': '1+3', 'one': '1+3', 'shared': '4 shared'}
 # Name in the tables: names in the rows of run.py and of the script for one request per connection.
@@ -62,7 +65,7 @@ for job in jobs:
         build, copy = BUILD[row['server']]
         rss = first(row, ('server_peak_rss_mib',)) or (row['peak_rss_kb'] / 1024 if row.get('peak_rss_kb') else None)
         samples.append({'run': job['run'], 'job': job['id'], 'cpus': cell[0], 'clients': cell[1], 'requests_per_connection': cell[2],
-            'percent_of_capacity': '' if share is None else share, 'round': row['repetition'], 'position': position[cell, row['repetition']], 'build': build, 'copy': copy,
+            'percent_of_capacity': '' if share is None else share, 'round': row['repetition'], 'position': position[cell, row['repetition']], 'build': build, 'copy': copy, 'revision': RUNS[job['run']][BUILD[row['server']][0] != 'master'],
             'status': row.get('status', 'passed'), 'errors': row.get('errors', 0), 'offered_rps': row.get('rate') or '',
             **{k: first(row, names) for k, names in FIELDS.items()}, 'peak_rss_mib': rss, **{k: load.get(v) for k, v in LOAD.items()},
             **{f'slowest_percent_{k}': v for k, v in (load.get('slowest_percent_share') or {}).items()}, 'client_limits': ' '.join(load.get('client_limits') or [])})
@@ -114,7 +117,7 @@ def summary(title, cells, runs, eligible=False):
     result.append(entry)
 
 
-result, every = [], sorted({k[1] for k in whole})
+result = []
 target, guard = [('1+3', 1024, 64, x) for x in (50, 65, 80)], [('4 shared', 64, 64, x) for x in (65, 80)]
 fresh = ('1+3', 256, 1, 60), ('1+3', 256, 1, '')
 for eligible in (False, True):
@@ -123,7 +126,8 @@ for eligible in (False, True):
     for cell in guard: summary(f'Guard: 4 shared CPUs, 64 clients, {cell[3]}%', [cell], {MAIN}, eligible)
 for cell, name in zip(fresh, ('60%', 'no rate limit')):
     summary(f'New TCP: 1+3 CPUs, 256 clients, one request per connection, {name}', [cell], {MAIN})
-    summary(f'New TCP: 1+3 CPUs, 256 clients, one request per connection, {name}, all runs', [cell], set(every))
+    summary(f'New TCP, {name}: all three runs of the narrower version', [cell], NARROW)
+    summary(f'New TCP, {name}: the run of the first version, 2a32d15', [cell], {52194903324})
 
 
 def table(path, rows):
