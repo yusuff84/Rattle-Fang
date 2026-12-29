@@ -1,4 +1,4 @@
-name: Server of both parts, simpler rule
+name: Servers for the next full comparison of both parts
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,8 +16,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: calm, revision: cfba59bfce27ccf41e4116456b0e9c70ede65f95, kind: bin}
-          - {name: calm, revision: cfba59bfce27ccf41e4116456b0e9c70ede65f95, kind: echo}
+          # Run 52430038813 has built the other servers for most loads. Their code has not changed. For small pools the test server has a new option.
+          - {name: pace, revision: 66bcc44289a244fb003d1974be875451770b027d, kind: bin}
+          - {name: pace, revision: 66bcc44289a244fb003d1974be875451770b027d, kind: echo}
+          - {name: due, revision: 2c938811dcda021fed1fd22d462108f028908f50, kind: echo}
+          - {name: single, revision: a1c036ddf1dd13f0d2ac0b49f91b77633af9e280, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

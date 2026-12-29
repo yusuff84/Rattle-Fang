@@ -37,6 +37,10 @@ fn main() -> io::Result<()> {
                 else if option == b"--workers=768" { 768 }
                 else { 1024 };
             workers_set = true;
+        } else if option.starts_with(b"--pool=") && !workers_set {
+            workers = 0;
+            for digit in &option[7..] { workers = workers * 10 + usize::from(*digit - b'0'); }
+            workers_set = true;
         } else if (option == b"--wait-ms=0" || option == b"--wait-ms=1" || option == b"--wait-ms=20" || option == b"--wait-ms=100") && !wait_set {
             wait_ms = if option == b"--wait-ms=0" { 0 } else if option == b"--wait-ms=1" { 1 } else if option == b"--wait-ms=20" { 20 } else { 100 };
             wait_set = true;
