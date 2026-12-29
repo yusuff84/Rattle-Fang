@@ -1,0 +1,60 @@
+name: Stages of a request with few clients
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Axum and the client. They have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/before
+      # The current master and the current version of pull request 552.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          run-id: 52406443912
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-pace
+          run-id: 52422597323
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/new
+      - name: Measure in a separate network namespace
+        run: |
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
+          bpftrace --version
+          mkdir "$RUNNER_TEMP/bin"
+          for pair in "base:$(find "$RUNNER_TEMP/built" -name base -type f)" "same:$(find "$RUNNER_TEMP/built" -name base -type f)" \
+              "due:$(find "$RUNNER_TEMP/built" -name head -type f)" "pace:$(find "$RUNNER_TEMP/new" -name pace -type f)" \
+              "axum:$(find "$RUNNER_TEMP/before" -name axum -type f)" "client:$(find "$RUNNER_TEMP/before" -name client -type f)"; do
+            install -m 755 "${pair#*:}" "$RUNNER_TEMP/bin/${pair%%:*}"
+          done
+          sha256sum "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/stages.py "$RUNNER_TEMP/bin" 5 ${{ matrix.sample }} base same due pace axum
