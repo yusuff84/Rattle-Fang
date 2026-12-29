@@ -868,6 +868,10 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 0));
         rests(&mut pace, &mut one, end, 1);
         assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 1));
+        // So it may after its next step.
+        looks(&mut pace, &mut one, end, false);
+        takes_beside(&mut pace, &mut one, end, 1, 1);
+        assert_eq!((cpus, count, done, comes_back(&mut pace, &mut one, end)), (cpus, count, done, 1));
     }
     // If the workers call in advance again, or if there is no clock, it may wait too.
     for (time, places) in [(after(now, 9_999), 0), (after(now, 10_000), WATCHERS), (0, WATCHERS)] {

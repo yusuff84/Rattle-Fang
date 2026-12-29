@@ -1,4 +1,4 @@
-name: Tests of both parts, no rule for late workers
+name: Tests of both parts, final code
 on:
   push:
     branches: [chore/425-sweep]
@@ -9,7 +9,7 @@ defaults:
   run:
     shell: bash
 env:
-  REVISION: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853
+  REVISION: b4f4930b7c2ead0f00d8bdd31302d4b92042727b
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -66,7 +66,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: 0d2d97cafdeaa96ca09804d9eb831b3e76a32853
+          ref: b4f4930b7c2ead0f00d8bdd31302d4b92042727b
       - name: Prepare the profiler copy
         run: |
           python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
