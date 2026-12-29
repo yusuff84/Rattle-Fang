@@ -8,6 +8,9 @@ mount -t debugfs none /sys/kernel/debug
 echo 1 > /proc/sys/kernel/printk
 ip link set lo up
 ulimit -Hn 65536; ulimit -Sn 8192
+echo "GUEST STARTED"
+# The runner now gives each CPU of the guest a CPU of its own.
+sleep 4
 uname -a; cat /proc/cmdline /sys/devices/system/clocksource/clocksource0/current_clocksource /sys/devices/system/cpu/online
 lscpu | grep -i 'model name\|thread\|core\|socket\|hypervisor'
 for name in base_slice_ns min_granularity_ns latency_ns wakeup_granularity_ns; do

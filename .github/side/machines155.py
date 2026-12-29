@@ -8,9 +8,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
 SCHED = Path("/sys/kernel/debug/sched")
-# The values of a machine with one CPU. Linux multiplies them by 1 + log2(CPUs). Before Linux 6.6 there are three.
-KNOBS = {name: value for name, value in {"base_slice_ns": 750_000, "min_granularity_ns": 750_000, "latency_ns": 6_000_000,
-                                         "wakeup_granularity_ns": 1_000_000}.items() if (SCHED / name).exists()}
+# The values of a machine with one CPU. Linux multiplies them by 1 + log2(CPUs), and this machine has four. Before Linux 6.6 there are three values.
+KNOBS = {name: int((SCHED / name).read_text()) // 3 for name in ("base_slice_ns", "min_granularity_ns", "latency_ns", "wakeup_granularity_ns")
+         if (SCHED / name).exists()}
 ONLINE = Path("/sys/devices/system/cpu/online")
 MACHINES = {4: (3, "0-3"), 1: (1, "0"), 2: (2, "0-1")}
 ARMS = {"one": ["base", "due", "single", "pace", "axum"], "two": ["base", "due", "pace", "axum"], "spin": ["due", "single", "pace"]}
@@ -46,8 +46,7 @@ def become(cpus, listed):
     """From now on programs find a machine with so many CPUs."""
     factor, online = MACHINES[cpus]
     wanted = {name: value * factor for name, value in KNOBS.items()}
-    if cpus == 4:
-        say(kind="slices", found={name: int((SCHED / name).read_text()) for name in KNOBS}, wanted=wanted)
+    say(kind="slices", cpus=cpus, listed=online, before={name: int((SCHED / name).read_text()) for name in KNOBS}, wanted=wanted)
     for name, value in wanted.items():
         (SCHED / name).write_text(str(value))
     listed.write_text(online + "\n")
