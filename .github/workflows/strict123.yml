@@ -1,4 +1,4 @@
-name: Complete profiler workflow as on a push, for issue 681
+name: Complete profiler job with a read-only cache of the standard library, for issue 681
 
 on:
   push:
@@ -7,22 +7,24 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  profiler:
+  strict:
+    name: strict (${{ matrix.sample }})
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 049b8d4de9ad7f4fd9ec76795dbeaa98580c3086
+          repository: hvckfy/Rattle-Fang
+          ref: d53112dc2033c325f5066ac1856c846eb4b65ff8
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED_COMMIT: 049b8d4de9ad7f4fd9ec76795dbeaa98580c3086
+          EXPECTED_COMMIT: d53112dc2033c325f5066ac1856c846eb4b65ff8
         run: test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -30,22 +32,22 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse restored proofs
-        if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      # Without this, every output base of this job proves the standard library again. The cache starts empty
-      # and goes with the runner, so each proof is still checked in this job.
-      - name: Let Bazel reuse the proofs that this job makes
-        if: github.event_name != 'pull_request'
+      # The only change to the job of master. The two steps that restore proofs do not run on a push.
+      # The same targets as in proof-cache.yml. The cache is read-only afterwards, so it can never answer for Fang.
+      - name: Prove the standard library once and let every build of this job reuse it
         run: |
           mkdir "$RUNNER_TEMP/proofs"
+          date -u +%s > "$RUNNER_TEMP/began"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            --disk_cache="$RUNNER_TEMP/proofs" @rattle//library/std @rattle//bazel:checked_linux_logic
+          bazel --batch clean --expunge
+          chmod -R a-w "$RUNNER_TEMP/proofs"
+          (cd "$RUNNER_TEMP/proofs" && find . -type f -printf '%s %p\n' | sort -k2 > "$RUNNER_TEMP/cache-before.txt")
           echo "build --disk_cache=$RUNNER_TEMP/proofs" >> ~/.bazelrc
+          echo "standard library: $(($(date -u +%s) - $(cat "$RUNNER_TEMP/began"))) s, $(wc -l < "$RUNNER_TEMP/cache-before.txt") files, $(du -sm "$RUNNER_TEMP/proofs" | cut -f1) MiB"
+      - name: Log free disk space and memory every 10 s (measurement only)
+        run: |
+          nohup bash -c 'while true; do echo "$(date -u +%H:%M:%S) $(df -m --output=avail / | tail -1) $(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo) $(du -sm "$RUNNER_TEMP/proofs" 2>/dev/null | cut -f1)"; sleep 10; done' > "$RUNNER_TEMP/resources.txt" 2>/dev/null &
       - name: Check profiler parsers and bounds
         run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py'
       - name: Build the proof-enabled profiling fixture
@@ -171,7 +173,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-prof-verdicts-${{ github.run_attempt }}
+          name: fang-prof-verdicts-${{ matrix.sample }}
           path: |
             ${{ runner.temp }}/fang-prof-verdicts/meter_test_harness.json
             ${{ runner.temp }}/fang-prof-verdicts/meter_test_io_harness.json
@@ -182,72 +184,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: fang-prof-${{ github.run_attempt }}
+          name: fang-prof-${{ matrix.sample }}
           path: ${{ runner.temp }}/fang-prof-output
           if-no-files-found: warn
           retention-days: 30
-
-  revision-comparison:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          ref: 049b8d4de9ad7f4fd9ec76795dbeaa98580c3086
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Verify the exact checkout and reviewed ancestry reference
-        env:
-          EXPECTED_COMMIT: 049b8d4de9ad7f4fd9ec76795dbeaa98580c3086
+      - name: The cache still has only the standard library
         run: |
-          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
-          git fetch --no-tags https://github.com/hvckfy/Rattle-Fang refs/heads/master:refs/remotes/origin/master
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Restore standard library proofs checked on master
-        if: github.event_name == 'pull_request'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
-        with:
-          path: ~/.cache/rattle-proofs
-          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - name: Let Bazel reuse restored proofs
-        if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Check revision comparison compatibility and paired-ratio rules
-        run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_revision_compare.py'
-      - name: Materialize both exact reviewed revisions and their isolated archives
-        env:
-          BASELINE_SHA: ${{ inputs.baseline_sha || '1534c59145b6251f4abbcb624c5f3944f329cf42' }}
-          CANDIDATE_SHA: ${{ inputs.candidate_sha || '027a74e9559a50409b234f2b99e65097f95f676d' }}
+          (cd "$RUNNER_TEMP/proofs" && find . -type f -printf '%s %p\n' | sort -k2 > "$RUNNER_TEMP/cache-after.txt")
+          cmp "$RUNNER_TEMP/cache-before.txt" "$RUNNER_TEMP/cache-after.txt" && echo "unchanged: $(sha256sum < "$RUNNER_TEMP/cache-after.txt" | cut -c1-16)"
+      - name: Show the resources
+        if: always()
         run: |
-          python3 -I tools/fang-prof/revision_compare.py prepare --repository "$GITHUB_WORKSPACE" \
-            --workspace "$RUNNER_TEMP/fang-revision-pair" --baseline "$BASELINE_SHA" --candidate "$CANDIDATE_SHA"
-          git diff --exit-code
-      - name: Verify and build four proof-enabled exact-revision fixtures
-        run: |
-          for side in baseline candidate; do
-            cd "$RUNNER_TEMP/fang-revision-pair/$side/tools/fang-prof"
-            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-              --sandbox_default_allow_network=false //:profile_fixture
-            cd "$RUNNER_TEMP/fang-revision-pair/$side-isolated"
-            bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" \
-              --sandbox_default_allow_network=false //:protocol_test //tests:exchange_loopback_test
-            cd tools/fang-prof
-            bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-              --sandbox_default_allow_network=false //:profile_fixture
-          done
-      - name: Run rotated ordinary and isolated same-runner revision pairs
-        run: |
-          python3 -I tools/fang-prof/revision_compare.py run --workspace "$RUNNER_TEMP/fang-revision-pair" \
-            --output "$RUNNER_TEMP/fang-revision-output"
-      - name: Retain structured revision comparison
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: fang-prof-revisions-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/fang-revision-output
-          if-no-files-found: error
-          retention-days: 30
+          df -m /
+          sudo du -sm ~/.cache/bazel/_bazel_runner/* "$RUNNER_TEMP/proofs" || true
+          echo "time, free disk in MiB, free memory in MiB, disk cache in MiB"
+          awk 'NR % 6 == 1' "$RUNNER_TEMP/resources.txt"
