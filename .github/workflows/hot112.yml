@@ -16,8 +16,8 @@ jobs:
       matrix:
         include:
           - { name: first, revision: a1c036ddf1dd13f0d2ac0b49f91b77633af9e280 }
-          - { name: lean, revision: 2bfe3a995c872ae72bc83f3770692b427eeba67b }
-          - { name: apart, revision: e9272cd6060190a9df3cecd2daa32b854fcc895b }
+          - { name: lean, revision: 9370f081fe3f657dd9801ae45f90865e9d42f7a0 }
+          - { name: apart, revision: 81ddd2c6e00626a8976bf52f1428408c1bf474f3 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}

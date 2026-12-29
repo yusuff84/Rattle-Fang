@@ -757,7 +757,8 @@ fn a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_reste
         // The next workers get the others in order, also if they call in advance again.
         pace.on_demand_from = u64::MAX;
         let second = pace.next(&mut other, 0, &readiness).unwrap();
-        assert_eq!((second, other.answer(&mut Some(pace))), if takes_many { (Some(1), Some(2)) } else { (None, None) });
+        let others = (second, other.answer(&mut Some(Box::new(pace))));
+        assert_eq!(others, if takes_many { (Some(1), Some(2)) } else { (None, None) });
     }
 }
 
