@@ -35,11 +35,8 @@ INJECTIONS = {
         (HEAD_LOOP, "HEAD_BUFFER", "0"),
         ("config: &ServerConfig,\n    held: &mut Reservation, may_read: F, head: &Head, decision: Progress) -> Option<Progress> {",
          "BODY_READ", "0"),
-        ("        let count = stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?;", "SOCKET_BODY_READ", "0"),
+        ("        let count = stream.read_with_timeout(&mut request.body[offset..],\n            remaining(start, config.read_timeout, config.idle_timeout)?).ok()?;", "SOCKET_BODY_READ", "0"),
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
-         "SOCKET_WRITE", "wire.len()"),
-        # An ordinary buffered response has its own sender. Neither calls the other.
-        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,\n    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -73,10 +70,11 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {", "WATCH_JOIN", "0"),
-        ("fn leave_watch<W: Worker>(&self, worker: &mut W) {", "WATCH_LEAVE", "0"),
-        ("stream: TcpStream, peer: Option<SocketAddr>,\n        now: Instant) -> Lease {", "ADMISSION", "0"),
+        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
+        ("pub(super) fn admit(&self, stream: TcpStream, peer: Option<SocketAddr>, now: Instant) {",
+         "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
         ("fn release(&self, lease: Lease) {", "RELEASE", "0"),
@@ -85,7 +83,7 @@ INJECTIONS = {
         ("        let source = active.fd();\n        let buffered = input.bytes[input.next..input.end].to_vec();", "DEFERRED_BUFFER_COPY", "0"),
         ("        input.end = buffered.len();\n        input.bytes[..input.end].copy_from_slice(&buffered);", "DEFERRED_BUFFER_RESTORE", "0"),
         ("fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {", "RESUME", "0"),
-        ("            let served = lease.connection.served;", "EXCHANGE", "0"),
+        ("            let served = lease.connection.served;\n            let start = lease.connection.since;", "EXCHANGE", "0"),
     ],
     "src/websocket.rt": [
         ("pub(super) fn feed(&mut self, input: &[u8]) -> Result<(usize, Option<FrameEvent>), FrameError> {", "WS_DECODER_FEED", "input.len()"),
@@ -151,7 +149,8 @@ SPECIAL = {
     "EXCHANGE": (
         "            let served = lease.connection.served;\n"
         "            let _context = crate::profile_meter::enter(lease.index, lease.connection.profile_generation, served.saturating_add(1));\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);"
+        "            let _profile = crate::profile_meter::span(&crate::profile_meter::EXCHANGE, 0);\n"
+        "            let start = lease.connection.since;"
     ),
     "RESUME": (
         "fn resume_deferred(&self, mut lease: Lease, input: &mut Input) {\n"
@@ -165,7 +164,8 @@ SPECIAL = {
     "SOCKET_BODY_READ": (
         "        let count = {\n"
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::SOCKET_BODY_READ, request.body.len() - offset);\n"
-        "            stream.read_with_timeout(&mut request.body[offset..], read_left(start, config)?).ok()?\n"
+        "            stream.read_with_timeout(&mut request.body[offset..],\n"
+        "                remaining(start, config.read_timeout, config.idle_timeout)?).ok()?\n"
         "        };"
     ),
     "CONTEXT_PRE": (
@@ -182,18 +182,6 @@ HANDLERS = {
         "            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values).map_err(ErrorClass::Typed)\n        },\n        Handler::Reading(f, _) => {\n            let _profile = crate::profile_meter::span(&crate::profile_meter::HANDLER, 0);\n            f(request, values, body).map_err(ErrorClass::Typed)\n        },",
 }
 
-
-# The workers accept as well. Their calls share the stage of the acceptor's call.
-WORKER_ACCEPT = {
-    "        let accepted = listener.accept();":
-        "        let accepted = {\n"
-        "            let _profile = crate::profile_meter::span(&crate::profile_meter::ACCEPT_CALL, 0);\n"
-        "            listener.accept()\n"
-        "        };",
-}
-
-# One call can take many reports. It shares the stage of the calls that take one.
-LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
@@ -340,10 +328,9 @@ WAIT_OPERATIONS = {
     ),
     "src/pool.rt": (
         ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
-        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let is_full = room.lingering.len()"),
-        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        let duty = watch.join(worker, &self.readiness)?;\n"
-                            "        if let Duty::Act(_)"),
-        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        self.leave(watch, worker)"),
+        ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let index = room.free.pop()?"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
         ("DEFERRED_RESERVE", "self.reserve_deferred()"),
         ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
     ),
@@ -695,13 +682,11 @@ TLS_CORE = {
         "                }\n"
         "                got\n"
         "            };",
-    "        let start = Instant::try_now()?;\n        let mut read_start = Some(start);\n"
-    "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)":
+    "        let start = Instant::try_now()?;\n        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)":
         "        let start = Instant::try_now()?;\n"
-        "        let mut read_start = Some(start);\n"
         "        let _tls_context = crate::profile_meter::enter_tls_request(index + 1);\n"
         "        let _tls_exchange = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::Exchange, 0);\n"
-        "        let (head, mut decision) = read_head(transport, &mut input, &mut read_start, true, config, || may_continue(), false)",
+        "        let (head, mut decision) = read_head(transport, &mut input, start, true, config, || may_continue(), false)",
     "    let mut offset = buffered_body::copy_buffered(&input.bytes, &mut input.next, input.end, &mut request.body)?;":
         "    let mut offset = {\n"
         "        let mut span = crate::profile_meter::tls_span_if_known(crate::profile_meter::TlsPhase::BodyCopy, 0);\n"
@@ -1178,14 +1163,10 @@ def transform(root, sample_rate=16, capacity=16384):
                           ("ROUTE_LOOKUP", "DISPATCH", "SOCKET_FILL") else "    ")
                 replacement = anchor + f"\n{indent}let _profile = crate::profile_meter::span(&crate::profile_meter::{stage}, {size});"
             text = replace_mod_calls(text, anchor, replacement) if stage == "EPOLL_CTL_MOD" else replace_once(text, anchor, replacement)
-            if stage not in stages:
-                stages.append(stage)
+            stages.append(stage)
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
-        if path == "src/readiness.rt":
-            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
-                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
@@ -1213,7 +1194,7 @@ def transform(root, sample_rate=16, capacity=16384):
             for old, new in WS_POOL.items():
                 text = replace_once(text, old, new)
             stages.extend(WS_POOL_STAGES)
-            for old, new in (WORKER_ACCEPT | TAIL_HANDOFFS).items():
+            for old, new in TAIL_HANDOFFS.items():
                 text = replace_once(text, old, new)
             # A registration turn can change for one live connection. Keep a
             # distinct process-local generation only in this instrumented copy.
