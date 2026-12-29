@@ -132,8 +132,12 @@ def main():
                 total = clients * 64 * max(2, round(rate * SECONDS / clients / 64))
                 for server in g.balanced(names, runner * repetitions + repetition + cell):
                     found = {}
-                    row = g.measure(client, f"{folder}/{server}{options}", place, clients, 64, rate, total=total, watch=recorder(found))
+                    row = g.measure(client, f"{folder}/{server}{options}", place, clients, 64, rate, total=total, watch=recorder(found), keep=True)
                     row.pop("trace", None)
+                    row.pop("sent", None)
+                    seen = [line.split()[1:] for line in row.pop("output", "").splitlines() if line.startswith("pace ")]
+                    if seen:
+                        row["pace"] = [int(value) for value in seen[-1]]
                     events = found["events"]
                     times = sorted(time for time, *_ in residence(events))
                     at = lambda share: times[math.ceil(len(times) * share) - 1] if times else None

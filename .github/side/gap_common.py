@@ -129,6 +129,8 @@ def load(client, port, cpus, clients, batch, total, rate=0, extra=(), env=None):
     load = harness.rate_metrics(report, rate, len(cpus.split(",")))
     return seconds, count, {"errors": 0, "rps": round(count / seconds), "connections": report["connections"], "kinds": kinds,
                             **{f"p{q}_ms": latency[math.ceil(count * q / 100) - 1] / 1e6 for q in (50, 95, 99, 99.9)},
+                            # Shares of the requests that took longer than so many milliseconds. A P99 near its threshold jumps, these do not.
+                            "over": {str(ms): round(sum(t > ms * 1e6 for t in latency) / count, 6) for ms in (0.25, 0.5, 1, 2)},
                             "client_us": round(report["cpu_ns"] / count / 1000, 2), "client_peak_kb": usage.ru_maxrss, "load": load,
                             # The whole client process, with its start and the JSON report.
                             "client_user_us": round(usage.ru_utime / count * 1e6, 3), "client_system_us": round(usage.ru_stime / count * 1e6, 3),

@@ -1,0 +1,93 @@
+name: Three rules on one type of processor
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30]
+    steps:
+      # Only machines of this type showed the effect. Every other one ends here.
+      - name: Look at the processor
+        id: processor
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r
+          if grep -q '9V45' /proc/cpuinfo; then echo wanted=yes >> "$GITHUB_OUTPUT"; else echo 'another processor, nothing to do'; fi
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          persist-credentials: false
+      # The client. It has not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      # Test server of pull request 552.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          pattern: echo-due
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # Test servers of both parts with the three rules.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          pattern: echo-*
+          run-id: 52585681977
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # Test server of both parts with the former rule.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          pattern: echo-pace
+          run-id: 52514712811
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/former
+      - name: Measure and trace in a separate network namespace
+        if: steps.processor.outputs.wanted == 'yes'
+        run: |
+          cp "$RUNNER_TEMP/former/pace" "$RUNNER_TEMP/echoes/old"
+          cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          cp "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/echoes/client"
+          chmod +x "$RUNNER_TEMP"/echoes/*
+          cc -O2 -pthread -o "$RUNNER_TEMP/echoes/echo" .github/side/echo.c
+          sha256sum "$RUNNER_TEMP"/echoes/*
+          mkdir -p "$RUNNER_TEMP/out"
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/clock" .github/side/clock.c; taskset -c 0 "$RUNNER_TEMP/clock"
+          lscpu | grep -i 'thread\|core\|socket\|hyperv'; sudo cat /sys/kernel/debug/sched/base_slice_ns; cat /sys/devices/system/cpu/cpuidle/current_* || true
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/cells159.py "$RUNNER_TEMP/echoes" 6 ${{ matrix.sample }}
+          sudo --preserve-env nsenter --net=/run/netns/side env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/trace159.py "$RUNNER_TEMP/echoes" 6 ${{ matrix.sample }} "$RUNNER_TEMP/out" due,now,mode
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/out"; ls -l "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: steps.processor.outputs.wanted == 'yes'
+        with:
+          name: trace-${{ matrix.sample }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 14
