@@ -1,0 +1,54 @@
+name: Samples with few clients for issue 425
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  collect:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Every measuring job prints one JSON line per sample.
+      # 52427805069: fixed rates. 52433728334, 52438710662: shares of the capacity. 52436954570: the earlier master.
+      # 52440881613: three clients. 52431258546, 52438814570: stages of a request. 52440041539: wake-ups.
+      - name: Download the logs of the measuring jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/report"
+          export api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
+          for run in 52427805069 52433728334 52438710662 52436954570 52440881613 52431258546 52438814570 52440041539; do
+            curl --fail --silent --show-error --retry 5 -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+              "$api/runs/$run/jobs?per_page=100"
+          done | jq -s '[.[].jobs[] | {run: .run_id, id, name, conclusion, url: .html_url} | select(.name | test("^(few|measure) \\([0-9]+\\)$"))]' \
+            > "$RUNNER_TEMP/report/jobs.json"
+          jq -r 'group_by(.run)[] | "\(.[0].run): \(length) jobs, \(map(select(.conclusion == "success")) | length) successful"' "$RUNNER_TEMP/report/jobs.json"
+          fetch() {
+            mkdir -p "$RUNNER_TEMP/logs/$1"
+            curl --fail --location --silent --show-error --retry 5 -H "Authorization: Bearer $GH_TOKEN" -o "$RUNNER_TEMP/logs/$1/$2.log" "$api/jobs/$2/logs"
+          }
+          export -f fetch
+          jq -r '.[] | select(.conclusion == "success") | "\(.run) \(.id)"' "$RUNNER_TEMP/report/jobs.json" | xargs -P 8 -L 1 bash -c 'fetch "$0" "$1"'
+          test "$(find "$RUNNER_TEMP/logs" -name '*.log' -size +10k | wc -l)" = 62
+      - name: Write the tables
+        run: |
+          set -euo pipefail
+          python3 -I .github/side/few97.py "$RUNNER_TEMP/logs" "$RUNNER_TEMP/report/jobs.json" "$RUNNER_TEMP/report"
+          cp .github/side/few97.py "$RUNNER_TEMP/report/"
+          cat "$RUNNER_TEMP/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          wc -l "$RUNNER_TEMP"/report/*.csv
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: few-clients-samples
+          path: ${{ runner.temp }}/report/
+          retention-days: 90
+          if-no-files-found: error
