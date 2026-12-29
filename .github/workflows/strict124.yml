@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sample: [1, 2]
+        sample: [1, 2, inventory]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
@@ -33,6 +33,17 @@ jobs:
           swap-gb: '16'
           cache-proofs: 'false'
       # The only change to the job of master. The two steps that restore proofs do not run on a push.
+      # Only the third sample. It logs every process, so its times do not count.
+      - name: Note every process of every build
+        if: matrix.sample == 'inventory'
+        run: |
+          mkdir "$RUNNER_TEMP/spawns" "$RUNNER_TEMP/wrap"
+          for file in inventory.py wrap.sh; do
+            curl -fsSL --retry 3 "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/side/$file" -o "$RUNNER_TEMP/$file"
+          done
+          sed -e "s|@REAL@|$(command -v bazel)|" -e "s|@TEMP@|$RUNNER_TEMP|g" "$RUNNER_TEMP/wrap.sh" > "$RUNNER_TEMP/wrap/bazel"
+          chmod +x "$RUNNER_TEMP/wrap/bazel"
+          echo "$RUNNER_TEMP/wrap" >> "$GITHUB_PATH"
       # The same targets as in proof-cache.yml. The cache is read-only afterwards, so it can never answer for Fang.
       - name: Prove the standard library once and let every build of this job reuse it
         run: |
@@ -192,6 +203,18 @@ jobs:
         run: |
           (cd "$RUNNER_TEMP/proofs" && find . -type f -printf '%s %p\n' | sort -k2 > "$RUNNER_TEMP/cache-after.txt")
           cmp "$RUNNER_TEMP/cache-before.txt" "$RUNNER_TEMP/cache-after.txt" && echo "unchanged: $(sha256sum < "$RUNNER_TEMP/cache-after.txt" | cut -c1-16)"
+      - name: Only the standard library came from the cache
+        if: always() && matrix.sample == 'inventory'
+        run: |
+          cat "$RUNNER_TEMP/inventory.err"
+          python3 -I "$RUNNER_TEMP/inventory.py" report "$RUNNER_TEMP/inventory.jsonl" "$RUNNER_TEMP/inventory"
+      - name: Keep the list of the processes
+        if: always() && matrix.sample == 'inventory'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: processes-681
+          path: ${{ runner.temp }}/inventory
+          retention-days: 90
       - name: Show the resources
         if: always()
         run: |
