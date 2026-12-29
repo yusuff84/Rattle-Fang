@@ -348,6 +348,7 @@ NATIVE_NAMES = (
     "fang::pool::pace::a_surprise_that_comes_soon_after_the_last_one_counts_more",
     "fang::pool::pace::a_worker_calls_another_if_many_reports_wait_and_a_cpu_may_be_free",
     "fang::pool::pace::a_worker_calls_another_only_if_somebody_rests",
+    "fang::pool::pace::a_worker_measures_the_handlers_after_a_long_step",
     "fang::pool::pace::a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_rested",
     "fang::pool::pace::a_worker_that_finds_no_report_does_not_ask_for_many_again",
     "fang::pool::pace::a_worker_that_has_been_called_counts_as_soon_as_it_takes_a_report",

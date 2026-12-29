@@ -13,7 +13,8 @@
 //! A step begins when a worker takes a report and ends when it comes back for the next.
 //!
 //! The workers compare times at every step, so a time is a number here: the nanoseconds since the pool
-//! was created. It is zero if the clock cannot be read, and then the workers call in advance.
+//! was created. It is zero if the clock cannot be read, and then the workers call in advance. Only the timed
+//! rest reads the clock itself: `Condvar::wait_timeout` ends the process if it cannot.
 
 use super::{Crew, Pool, Watch};
 use crate::readiness::{Readiness, MANY_REPORTS};
@@ -63,6 +64,9 @@ const MANY_WAITING: usize = 4;
 /// order of requests hides a slow one.
 const WARY_NANOS: u64 = 100_000_000;
 const SAMPLE_BITS: u32 = 4;
+/// They also measure those after a step that has taken this long for each new connection. Otherwise a handler
+/// that turns slow could run many times in a row until one of them is measured. Usual steps are shorter.
+const LONG_NANOS: u64 = 50_000;
 
 /// Which worker looks for reports now and then while the workers call on demand.
 #[derive(PartialEq)]
@@ -174,7 +178,8 @@ impl Pace {
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
         // In advance another one waits for reports, so a slow handler delays nobody.
-        worker.is_timed = is_on_demand && (now - self.on_demand_from < WARY_NANOS || worker.draw());
+        worker.is_timed = is_on_demand
+            && (worker.was_long || now - self.on_demand_from < WARY_NANOS || worker.draw());
         let has_no_rest = worker.has_no_rest();
         worker.streak = if has_no_rest { worker.streak.saturating_add(1) } else { 0 };
         // Either the worker has found the report as soon as it came back, or all others are in a step.
@@ -374,13 +379,15 @@ pub(super) struct OnDemand {
     /// The last random number that it has drawn, and whether it measures every handler of this step.
     lot: u64,
     is_timed: bool,
+    /// One of the handlers in its last step may have been slow.
+    was_long: bool,
 }
 
 impl OnDemand {
     pub(super) fn new(epoch: Instant) -> Self {
         Self {
             epoch, now: 0, began: 0, done: 0, streak: 0, more: 0, only_looks: false,
-            round: None, lot: 0, is_timed: false,
+            round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
 
@@ -460,6 +467,7 @@ impl Worker for OnDemand {
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
+        self.was_long = self.done.saturating_sub(self.began) >= LONG_NANOS * (1 + u64::from(self.more));
         // If it finds the next report while enough others wait, a slow handler delays nobody.
         self.is_timed = false;
     }
@@ -1148,6 +1156,37 @@ fn workers_measure_every_handler_at_first_and_later_those_of_some_steps() {
         let found = count(&mut pace, after(end, micros));
         assert!(found >= least && found <= most, "{} steps {} microseconds after a surprise", found, micros);
     }
+}
+
+#[test]
+fn a_worker_measures_the_handlers_after_a_long_step() {
+    let now = START;
+    // How many of the steps it measures, if each of them has so many new connections and they take these times
+    // in turn. Calls on demand have lasted for long.
+    let count = |connections: u32, micros: &[u64]| {
+        let (mut pace, mut one, mut measured) = (busy(1, now), worker(), 0);
+        pace.next_count = u64::MAX;
+        let start = after(now, 100_000);
+        for step in 0..1_600 {
+            takes(&mut pace, &mut one, start);
+            if one.is_timed { measured += 1; }
+            for _ in 1..connections { one.go_on(); }
+            one.finish(Some(later(one.epoch, start / 1_000 + micros[step % micros.len()])));
+            let end = one.now;
+            comes_back(&mut pace, &mut one, end);
+        }
+        measured
+    };
+    for (micros, least, most) in [(49, 80, 120), (50, 1_599, 1_600), (10_000, 1_599, 1_600)] {
+        // Each new connection takes its time, even if all handlers are fast.
+        for connections in [1, 2, 5] {
+            let found = count(connections, &[u64::from(connections) * micros]);
+            assert!(found >= least && found <= most, "{} of {} connections, {} us each", found, connections, micros);
+        }
+    }
+    // A short step ends this.
+    let found = count(1, &[50, 49]);
+    assert!(found >= 830 && found <= 870, "{} steps", found);
 }
 
 #[test]
