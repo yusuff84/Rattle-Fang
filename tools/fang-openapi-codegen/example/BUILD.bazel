@@ -6,11 +6,62 @@ rattle_library(
     proofs = [],
     deps = ["@rattle//library/std"],
 )
+rattle_library(
+    name = "fang_literal_get",
+    root = "generated/literal_get.rt",
+    srcs = ["generated/literal_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_root_get",
+    root = "generated/literal_root_get.rt",
+    srcs = ["generated/literal_root_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_multi_get",
+    root = "generated/literal_multi_get.rt",
+    srcs = ["generated/literal_multi_get.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_post",
+    root = "generated/literal_post.rt",
+    srcs = ["generated/literal_post.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_literal_operations",
+    root = "generated/literal_operations.rt",
+    srcs = ["generated/literal_operations.rt"],
+    proofs = [],
+    deps = ["@rattle//library/std"],
+)
+rattle_library(
+    name = "fang_json_codecs",
+    root = "generated/scalar_codecs.rt",
+    srcs = ["generated/scalar_codecs.rt"],
+    proofs = [],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+)
 rattle_binary(
     name = "consumer",
     root = "consumer.rt",
     srcs = ["consumer.rt"],
     proofs = [],
-    deps = [":fang_openapi_models", "@rattle//library/std"],
+    deps = [
+        ":fang_openapi_models",
+        ":fang_literal_get",
+        ":fang_literal_root_get",
+        ":fang_literal_multi_get",
+        ":fang_literal_post",
+        ":fang_literal_operations",
+        ":fang_json_codecs",
+        "@rattle//library/std",
+    ],
     fallback = False,
 )

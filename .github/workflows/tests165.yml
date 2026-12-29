@@ -9,7 +9,7 @@ defaults:
   run:
     shell: bash
 env:
-  REVISION: 6691663a097b1df7f88a299e13c4048ad2e54fee
+  REVISION: 1f1edf4ecef25c33b9a01e7eba5a45610545573a
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -66,7 +66,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: 6691663a097b1df7f88a299e13c4048ad2e54fee
+          ref: 1f1edf4ecef25c33b9a01e7eba5a45610545573a
       - name: Prepare the profiler copy
         run: |
           python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
@@ -76,4 +76,4 @@ jobs:
         run: |
           python3 -I -m unittest discover -s tools/api -p 'test_*.py' 2>&1 | tail -4
           python3 -I tools/api/public_api.py --repository "$GITHUB_WORKSPACE" \
-            --base 034dfa4feb81766605a5d1b505b3128dce6efe19 --head "$REVISION" --output "$RUNNER_TEMP/api"
+            --base 55216ab5d9c926f5b5957379424a0acb6c180779 --head "$REVISION" --output "$RUNNER_TEMP/api"

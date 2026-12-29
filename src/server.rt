@@ -339,7 +339,8 @@ fn concurrent_on(cpus: Option<usize>, listener: TcpListener, config: &ServerConf
     let is_shared = workers_accept(cpus, limits.workers);
     let shared = if is_shared { Some(listener.clone()) } else { None };
     let poll = || if is_shared { pause() } else { poll_listener(fd) };
-    concurrent_mode(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion, None)
+    concurrent_mode(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion,
+        None)
 }
 
 /// Serve with an acceptor that takes every connection.
