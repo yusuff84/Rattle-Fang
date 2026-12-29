@@ -638,16 +638,22 @@ impl<'a> Pool<'a> {
             };
             if is_over {
                 now = now.map(|now| self.end_turn(now, Duration::from_micros(TURN_MICROS)));
-                // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-                if self.is_crowded(spare) {
-                    thread::yield_now();
-                    now = Instant::try_now().ok();
-                }
+                now = self.take_break(worker, now, spare);
                 start = now;
             }
             // Until now the worker could take no report.
             worker.finish(now);
         }
+    }
+
+    /// Let other threads run if too many workers are busy and this one has worked long enough. Nobody waits
+    /// for it here. Later the kernel may stop it in the middle of a request. Returns the time after that.
+    fn take_break<W: Worker>(&self, worker: &mut W, now: Option<Instant>, spare: usize) -> Option<Instant> {
+        if !worker.needs_break(now) || !self.is_crowded(spare) { return now; }
+        thread::yield_now();
+        let now = Instant::try_now().ok();
+        worker.end_break(now);
+        now
     }
 
     /// Whether more workers are busy than there are CPUs.
@@ -2535,6 +2541,31 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
+    }
+}
+
+#[test]
+fn a_worker_lets_others_run_only_if_they_are_too_many_and_it_has_worked_long_enough() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    // All the times below are over then.
+    thread::sleep(Duration::from_millis(1));
+    // Two workers on one CPU. The one that is not here waits for reports or is busy too.
+    for watchers in [0, 1] {
+        *pool.watch.lock().unwrap() = Watch { watchers, resting: 0, called: 0, retiring: 0, live: 0, pace: None };
+        for (micros, is_tired) in [(199, false), (200, true)] {
+            let now = pace::later(pool.epoch, micros);
+            let mut worker = OnDemand::new(pool.epoch);
+            let next = pool.take_break(&mut worker, Some(now), 1).unwrap();
+            let is_crowded = watchers == 0;
+            assert_eq!((watchers, micros, next > now), (watchers, micros, is_crowded && is_tired));
+            // Its work counts from then on.
+            assert_eq!((watchers, micros, worker.needs_break(Some(next))), (watchers, micros, !is_crowded && is_tired));
+            // A worker that always calls in advance does so after every turn.
+            let next = pool.take_break(&mut InAdvance, Some(now), 1).unwrap();
+            assert_eq!((watchers, micros, next > now), (watchers, micros, is_crowded));
+        }
     }
 }
 
