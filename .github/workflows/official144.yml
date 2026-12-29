@@ -1,4 +1,4 @@
-name: Full comparison of both parts, four shared CPUs
+name: Official rates of both parts on Linux 6.8
 on:
   push:
     branches: [chore/425-sweep]
@@ -17,18 +17,12 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - {part: official-shared, sample: 1}
-          - {part: official-shared, sample: 2}
-          - {part: official-shared, sample: 3}
-          - {part: official-shared, sample: 4}
-          - {part: official-shared, sample: 5}
-          - {part: official-shared, sample: 6}
-          - {part: shared, sample: 1}
-          - {part: shared, sample: 2}
-          - {part: shared, sample: 3}
-          - {part: shared, sample: 4}
+          - {part: official-single, sample: 7, os: ubuntu-22.04}
+          - {part: official-split, sample: 7, os: ubuntu-22.04}
           - {part: official-shared, sample: 7, os: ubuntu-22.04}
-          - {part: shared, sample: 5, os: ubuntu-22.04}
+          - {part: official-single, sample: 8, os: ubuntu-22.04}
+          - {part: official-split, sample: 8, os: ubuntu-22.04}
+          - {part: official-shared, sample: 8, os: ubuntu-22.04}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

@@ -1,6 +1,9 @@
 """The rate matrix of benchmarks/run.py with several Fang binaries. Arguments: directory with the binaries, output directory, placement, repetitions, number of this runner."""
-import importlib.util, json, os, shutil, sys
+import hashlib, importlib.util, json, os, shutil, sys
 from pathlib import Path
+
+if not hasattr(hashlib, "file_digest"):  # Python 3.10 of Ubuntu 22.04 does not have it.
+    hashlib.file_digest = lambda file, name: hashlib.new(name, file.read())
 
 sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
