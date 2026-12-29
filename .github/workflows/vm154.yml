@@ -1,0 +1,178 @@
+name: Both parts on the older kernels of Ubuntu in a virtual machine
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  probe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Axum and the client. They have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      # Master, pull request 552 and the first part.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-*
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # Both parts.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-pace
+          run-id: 52570476992
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-pace
+          run-id: 52570476992
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      - name: Prepare the programs
+        run: |
+          rm -f "$RUNNER_TEMP/bin/gin"
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 cpio zstd
+      - name: Boot Linux 5.15
+        run: .github/side/vm154.sh linux-image-generic "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" 12 python3 -I /w/.github/side/probe154.py /w/bin /w/echoes 2
+      - name: Boot Linux 6.8
+        if: always()
+        run: .github/side/vm154.sh linux-image-generic-hwe-22.04 "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" 12 python3 -I /w/.github/side/probe154.py /w/bin /w/echoes 2
+      - name: The same without a virtual machine of its own
+        if: always()
+        run: |
+          uname -r
+          ulimit -Sn 8192 || true
+          python3 -I .github/side/probe154.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" 2
+  measure:
+    needs: probe
+    runs-on: ubuntu-22.04
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: m-one, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: one, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: m-two, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: m-spin, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: split, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: pair, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: shared, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: quiet, linux: '5.15', package: linux-image-generic, sample: 1}
+          - {part: m-one, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: one, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: m-two, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: m-spin, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: split, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: pair, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: shared, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: quiet, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 1}
+          - {part: m-one, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: one, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: m-two, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: m-spin, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: split, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: pair, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: shared, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: quiet, linux: '5.15', package: linux-image-generic, sample: 2}
+          - {part: m-one, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: one, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: m-two, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: m-spin, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: split, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: pair, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: shared, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+          - {part: quiet, linux: '6.8', package: linux-image-generic-hwe-22.04, sample: 2}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Axum and the client. They have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      # Master, pull request 552 and the first part.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-*
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # Both parts.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-pace
+          run-id: 52570476992
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-pace
+          run-id: 52570476992
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      - name: Prepare the programs
+        run: |
+          rm -f "$RUNNER_TEMP/bin/gin"
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends qemu-system-x86 cpio zstd
+      - name: Measure in the virtual machine
+        env:
+          # The runner itself already has a kernel with 1,000 ticks per second.
+          NEED_HZ: 250
+        run: |
+          part=${{ matrix.part }}
+          case "$part" in
+            m-*) command="machines154.py /w/bin /w/echoes ${part#m-} 3 ${{ matrix.sample }}";;
+            quiet) command="final.py /w/bin quiet 2 ${{ matrix.sample }}";;
+            pair) command="final.py /w/bin pair 4 ${{ matrix.sample }}";;
+            *) command="final.py /w/bin $part 3 ${{ matrix.sample }}";;
+          esac
+          .github/side/vm154.sh ${{ matrix.package }} "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" 80 python3 -I "/w/.github/side/$command"
