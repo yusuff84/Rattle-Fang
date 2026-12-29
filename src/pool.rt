@@ -610,8 +610,11 @@ impl<'a> Pool<'a> {
 
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
-        let is_paced = self.watch.lock().unwrap().pace.is_some();
-        if is_paced { self.work_as(&mut OnDemand::new(self.epoch), spare) } else { self.work_as(&mut InAdvance, spare) }
+        let worker = self.watch.lock().unwrap().pace.as_ref().map(|pace| pace.worker(self.epoch));
+        match worker {
+            Some(mut worker) => self.work_as(&mut worker, spare),
+            None => self.work_as(&mut InAdvance, spare),
+        }
     }
 
     // Not inlined, so that a thread has only the frame of its own loop.
@@ -2554,7 +2557,7 @@ fn a_worker_lets_others_run_only_if_they_are_too_many_and_it_has_worked_long_eno
     // Two workers on one CPU. The one that is not here waits for reports or is busy too.
     for watchers in [0, 1] {
         *pool.watch.lock().unwrap() = Watch { watchers, resting: 0, called: 0, retiring: 0, live: 0, pace: None };
-        for (micros, is_tired) in [(199, false), (200, true)] {
+        for (micros, is_tired) in [(99, false), (100, true)] {
             let now = pace::later(pool.epoch, micros);
             let mut worker = OnDemand::new(pool.epoch);
             let next = pool.take_break(&mut worker, Some(now), 1).unwrap();
