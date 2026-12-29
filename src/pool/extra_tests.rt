@@ -854,6 +854,28 @@ fn a_worker_does_not_look_for_new_connections_after_a_wait_and_a_short_step() {
 }
 
 #[test]
+fn a_worker_looks_for_new_connections_before_it_lets_others_run() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    // How many workers there are beyond the CPU, and how many connections have to wait.
+    for (spare, waiting) in [(0, 1), (1, 0)] {
+        let (pool, listener) = sharing(1, Service::Fixed, &config, &stop);
+        let _client = dial(&listener, FIRST_REQUEST);
+        await_arrivals(&pool, 1);
+        pool.has_followups.store(true, Ordering::Relaxed);
+        let at = |micros| Some(pace::later(pool.epoch, micros));
+        // The turn is not over, because the worker has waited for a report most of the time.
+        let mut worker = OnDemand::new(pool.epoch);
+        worker.finish(at(0));
+        worker.set_now(at(90));
+        worker.begin();
+        let mut start = at(0);
+        pool.end_step(&mut worker, &mut start, at(100), spare);
+        assert_eq!((spare, pool.count_arrivals()), (spare, Some(waiting)));
+    }
+}
+
+#[test]
 fn a_report_without_a_connection_changes_nothing() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);

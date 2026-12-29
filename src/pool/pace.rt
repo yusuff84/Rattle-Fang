@@ -61,9 +61,10 @@ const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
-/// While too many workers are busy, each of them lets others run after every turn. In current kernels such a
-/// break uses up the rest of its time slice. If the break takes at least this long, another busy program on the
-/// CPU has probably had that time. Other workers need less, unless many are busy or their handlers are slow.
+/// While too many workers are busy, each of them lets others run about every 100 microseconds. In current
+/// kernels such a break uses up the rest of its time slice. If the break takes at least this long, another busy
+/// program on the CPU has probably had that time. Other workers need less, unless many are busy or their
+/// handlers are slow.
 const LONG_BREAK_NANOS: u64 = 500_000;
 /// For this long after a long break the workers save breaks. If the other program is still there when this
 /// time is over, they do so again for twice as long, but not for longer than the limit.
@@ -391,7 +392,8 @@ pub(super) trait Worker {
     /// How long it has been busy since `start`. If this kind of worker knows when it has waited for a report,
     /// only the time after that counts.
     fn busy_for(&self, start: Instant, now: Instant) -> Duration;
-    /// Whether the worker lets others run now if they are too many. `is_over` tells that its turn is over.
+    /// Whether the worker lets others run now if they are too many. `is_over` tells that its turn is over. If it
+    /// saves no breaks, the next one is due only after a while, also if the others are not too many.
     fn needs_break(&mut self, is_over: bool, now: Option<Instant>) -> bool;
     /// It has done so since `start`. Returns whether that was long.
     fn end_break(&mut self, start: Option<Instant>, now: Option<Instant>) -> bool;
@@ -442,7 +444,8 @@ pub(super) struct OnDemand {
     done: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
-    /// When it last let others run or had no need to, because they were not too many.
+    /// When it last let others run or had no need to, because they were not too many. This stands still while it
+    /// saves breaks.
     asked: u64,
     /// Whether it saves breaks, and how long it works then before it lets others run.
     saves_breaks: bool,
@@ -561,7 +564,11 @@ impl Worker for OnDemand {
     fn end_break(&mut self, start: Option<Instant>, now: Option<Instant>) -> bool {
         self.resumed = now.map_or(0, |now| nanos(now, self.epoch));
         self.asked = self.resumed;
-        start.map_or(false, |start| self.resumed.saturating_sub(nanos(start, self.epoch)) >= LONG_BREAK_NANOS)
+        let is_long = start.map_or(false, |start|
+            self.resumed.saturating_sub(nanos(start, self.epoch)) >= LONG_BREAK_NANOS);
+        // The pool learns this too, but the worker can find its next report without asking the pool.
+        self.saves_breaks |= is_long;
+        is_long
     }
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
@@ -1315,8 +1322,14 @@ fn a_break_is_long_if_another_program_has_probably_had_the_cpu() {
     let epoch = Instant::now();
     let at = |micros| Some(later(epoch, micros));
     for (micros, is_long) in [(0, false), (499, false), (500, true), (100_000, true)] {
-        let found = OnDemand::new(epoch).end_break(at(1_000), at(1_000 + micros));
-        assert_eq!((micros, found), (micros, is_long));
+        // After a long one the worker saves breaks at once. A short one does not change what it does.
+        for saves_breaks in [false, true] {
+            let mut one = OnDemand::new(epoch);
+            if saves_breaks { one = saving(one); }
+            let found = one.end_break(at(1_000), at(1_000 + micros));
+            let expected = (micros, is_long, is_long || saves_breaks);
+            assert_eq!((micros, found, one.saves_breaks), expected);
+        }
         // The workers of a pool without calls on demand never save breaks.
         assert!(!InAdvance.end_break(at(1_000), at(1_000 + micros)));
     }
@@ -1327,7 +1340,7 @@ fn a_break_is_long_if_another_program_has_probably_had_the_cpu() {
 }
 
 #[test]
-fn a_worker_that_saves_no_breaks_needs_one_after_every_turn() {
+fn a_worker_that_saves_no_breaks_needs_one_every_hundred_microseconds() {
     let epoch = Instant::now();
     let at = |micros| Some(later(epoch, micros));
     let mut one = OnDemand::new(epoch);
@@ -1336,7 +1349,7 @@ fn a_worker_that_saves_no_breaks_needs_one_after_every_turn() {
     one.finish(at(1_010));
     one.set_now(at(1_090));
     one.begin();
-    // If it has no break then, because the others are not too many, the next one is due after another turn.
+    // If it has no break then, because the others are not too many, the next one is due as long after that.
     for (time, needs_break) in [(1_099, false), (1_100, true), (1_199, false), (1_200, true)] {
         assert_eq!((time, one.needs_break(false, at(time))), (time, needs_break));
     }
