@@ -1,0 +1,70 @@
+name: Where a slow request waits on a server with one CPU
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  trace:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {sample: 1, os: ubuntu-24.04}
+          - {sample: 2, os: ubuntu-24.04}
+          - {sample: 3, os: ubuntu-24.04}
+          - {sample: 4, os: ubuntu-22.04}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # The client. It has not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      # Test servers of pull request 552 and of its first follow-up.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-*
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # Test server of both parts.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-pace
+          run-id: 52570476992
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      - name: Trace in a separate network namespace
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/echoes/client"
+          cc -O2 -pthread -o "$RUNNER_TEMP/echoes/echo" .github/side/echo.c
+          sha256sum "$RUNNER_TEMP"/echoes/*
+          mkdir -p "$RUNNER_TEMP/out"
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/clock" .github/side/clock.c; taskset -c 0 "$RUNNER_TEMP/clock"
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo 'no cpu.max'
+          sudo cat /sys/kernel/debug/sched/base_slice_ns || echo 'no scheduler settings'
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env nsenter --net=/run/netns/side env "PATH=$PATH" "HOME=$HOME" \
+            python3 -I .github/side/trace157.py "$RUNNER_TEMP/echoes" 4 ${{ matrix.sample }} "$RUNNER_TEMP/out" due,single,pace
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/out"; ls -l "$RUNNER_TEMP/out"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trace-${{ matrix.sample }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 14
