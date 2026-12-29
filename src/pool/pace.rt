@@ -58,11 +58,11 @@ const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
 /// For this long after calls on demand have begun, the workers measure every handler. Later they measure those
-/// of one step in so many, because each takes two readings of the clock. What they miss then is rare: requests
-/// wait for less than a microsecond longer on average. The number is prime, so that no pattern of requests
-/// hides a slow one.
+/// of one step in 16, because each takes two readings of the clock. What they miss then is rare: requests
+/// wait for less than a microsecond longer on average. The workers choose these steps at random, so that no
+/// order of requests hides a slow one.
 const WARY_NANOS: u64 = 100_000_000;
-const STEPS_PER_SAMPLE: u32 = 17;
+const SAMPLE_BITS: u32 = 4;
 
 /// Which worker looks for reports now and then while the workers call on demand.
 #[derive(PartialEq)]
@@ -170,9 +170,7 @@ impl Pace {
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
         // In advance another one waits for reports, so a slow handler delays nobody.
-        worker.is_timed = is_on_demand
-            && (now - self.on_demand_from < WARY_NANOS || worker.steps % STEPS_PER_SAMPLE == 0);
-        worker.steps = worker.steps.wrapping_add(1);
+        worker.is_timed = is_on_demand && (now - self.on_demand_from < WARY_NANOS || worker.draw());
         let has_no_rest = worker.has_no_rest();
         worker.streak = if has_no_rest { worker.streak.saturating_add(1) } else { 0 };
         // Either the worker has found the report as soon as it came back, or all others are in a step.
@@ -374,8 +372,8 @@ pub(super) struct OnDemand {
     stands_in: Option<u32>,
     /// The last patrol in which it has been active. None while it rests.
     round: Option<u32>,
-    /// How many reports it has taken, and whether it measures every handler of this step.
-    steps: u32,
+    /// The last random number that it has drawn, and whether it measures every handler of this step.
+    lot: u64,
     is_timed: bool,
 }
 
@@ -383,7 +381,7 @@ impl OnDemand {
     pub(super) fn new(epoch: Instant) -> Self {
         Self {
             epoch, now: 0, began: 0, done: 0, streak: 0, more: 0, only_looks: false, seen: None,
-            stands_in: None, round: None, steps: 0, is_timed: false,
+            stands_in: None, round: None, lot: 0, is_timed: false,
         }
     }
 
@@ -407,6 +405,13 @@ impl OnDemand {
     /// of the last step is no rest. A fixed limit would not suit every machine.
     fn has_no_rest(&self) -> bool {
         self.now.saturating_sub(self.done).saturating_mul(2) < self.done.saturating_sub(self.began)
+    }
+
+    /// Whether the worker measures the handlers of a step, when it does not measure all of them.
+    fn draw(&mut self) -> bool {
+        // These numbers repeat only after 2^64 of them. The high bits are the random ones.
+        self.lot = mix(self.lot, 0).wrapping_add(1);
+        self.lot >> (64 - SAMPLE_BITS) == 0
     }
 }
 
@@ -447,6 +452,8 @@ impl Worker for OnDemand {
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
+        // If it finds the next report while enough others wait, a slow handler delays nobody.
+        self.is_timed = false;
     }
     fn rest(&mut self, pace: &mut Option<Pace>, watchers: usize) -> Rest {
         let Some(pace) = pace else { return rest_in_advance(watchers) };
@@ -1098,23 +1105,43 @@ fn workers_measure_every_handler_at_first_and_later_those_of_some_steps() {
         // The load stays the same.
         pace.next_count = u64::MAX;
         let mut one = worker();
-        (0..3 * STEPS_PER_SAMPLE).filter(|_| {
+        (0..1_600).filter(|_| {
             takes(pace, &mut one, time);
             one.is_timed
         }).count()
     };
     // In advance another worker waits for reports, so none of them can be a surprise.
     assert_eq!(count(&mut Pace::new(1, 2).unwrap(), now), 0);
-    let every = 3 * STEPS_PER_SAMPLE as usize;
+    // Later it is one step in 16 on average.
     let mut pace = busy(1, now);
-    for (micros, steps) in [(0, every), (99_999, every), (100_000, 3), (1_000_000, 3)] {
-        assert_eq!((micros, count(&mut pace, after(now, micros))), (micros, steps));
+    for (micros, least, most) in [(0, 1_600, 1_600), (99_999, 1_600, 1_600), (100_000, 80, 120), (1_000_000, 80, 120)] {
+        let found = count(&mut pace, after(now, micros));
+        assert!(found >= least && found <= most, "{} steps after {} microseconds", found, micros);
     }
     // After a surprise it starts again.
     let end = after(now, 1_000_010);
     assert_eq!(pace.surprise(after(now, 1_000_000), end, true), 10_000);
-    for (micros, steps) in [(99, 0), (100, every), (100_099, every), (100_100, 3)] {
-        assert_eq!((micros, count(&mut pace, after(end, micros))), (micros, steps));
+    for (micros, least, most) in [(99, 0, 0), (100, 1_600, 1_600), (100_099, 1_600, 1_600), (100_100, 80, 120)] {
+        let found = count(&mut pace, after(end, micros));
+        assert!(found >= least && found <= most, "{} steps {} microseconds after a surprise", found, micros);
+    }
+}
+
+#[test]
+fn no_order_of_requests_hides_a_slow_one() {
+    let now = START;
+    let mut pace = busy(1, now);
+    pace.next_count = u64::MAX;
+    // How many requests come until the same ones come again. The worker takes one of them in each step.
+    for length in 1..=64 {
+        let (mut one, mut is_measured, mut hidden) = (worker(), [false; 64], length);
+        for step in 0..256 * length {
+            takes(&mut pace, &mut one, after(now, 100_000));
+            if !one.is_timed || is_measured[step % length] { continue; }
+            is_measured[step % length] = true;
+            hidden -= 1;
+        }
+        assert_eq!((length, hidden), (length, 0));
     }
 }
 

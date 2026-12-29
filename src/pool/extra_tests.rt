@@ -1983,31 +1983,34 @@ fn a_step_begins_with_a_report_that_a_worker_finds_beside_others() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut pool = Pool::new(20, Service::Fixed, &config, &stop, 1).unwrap();
+    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     pool.call_on_demand(1, 2);
-    // If this report did not count, the step would seem to have begun with the pool.
-    pool.epoch = pool.epoch.checked_sub(Duration::from_secs(10)).unwrap();
-    let _clients = admit_ready(&pool, &listener, 20);
-    let rests = |worker: &mut OnDemand, watchers, end| {
-        pool.watch.lock().unwrap().watchers = watchers;
-        assert!(joins(&pool, worker));
-        leave(&pool, worker, end);
-    };
-    let mut end = Instant::now();
-    for _ in 0..20 {
-        let mut worker = OnDemand::new(pool.epoch);
+    let _clients = admit_ready(&pool, &listener, 1);
+    let mut worker = OnDemand::new(pool.epoch);
+    let now = Instant::now();
+    worker.finish(Some(now));
+    pool.watch.lock().unwrap().watchers = 2;
+    assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
+    assert_eq!(worker.began(), pace::nanos(now, pool.epoch));
+}
+
+#[test]
+fn a_worker_measures_no_handler_if_enough_others_wait_for_reports() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+    on_demand(&mut pool);
+    let _clients = admit_ready(&pool, &listener, 2);
+    let mut worker = OnDemand::new(pool.epoch);
+    // It has to wait for the first report itself, and always measures this step.
+    for (watchers, is_measured) in [(0, true), (1, false)] {
         worker.finish(Some(Instant::now()));
-        pool.watch.lock().unwrap().watchers = 2;
+        pool.watch.lock().unwrap().watchers = watchers;
         assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
-        let now = Instant::now();
-        worker.finish(Some(now));
-        // The next report comes a second after the step, which is much longer than the step.
-        end = pace::later(now, 1_000_000);
-        rests(&mut worker, 1, end);
+        let run = worker.crew(&pool).unwrap().begin(b"GET", b"/");
+        assert_eq!((watchers, run.is_some()), (watchers, is_measured));
     }
-    let end = pace::later(end, 10_000);
-    rests(&mut OnDemand::new(pool.epoch), 1, end);
-    assert!(!is_on_demand(&pool, end));
 }
 
 #[test]
@@ -2071,10 +2074,15 @@ fn the_time_of_a_handler_starts_after_the_call_of_another_worker() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     pool.call_on_demand(1, 2);
     let pool = &pool;
+    let has_begun = AtomicBool::new(false);
     let (released, start) = thread::scope(|scope| {
         let watch = pool.watch.lock().unwrap();
-        // This call has to wait for the lock.
-        let run = scope.spawn(|| pool.crew(true).unwrap().begin(b"GET", b"/").unwrap().start);
+        let run = scope.spawn(|| {
+            has_begun.store(true, Ordering::Release);
+            // This call has to wait for the lock.
+            pool.crew(true).unwrap().begin(b"GET", b"/").unwrap().start
+        });
+        wait_until("the start of the request", || has_begun.load(Ordering::Acquire));
         thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
         drop(watch);
