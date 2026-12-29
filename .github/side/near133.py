@@ -52,6 +52,6 @@ for repetition in range(repetitions):
     for cell, (clients, batch, share) in enumerate(CELLS[part]):
         rate = int(capacity[clients, batch] * share) if share else 0
         for name in g.balanced(names, runner * repetitions + repetition + cell):
-            row = g.measure(client, f"{binaries}/{name}", place, clients, batch, rate, total=65536 if watch or batch == 1 else 131072, watch=watch)
+            row = g.measure(client, f"{binaries}/{name}", place, clients, batch, rate, total=min(65536 if watch or batch == 1 else 131072, clients * 4096), watch=watch)
             row.pop("trace", None)
             say(kind="fixed" if share else "free", server=name, place=f"calm-{part}", clients=clients, batch=batch, share=share, rate=rate, repetition=repetition, **row)

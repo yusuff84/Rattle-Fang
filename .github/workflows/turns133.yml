@@ -1,4 +1,4 @@
-name: Rest instead of a yield
+name: A handler that turns slow
 on:
   push:
     branches: [chore/425-sweep]
@@ -16,12 +16,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {name: calm1, commit: 66bcc44289a244fb003d1974be875451770b027d, rule: '1'}
-          - {name: due1, commit: 2c938811dcda021fed1fd22d462108f028908f50, rule: '1'}
-          - {name: due4, commit: 2c938811dcda021fed1fd22d462108f028908f50, rule: '4'}
-          - {name: calm4, commit: 66bcc44289a244fb003d1974be875451770b027d, rule: '4'}
-          - {name: solo1, commit: 66bcc44289a244fb003d1974be875451770b027d, rule: '1 none'}
-          - {name: alarm1, commit: 66bcc44289a244fb003d1974be875451770b027d, rule: '1 first'}
+          - {name: due, revision: 2c938811dcda021fed1fd22d462108f028908f50, kind: echo}
+          - {name: old, revision: 66bcc44289a244fb003d1974be875451770b027d, kind: echo}
+          - {name: new, revision: 1a968d832849ca2f38e974893262ffaf330f88f8, kind: echo}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -50,17 +47,19 @@ jobs:
       - name: Build the proof-enabled O3 server
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
-          cp .github/side/variants132.py "$RUNNER_TEMP/"
-          git checkout --detach ${{ matrix.commit }}
-          if [ -n "${{ matrix.rule }}" ]; then python3 -I "$RUNNER_TEMP/variants132.py" ${{ matrix.rule }}; fi
-          git --no-pager diff
+          cp .github/side/echo_server.rt .github/side/echo.c .github/side/peer.c "$RUNNER_TEMP/"
+          git checkout --detach ${{ matrix.revision }}
+          git log -1 --format='%H %s'; git rev-parse HEAD:src
+          if [ "${{ matrix.kind }}" = echo ]; then
+            cp "$RUNNER_TEMP/echo_server.rt" benchmarks/fang_server.rt
+          fi
           cd benchmarks
           bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
           install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/${{ matrix.name }}"
           sha256sum "$RUNNER_TEMP"/bin/*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: bin-${{ matrix.name }}
+          name: ${{ matrix.kind }}-${{ matrix.name }}
           path: ${{ runner.temp }}/bin/
   measure:
     needs: build
@@ -70,29 +69,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {part: one, sample: 1}
-          - {part: two, sample: 1}
-          - {part: shared, sample: 1}
-          - {part: pair, sample: 1}
-          - {part: alone, sample: 1}
-          - {part: split, sample: 1}
-          - {part: one, sample: 2}
-          - {part: two, sample: 2}
-          - {part: shared, sample: 2}
-          - {part: pair, sample: 2}
-          - {part: alone, sample: 2}
-          - {part: split, sample: 2}
-          - {part: one, sample: 3}
-          - {part: two, sample: 3}
-          - {part: shared, sample: 3}
-          - {part: pair, sample: 3}
-          - {part: alone, sample: 3}
-          - {part: split, sample: 3}
-          - {part: one, sample: 4}
-          - {part: two, sample: 4}
-          - {part: shared, sample: 4}
-          - {part: shared, sample: 5}
-          - {part: shared, sample: 6}
+          - {sample: 1}
+          - {sample: 2}
+          - {sample: 3}
+          - {sample: 4}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -105,38 +85,14 @@ jobs:
           github-token: ${{ github.token }}
           merge-multiple: true
           path: ${{ runner.temp }}/bin
-      # The servers of master, of pull request 552 and of the first part, and an older one of both parts, which goes.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          pattern: bin-*
-          run-id: 52430038813
-          github-token: ${{ github.token }}
-          merge-multiple: true
-          path: ${{ runner.temp }}/bin
-      - run: rm "$RUNNER_TEMP/bin/pace"
-      # The current state of both parts, where a worker has to be late twice in a row.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bin-pace
-          run-id: 52496949453
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/bin
-      # The variant in which one late worker is a surprise.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bin-alarm
-          run-id: 52494298888
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/bin
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: bin-*
+          pattern: echo-*
           merge-multiple: true
           path: ${{ runner.temp }}/bin
       - name: Measure in a separate network namespace
         run: |
           chmod +x "$RUNNER_TEMP"/bin/*
-          cp "$RUNNER_TEMP/bin/pace" "$RUNNER_TEMP/bin/again"
           cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
           ls "$RUNNER_TEMP/bin"
           sha256sum "$RUNNER_TEMP"/bin/*
@@ -154,4 +110,4 @@ jobs:
               nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
               env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
           }
-          inside .github/side/near132.py "$RUNNER_TEMP/bin" ${{ matrix.part }} ${{ matrix.part == 'shared' && 3 || 4 }} ${{ matrix.sample }}
+          inside .github/side/turns.py "$RUNNER_TEMP/bin" 5 ${{ matrix.sample }}

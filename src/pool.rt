@@ -479,7 +479,8 @@ impl<'a> Pool<'a> {
     }
 
     /// Whether the workers keep up with the new connections: all that waited when this was last
-    /// true have been accepted. `goal` holds the count of accepted connections for that.
+    /// true have been accepted. `goal` holds the count of accepted connections for that. It is too
+    /// low by those that workers accept at that moment, so a connection can miss one more look.
     pub(super) fn keeps_up(&self, goal: &mut usize) -> bool {
         let accepted = self.accepted.load(Ordering::Relaxed);
         if accepted < *goal { return false; }
