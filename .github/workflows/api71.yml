@@ -1,4 +1,4 @@
-name: API inventory of the second part
+name: API inventory of all parts
 
 # Run the ordinary candidate check on every PR. The independent default-branch
 # trusted workflow consumes only GitHub run metadata, never this job's artifact.
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [dee2c1a650c09d85dbc0f441649f75bda876b17a]
+        revision: [5cf0a0238e969731853deca5596fde4348a2fc67, 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

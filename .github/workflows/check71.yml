@@ -1,4 +1,4 @@
-name: Direct check of the second part
+name: Direct check of all parts
 on:
   push:
     branches: [chore/425-sweep]
@@ -15,10 +15,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0-3'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0-2'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0,1'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0-3'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0,1'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0-3'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0-2'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0,1'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -60,10 +63,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0-3'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0-2'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0,1'}
-          - {revision: dee2c1a650c09d85dbc0f441649f75bda876b17a, cpus: '0'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0-3'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0,1'}
+          - {revision: 5cf0a0238e969731853deca5596fde4348a2fc67, cpus: '0'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0-3'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0-2'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0,1'}
+          - {revision: 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3, cpus: '0'}
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -106,7 +112,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        revision: [dee2c1a650c09d85dbc0f441649f75bda876b17a]
+        revision: [5cf0a0238e969731853deca5596fde4348a2fc67, 3ea0efc3acd96bd1551db4d607f3a52f30c35ea3]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
