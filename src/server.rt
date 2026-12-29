@@ -40,8 +40,8 @@ const EHOSTUNREACH: i32 = 113;
 /// Defaults: 65,536 bytes for each cap and five seconds for each timeout.
 pub struct ServerConfig {
     /// Requested Linux listen queue limit, 1..=i32::MAX (default 4096).
-    /// Linux caps it at `net.core.somaxconn`. On one CPU it has to hold the connections
-    /// that arrive in about 20 ms, see `Server::run_concurrent`.
+    /// Linux caps it at `net.core.somaxconn`. If the workers accept connections themselves, it
+    /// has to hold those that arrive in about 30 ms, see `Server::run_concurrent`.
     pub listen_backlog: u32,
     /// Maximum decoded request body. Each worker can hold one body in memory. The complete body
     /// must arrive within `read_timeout`, so raise both together.
@@ -192,7 +192,7 @@ impl Server {
     /// a worker receives it.
     /// If the server may run on one CPU only, the workers accept connections themselves.
     /// While they are too busy or no slot is free, a new connection can then wait about
-    /// 20 ms in the listen queue before the server takes or closes it.
+    /// 20 ms, rarely 30 ms, in the listen queue before the server takes or closes it.
     /// Uses the same one-way stop flag and idle polling interval as `run`.
     /// On stop the listener closes before accepted connections drain, and connections
     /// between requests close. At the cutoff requests that have not started are
