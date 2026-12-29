@@ -1,0 +1,106 @@
+name: Open cell of pull request 552
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Axum and the client. They have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/before
+      # The two servers of the last comparison: 3ff181b and 2c93881.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          run-id: 52427805069
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - name: Measure in a separate network namespace
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          for pair in "base:$(find "$RUNNER_TEMP/built" -name base -type f)" "same:$(find "$RUNNER_TEMP/built" -name base -type f)" \
+              "head:$(find "$RUNNER_TEMP/built" -name head -type f)" "twin:$(find "$RUNNER_TEMP/built" -name head -type f)" \
+              "axum:$(find "$RUNNER_TEMP/before" -name axum -type f)" "client:$(find "$RUNNER_TEMP/before" -name client -type f)"; do
+            install -m 755 "${pair#*:}" "$RUNNER_TEMP/bin/${pair%%:*}"
+          done
+          cd "$RUNNER_TEMP/bin"
+          sha256sum -c <<'SUMS'
+          3d121ff5d0e59346fa69483b88673e76817c6ddb4c435935a3b250d12b35ab00  base
+          3d121ff5d0e59346fa69483b88673e76817c6ddb4c435935a3b250d12b35ab00  same
+          1c2df621e1b16fc8ef0d0aaba0e3492fc4c6de37ac35ad92907e295eda80ec3a  head
+          1c2df621e1b16fc8ef0d0aaba0e3492fc4c6de37ac35ad92907e295eda80ec3a  twin
+          c79653931584a3020bbdb174e6554d12d2b0c8deb97a4da2b16a211162818ca6  axum
+          fe05da81d8b3d86dcdde845d5c52e267d77ca13df7391dff199591077e5fa8e3  client
+          SUMS
+          cd "$GITHUB_WORKSPACE"
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo 'no cpu.max'
+          # The limit of open files is the same as in run 52427805069.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
+          ulimit -Sn
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/open113.py "$RUNNER_TEMP/bin" 300 ${{ matrix.sample }}
+  # Runs only after all twelve runners are complete, with the estimate, the control and the limits that were declared before the run.
+  report:
+    needs: measure
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Download the logs of the measuring jobs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs" "$RUNNER_TEMP/report"
+          export api="https://api.github.com/repos/$GITHUB_REPOSITORY/actions"
+          curl --fail --silent --show-error --retry 5 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$api/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            | jq '[.jobs[] | {run: .run_id, id, attempt: .run_attempt, name, conclusion, url: .html_url} | select(.name | startswith("measure"))]' > "$RUNNER_TEMP/report/jobs.json"
+          fetch() {
+            curl --fail --location --silent --show-error --retry 8 --retry-all-errors -H "Authorization: Bearer $GH_TOKEN" -o "$RUNNER_TEMP/logs/$1.log" "$api/jobs/$1/logs"
+          }
+          export -f fetch
+          jq -r '.[] | select(.conclusion == "success") | .id' "$RUNNER_TEMP/report/jobs.json" | xargs -P 6 -L 1 bash -c 'fetch "$0"'
+          wc -c "$RUNNER_TEMP"/logs/*.log
+      - name: Decide by the declared rules
+        run: |
+          python3 -I .github/side/report117.py "$RUNNER_TEMP/logs" "$RUNNER_TEMP/report/jobs.json" "$RUNNER_TEMP/report" 12 300
+          cat "$RUNNER_TEMP/report/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/data"
+          for file in samples.csv rounds.csv runners.csv summary.json; do cp "$RUNNER_TEMP/report/$file" "$RUNNER_TEMP/data/"; done
+          cd "$RUNNER_TEMP/data" && sha256sum * && wc -l *.csv
+      # Only numbers: three CSV files and one JSON file.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: open-cell-data
+          path: ${{ runner.temp }}/data/
+          retention-days: 90
+          if-no-files-found: error
+          overwrite: true
