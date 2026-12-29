@@ -65,8 +65,10 @@ const MANY_WAITING: usize = 4;
 /// break uses up the rest of its time slice. If the break takes at least this long, another busy program on the
 /// CPU has probably had that time. Other workers need less, unless many are busy or their handlers are slow.
 const LONG_BREAK_NANOS: u64 = 500_000;
-/// For this long after a long break the workers save breaks, and always while they call on demand.
+/// For this long after a long break the workers save breaks. If the other program is still there when this
+/// time is over, they do so again for twice as long, but not for longer than the limit.
 const SAVING_NANOS: u64 = 100_000_000;
+const MAX_SAVING_NANOS: u64 = 3_200_000_000;
 /// A worker that saves breaks lets others run only when it has worked for this long since it last did so or
 /// waited for a report, and for longer if the system has several CPUs. This is a seventh of the time slice of
 /// Linux, which is about 0.7 ms with one CPU. After more work another program gets less of the slice, but then
@@ -170,8 +172,9 @@ pub(super) struct Pace {
     cpus: usize,
     /// How long a worker that saves breaks works before it lets others run.
     work_nanos: u64,
-    /// After a long break the workers save breaks until then.
+    /// After a long break the workers save breaks until then, and for how long they do so.
     saves_breaks_until: u64,
+    saving: u64,
     ready: Ready,
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
@@ -202,8 +205,8 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
-            cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, ready: Ready::new(), overlaps: 0,
-            next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
+            cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
+            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
             is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -220,7 +223,8 @@ impl Pace {
         self.count(now);
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
-        worker.saves_breaks = is_on_demand || now < self.saves_breaks_until;
+        // With so many overlaps they also save breaks while they call in advance after a surprise.
+        worker.saves_breaks = self.on_demand_from != u64::MAX || now < self.saves_breaks_until;
         // In advance another one waits for reports, so a slow handler delays nobody.
         worker.is_timed = is_on_demand
             && (worker.was_long || now - self.on_demand_from < WARY_NANOS || worker.draw());
@@ -244,8 +248,15 @@ impl Pace {
         self.is_wanted = is_unwatched;
     }
 
-    /// A worker has just had a long break.
-    pub(super) fn save_breaks(&mut self, now: u64) { self.saves_breaks_until = now.saturating_add(SAVING_NANOS); }
+    /// A worker has just had a long break. The other program is still there if the workers have saved breaks not
+    /// long ago.
+    pub(super) fn save_breaks(&mut self, now: u64) {
+        if now >= self.saves_breaks_until {
+            let is_soon = now - self.saves_breaks_until < self.saving;
+            self.saving = if is_soon { (2 * self.saving).min(MAX_SAVING_NANOS) } else { SAVING_NANOS };
+        }
+        self.saves_breaks_until = now.saturating_add(self.saving);
+    }
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
