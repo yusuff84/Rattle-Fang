@@ -1,5 +1,5 @@
-"""Both parts as on machines with 1, 2, 4 and 8 CPUs: Linux gives threads the time slice of such a machine, and the list of its CPUs names as
-many. The server runs on one or two CPUs, alone or next to a program that never sleeps. Arguments: binaries, echo servers, part, repetitions,
+"""Both parts as on machines with 1, 2 and 4 CPUs and an older kernel: Linux gives threads the time slice of such a machine, and the list of its
+CPUs names as many. The server runs on one or two CPUs, alone or next to a program that never sleeps. Arguments: binaries, echo servers, part, repetitions,
 number of this runner."""
 import json, statistics, subprocess, sys, tempfile
 from pathlib import Path
@@ -7,9 +7,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import gap_common as g
 
-SLICE = "/sys/kernel/debug/sched/base_slice_ns"
+SCHED = Path("/sys/kernel/debug/sched")
+# The values of a machine with one CPU. Linux multiplies them by 1 + log2(CPUs), and this machine has four. Before Linux 6.6 there are three values.
+KNOBS = {name: int((SCHED / name).read_text()) // 3 for name in ("base_slice_ns", "min_granularity_ns", "latency_ns", "wakeup_granularity_ns")
+         if (SCHED / name).exists()}
 ONLINE = Path("/sys/devices/system/cpu/online")
-MACHINES = {1: (700_000, "0"), 2: (1_400_000, "0-1"), 4: (2_100_000, "0-3"), 8: (2_800_000, "0-7")}
+MACHINES = {4: (3, "0-3"), 1: (1, "0"), 2: (2, "0-1")}
 ARMS = {"one": ["base", "due", "single", "pace", "axum"], "two": ["base", "due", "pace", "axum"], "spin": ["due", "single", "pace"]}
 # clients, requests per connection, whether another program that never sleeps shares the CPUs, share of the capacity of the slower of master and
 # Axum, or 0 for no limit
@@ -41,11 +44,14 @@ def neighbor(cpus):
 
 def become(cpus, listed):
     """From now on programs find a machine with so many CPUs."""
-    slice_ns, online = MACHINES[cpus]
-    subprocess.run(["sudo", "tee", SLICE], input=str(slice_ns).encode(), stdout=subprocess.DEVNULL, check=True)
-    now = int(subprocess.run(["sudo", "cat", SLICE], stdout=subprocess.PIPE, check=True).stdout)
+    factor, online = MACHINES[cpus]
+    wanted = {name: value * factor for name, value in KNOBS.items()}
+    say(kind="slices", cpus=cpus, listed=online, before={name: int((SCHED / name).read_text()) for name in KNOBS}, wanted=wanted)
+    for name, value in wanted.items():
+        (SCHED / name).write_text(str(value))
     listed.write_text(online + "\n")
-    assert (now, ONLINE.read_text()) == (slice_ns, online + "\n"), (now, ONLINE.read_text())
+    now = {name: int((SCHED / name).read_text()) for name in KNOBS}
+    assert KNOBS and (now, ONLINE.read_text()) == (wanted, online + "\n"), (now, ONLINE.read_text())
 
 
 def near(part, binaries, repetitions, runner, place, listed):
