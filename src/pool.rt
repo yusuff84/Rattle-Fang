@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 
 const TICK_MILLIS: u64 = 10;
 const RECENT_HTTP_MILLIS: u64 = 7 * TICK_MILLIS;
-/// A worker that was busy this long looks for new connections before its next report and may let other
-/// workers run. One that calls on demand may work longer before it does the latter.
+/// A worker that was busy this long looks for new connections before its next report. While too many workers
+/// are busy, it lets others run about as often, unless it saves breaks.
 const TURN_MICROS: u64 = 100;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
@@ -635,29 +635,44 @@ impl<'a> Pool<'a> {
         worker.finish(start);
         worker.begin();
         while self.step_as(worker, &mut input) {
-            let mut now = time_after(&mut input);
-            let is_over = match (start, now) {
-                (Some(start), Some(now)) => worker.busy_for(start, now) >= Duration::from_micros(TURN_MICROS),
-                _ => true,
-            };
-            if is_over {
-                now = now.map(|now| self.end_turn(now, Duration::from_micros(TURN_MICROS)));
-                now = self.take_break(worker, now, spare);
-                start = now;
-            }
+            let now = time_after(&mut input);
+            let now = self.end_step(worker, &mut start, now, spare);
             // Until now the worker could take no report.
             worker.finish(now);
         }
     }
 
+    /// A step has ended at `now`. Look for new connections if the turn is over that has begun at `start`, and
+    /// take a break if one is due. Returns the time after that.
+    fn end_step<W: Worker>(&self, worker: &mut W, start: &mut Option<Instant>, now: Option<Instant>, spare: usize)
+        -> Option<Instant> {
+        let turn = Duration::from_micros(TURN_MICROS);
+        let is_over = match (*start, now) {
+            (Some(start), Some(now)) => worker.busy_for(start, now) >= turn,
+            _ => true,
+        };
+        let now = if is_over { now.map(|now| self.end_turn(now, turn)) } else { now };
+        let now = self.take_break(worker, is_over, now, spare);
+        if is_over { *start = now; }
+        now
+    }
+
     /// Let other threads run if too many workers are busy and this one has worked long enough. Nobody waits
     /// for it here. Later the kernel may stop it in the middle of a request. Returns the time after that.
-    fn take_break<W: Worker>(&self, worker: &mut W, now: Option<Instant>, spare: usize) -> Option<Instant> {
-        if !worker.needs_break(now) || !self.is_crowded(spare) { return now; }
+    fn take_break<W: Worker>(&self, worker: &mut W, is_over: bool, now: Option<Instant>, spare: usize)
+        -> Option<Instant> {
+        if !worker.needs_break(is_over, now) || !self.is_crowded(spare) { return now; }
         thread::yield_now();
+        let start = now;
         let now = Instant::try_now().ok();
-        worker.end_break(now);
+        if worker.end_break(start, now) { self.save_breaks(now); }
         now
+    }
+
+    fn save_breaks(&self, now: Option<Instant>) {
+        let Some(now) = now else { return };
+        let mut watch = self.watch.lock().unwrap();
+        if let Some(pace) = &mut watch.pace { pace.save_breaks(pace::nanos(now, self.epoch)); }
     }
 
     /// Whether more workers are busy than there are CPUs.
@@ -2560,16 +2575,69 @@ fn a_worker_lets_others_run_only_if_they_are_too_many_and_it_has_worked_long_eno
         *pool.watch.lock().unwrap() = Watch { watchers, resting: 0, called: 0, retiring: 0, live: 0, pace: None };
         for (micros, is_tired) in [(99, false), (100, true)] {
             let now = pace::later(pool.epoch, micros);
-            let mut worker = OnDemand::new(pool.epoch);
-            let next = pool.take_break(&mut worker, Some(now), 1).unwrap();
             let is_crowded = watchers == 0;
-            assert_eq!((watchers, micros, next > now), (watchers, micros, is_crowded && is_tired));
-            // Its work counts from then on.
-            assert_eq!((watchers, micros, worker.needs_break(Some(next))), (watchers, micros, !is_crowded && is_tired));
+            for saves_breaks in [false, true] {
+                let mut worker = OnDemand::new(pool.epoch);
+                if saves_breaks { worker = pace::saving(worker); }
+                let next = pool.take_break(&mut worker, false, Some(now), 1).unwrap();
+                let found = (watchers, micros, saves_breaks, next > now);
+                assert_eq!(found, (watchers, micros, saves_breaks, is_crowded && is_tired));
+                // Its work counts from then on. If it saves breaks, it takes one as soon as there are too many.
+                let found = (watchers, micros, saves_breaks, worker.needs_break(false, Some(next)));
+                assert_eq!(found, (watchers, micros, saves_breaks, saves_breaks && !is_crowded && is_tired));
+            }
             // A worker that always calls in advance does so after every turn.
-            let next = pool.take_break(&mut InAdvance, Some(now), 1).unwrap();
-            assert_eq!((watchers, micros, next > now), (watchers, micros, is_crowded));
+            for is_over in [false, true] {
+                let next = pool.take_break(&mut InAdvance, is_over, Some(now), 1).unwrap();
+                assert_eq!((watchers, is_over, next > now), (watchers, is_over, is_crowded && is_over));
+            }
         }
+    }
+}
+
+#[test]
+fn only_a_worker_that_saves_breaks_works_on_after_a_wait_and_a_short_step() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    // The times below are over then.
+    thread::sleep(Duration::from_millis(1));
+    let at = |micros| Some(pace::later(pool.epoch, micros));
+    for saves_breaks in [false, true] {
+        // Its turn began 100 microseconds ago. It has waited for 90 of them.
+        let mut worker = OnDemand::new(pool.epoch);
+        worker.finish(at(0));
+        worker.set_now(at(90));
+        worker.begin();
+        if saves_breaks { worker = pace::saving(worker); }
+        let mut start = at(0);
+        let next = pool.end_step(&mut worker, &mut start, at(100), 1);
+        // The turn goes on, because only its work counts there.
+        assert_eq!((saves_breaks, start, next == at(100)), (saves_breaks, at(0), saves_breaks));
+    }
+    // A worker that always calls in advance does not know that it has waited, so its turn is over.
+    let mut start = at(0);
+    let next = pool.end_step(&mut InAdvance, &mut start, at(100), 1);
+    assert!(start == next && next > at(100));
+}
+
+#[test]
+fn a_long_break_of_one_worker_makes_the_others_save_breaks() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.watch.lock().unwrap().pace = Some(Box::new(Pace::new(1, 2).unwrap()));
+    thread::sleep(Duration::from_millis(1));
+    let at = |micros| Some(pace::later(pool.epoch, micros));
+    // A break that begins only in a minute has no length. The other one has begun 0.9 milliseconds ago or earlier.
+    for (start, is_long) in [(60_000_000, false), (100, true)] {
+        pool.take_break(&mut OnDemand::new(pool.epoch), false, at(start), 1);
+        let mut other = OnDemand::new(pool.epoch);
+        other.set_now(at(100));
+        other.take(&mut *pool.watch.lock().unwrap());
+        // It has just waited for a report. The time of the wait counts only if it saves no breaks.
+        other.begin();
+        assert_eq!((start, other.needs_break(false, at(100))), (start, !is_long));
     }
 }
 

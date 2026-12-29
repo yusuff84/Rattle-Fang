@@ -16,7 +16,7 @@
 //! was created. It is zero if the clock cannot be read, and then the workers call in advance. Only the timed
 //! rest reads the clock itself: `Condvar::wait_timeout` ends the process if it cannot.
 
-use super::{Crew, Pool, Watch};
+use super::{Crew, Pool, Watch, TURN_MICROS};
 use crate::readiness::{Readiness, MANY_REPORTS};
 #[cfg(test)]
 use crate::readiness::Wake;
@@ -61,11 +61,16 @@ const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
-/// A worker lets others run only when it has worked for this long since it last did so or waited for a report,
-/// and for longer if the system has several CPUs. This is a seventh of the time slice of Linux, which is about
-/// 0.7 ms with one CPU. In current kernels a yield uses up the rest of the slice, and another busy program on
-/// the CPU gets that time. After more work it gets less, but then the slice often ends first, and the kernel
-/// stops the worker in the middle of a request.
+/// While too many workers are busy, each of them lets others run after every turn. In current kernels such a
+/// break uses up the rest of its time slice. If the break takes at least this long, another busy program on the
+/// CPU has probably had that time. Other workers need less, unless many are busy or their handlers are slow.
+const LONG_BREAK_NANOS: u64 = 500_000;
+/// For this long after a long break the workers save breaks, and always while they call on demand.
+const SAVING_NANOS: u64 = 100_000_000;
+/// A worker that saves breaks lets others run only when it has worked for this long since it last did so or
+/// waited for a report, and for longer if the system has several CPUs. This is a seventh of the time slice of
+/// Linux, which is about 0.7 ms with one CPU. After more work another program gets less of the slice, but then
+/// the slice often ends first, and the kernel stops the worker in the middle of a request.
 const WORK_NANOS: u64 = 100_000;
 /// Linux lists its CPUs here, also those that this process may not use.
 const SYSTEM_CPUS: &str = "/sys/devices/system/cpu/online";
@@ -153,7 +158,8 @@ fn count_listed(list: &str) -> Option<usize> {
     Some(count)
 }
 
-/// How long a worker works before it lets others run. The time slice of Linux grows in the same way.
+/// How long a worker that saves breaks works before it lets others run. The time slice of Linux grows in the
+/// same way.
 fn work_nanos(system_cpus: usize) -> u64 {
     let factor = match system_cpus { 0 | 1 => 1, 2 | 3 => 2, 4..=7 => 3, _ => 4 };
     factor * WORK_NANOS
@@ -162,8 +168,10 @@ fn work_nanos(system_cpus: usize) -> u64 {
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
     cpus: usize,
-    /// How long a worker works before it lets others run.
+    /// How long a worker that saves breaks works before it lets others run.
     work_nanos: u64,
+    /// After a long break the workers save breaks until then.
+    saves_breaks_until: u64,
     ready: Ready,
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
@@ -194,8 +202,8 @@ impl Pace {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
-            cpus, work_nanos: work_nanos(system_cpus), ready: Ready::new(), overlaps: 0, next_count: 1,
-            on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
+            cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, ready: Ready::new(), overlaps: 0,
+            next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
             is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -212,6 +220,7 @@ impl Pace {
         self.count(now);
         self.taken = now;
         let is_on_demand = self.is_on_demand(now);
+        worker.saves_breaks = is_on_demand || now < self.saves_breaks_until;
         // In advance another one waits for reports, so a slow handler delays nobody.
         worker.is_timed = is_on_demand
             && (worker.was_long || now - self.on_demand_from < WARY_NANOS || worker.draw());
@@ -234,6 +243,9 @@ impl Pace {
         if is_first { self.overlaps = self.overlaps.saturating_sub(1); }
         self.is_wanted = is_unwatched;
     }
+
+    /// A worker has just had a long break.
+    pub(super) fn save_breaks(&mut self, now: u64) { self.saves_breaks_until = now.saturating_add(SAVING_NANOS); }
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
@@ -364,10 +376,10 @@ pub(super) trait Worker {
     /// How long it has been busy since `start`. If this kind of worker knows when it has waited for a report,
     /// only the time after that counts.
     fn busy_for(&self, start: Instant, now: Instant) -> Duration;
-    /// Whether the worker lets others run at the end of its turn if they are too many.
-    fn needs_break(&self, now: Option<Instant>) -> bool;
-    /// It has done so.
-    fn end_break(&mut self, now: Option<Instant>);
+    /// Whether the worker lets others run now if they are too many. `is_over` tells that its turn is over.
+    fn needs_break(&mut self, is_over: bool, now: Option<Instant>) -> bool;
+    /// It has done so since `start`. Returns whether that was long.
+    fn end_break(&mut self, start: Option<Instant>, now: Option<Instant>) -> bool;
     /// The step is over.
     fn finish(&mut self, now: Option<Instant>);
     /// The worker rests, while `watchers` wait for reports.
@@ -392,8 +404,8 @@ impl Worker for InAdvance {
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
     fn busy_for(&self, start: Instant, now: Instant) -> Duration { now.duration_since(start) }
-    fn needs_break(&self, _now: Option<Instant>) -> bool { true }
-    fn end_break(&mut self, _now: Option<Instant>) {}
+    fn needs_break(&mut self, is_over: bool, _now: Option<Instant>) -> bool { is_over }
+    fn end_break(&mut self, _start: Option<Instant>, _now: Option<Instant>) -> bool { false }
     fn finish(&mut self, _now: Option<Instant>) {}
     fn rest(&mut self, _pace: &mut Option<Box<Pace>>, watchers: usize) -> Rest { rest_in_advance(watchers) }
     fn look(&mut self, _pace: &mut Option<Box<Pace>>, _is_unwatched: bool) -> bool { true }
@@ -415,7 +427,10 @@ pub(super) struct OnDemand {
     done: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
-    /// How long it works before it lets others run.
+    /// When it last let others run or had no need to, because they were not too many.
+    asked: u64,
+    /// Whether it saves breaks, and how long it works then before it lets others run.
+    saves_breaks: bool,
     work_nanos: u64,
     /// How many reports in a row it has found without a rest.
     streak: u32,
@@ -435,8 +450,8 @@ pub(super) struct OnDemand {
 impl OnDemand {
     fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
-            epoch, now: 0, began: 0, done: 0, resumed: 0, work_nanos, streak: 0, more: 0, only_looks: false,
-            round: None, lot: 0, is_timed: false, was_long: false,
+            epoch, now: 0, began: 0, done: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos, streak: 0,
+            more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
 
@@ -518,11 +533,21 @@ impl Worker for OnDemand {
         let since = nanos(start, self.epoch).max(self.resumed);
         Duration::from_nanos(nanos(now, self.epoch).saturating_sub(since))
     }
-    fn needs_break(&self, now: Option<Instant>) -> bool {
-        // Without a clock it does so after every turn.
-        now.map_or(true, |now| nanos(now, self.epoch).saturating_sub(self.resumed) >= self.work_nanos)
+    fn needs_break(&mut self, _is_over: bool, now: Option<Instant>) -> bool {
+        // Without a clock it does so after every step.
+        let Some(now) = now else { return true };
+        let now = nanos(now, self.epoch);
+        if self.saves_breaks { return now.saturating_sub(self.resumed) >= self.work_nanos; }
+        // The time in which it has waited for reports counts here.
+        if now.saturating_sub(self.asked) < 1_000 * TURN_MICROS { return false; }
+        self.asked = now;
+        true
     }
-    fn end_break(&mut self, now: Option<Instant>) { self.resumed = now.map_or(0, |now| nanos(now, self.epoch)); }
+    fn end_break(&mut self, start: Option<Instant>, now: Option<Instant>) -> bool {
+        self.resumed = now.map_or(0, |now| nanos(now, self.epoch));
+        self.asked = self.resumed;
+        start.map_or(false, |start| self.resumed.saturating_sub(nanos(start, self.epoch)) >= LONG_BREAK_NANOS)
+    }
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
@@ -628,6 +653,13 @@ fn after(start: u64, micros: u64) -> u64 { start + 1_000 * micros }
 /// A worker that gets every time from the test.
 #[cfg(test)]
 fn worker() -> OnDemand { OnDemand::new(Instant::now()) }
+
+/// The same worker, but it saves breaks until it takes a report.
+#[cfg(test)]
+pub(super) fn saving(mut worker: OnDemand) -> OnDemand {
+    worker.saves_breaks = true;
+    worker
+}
 
 /// The only worker that waits for reports takes one, while another one rests.
 #[cfg(test)]
@@ -1218,35 +1250,85 @@ fn no_order_of_requests_hides_a_slow_one() {
 }
 
 #[test]
-fn a_worker_needs_a_break_after_enough_work() {
-    let epoch = Instant::now();
-    let at = |micros| Some(later(epoch, micros));
-    // How long it waits for its next report after 50 microseconds of work, and whether this is a break.
-    for (wait, is_break) in [(0, false), (9, false), (10, true), (1_000, true)] {
-        let mut one = OnDemand::new(epoch);
-        one.end_break(at(1_000));
-        for (time, needs_break) in [(1_000, false), (1_099, false), (1_100, true)] {
-            assert_eq!((time, one.needs_break(at(time))), (time, needs_break));
+fn workers_save_breaks_while_they_call_on_demand_and_for_a_while_after_a_long_break() {
+    let now = START;
+    for is_on_demand in [false, true] {
+        let (mut pace, mut one) = (if is_on_demand { always_busy(1) } else { Pace::new(1, 2).unwrap() }, worker());
+        takes(&mut pace, &mut one, now);
+        assert_eq!((is_on_demand, one.saves_breaks), (is_on_demand, is_on_demand));
+        pace.save_breaks(now);
+        for (micros, saves_breaks) in [(0, true), (99_999, true), (100_000, is_on_demand)] {
+            takes(&mut pace, &mut one, after(now, micros));
+            assert_eq!((is_on_demand, micros, one.saves_breaks), (is_on_demand, micros, saves_breaks));
         }
-        one.finish(at(1_050));
-        one.set_now(at(1_050 + wait));
-        one.begin();
-        assert_eq!((wait, one.needs_break(at(1_149 + wait))), (wait, !is_break));
-        assert!(one.needs_break(at(1_150 + wait)));
-        // A worker of the other kind lets others run after every turn. So does this one without a clock.
-        assert!(one.needs_break(None) && InAdvance.needs_break(at(1_000)));
     }
 }
 
 #[test]
-fn a_worker_works_for_longer_if_the_system_has_more_cpus() {
+fn a_break_is_long_if_another_program_has_probably_had_the_cpu() {
+    let epoch = Instant::now();
+    let at = |micros| Some(later(epoch, micros));
+    for (micros, is_long) in [(0, false), (499, false), (500, true), (100_000, true)] {
+        let found = OnDemand::new(epoch).end_break(at(1_000), at(1_000 + micros));
+        assert_eq!((micros, found), (micros, is_long));
+        // The workers of a pool without calls on demand never save breaks.
+        assert!(!InAdvance.end_break(at(1_000), at(1_000 + micros)));
+    }
+    // Without a clock nobody knows.
+    for (start, end) in [(None, at(1_000)), (at(1_000), None), (None, None)] {
+        assert!(!OnDemand::new(epoch).end_break(start, end));
+    }
+}
+
+#[test]
+fn a_worker_that_saves_no_breaks_needs_one_after_every_turn() {
+    let epoch = Instant::now();
+    let at = |micros| Some(later(epoch, micros));
+    let mut one = OnDemand::new(epoch);
+    one.end_break(at(990), at(1_000));
+    // The time counts in which it waits for a report.
+    one.finish(at(1_010));
+    one.set_now(at(1_090));
+    one.begin();
+    // If it has no break then, because the others are not too many, the next one is due after another turn.
+    for (time, needs_break) in [(1_099, false), (1_100, true), (1_199, false), (1_200, true)] {
+        assert_eq!((time, one.needs_break(false, at(time))), (time, needs_break));
+    }
+    // Without a clock it needs one after every step.
+    for _ in 0..2 { assert!(one.needs_break(false, None)); }
+    // A worker of the other kind knows only its turn.
+    for is_over in [false, true] { assert_eq!(InAdvance.needs_break(is_over, at(1_000)), is_over); }
+}
+
+#[test]
+fn a_worker_that_saves_breaks_needs_one_after_enough_work() {
+    let epoch = Instant::now();
+    let at = |micros| Some(later(epoch, micros));
+    // How long it waits for its next report after 50 microseconds of work, and whether this is a break.
+    for (wait, is_break) in [(0, false), (9, false), (10, true), (1_000, true)] {
+        let mut one = saving(OnDemand::new(epoch));
+        one.end_break(at(990), at(1_000));
+        for (time, needs_break) in [(1_000, false), (1_099, false), (1_100, true)] {
+            assert_eq!((time, one.needs_break(false, at(time))), (time, needs_break));
+        }
+        one.finish(at(1_050));
+        one.set_now(at(1_050 + wait));
+        one.begin();
+        assert_eq!((wait, one.needs_break(false, at(1_149 + wait))), (wait, !is_break));
+        assert!(one.needs_break(false, at(1_150 + wait)) && one.needs_break(false, None));
+    }
+}
+
+#[test]
+fn a_worker_that_saves_breaks_works_for_longer_if_the_system_has_more_cpus() {
     let epoch = Instant::now();
     for (system_cpus, micros) in [(1, 100), (2, 200), (3, 200), (4, 300), (7, 300), (8, 400), (256, 400)] {
         let mut pace = Pace::new(1, 2).unwrap();
         pace.work_nanos = work_nanos(system_cpus);
-        let one = pace.worker(epoch);
+        let mut one = saving(pace.worker(epoch));
         for (time, needs_break) in [(micros - 1, false), (micros, true)] {
-            assert_eq!((system_cpus, one.needs_break(Some(later(epoch, time)))), (system_cpus, needs_break));
+            let found = one.needs_break(false, Some(later(epoch, time)));
+            assert_eq!((system_cpus, found), (system_cpus, needs_break));
         }
     }
     // The server may use fewer CPUs than the system has.
