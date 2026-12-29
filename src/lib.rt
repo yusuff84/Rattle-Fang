@@ -348,6 +348,8 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
 }
 
 /// If other workers have to know that this one may not come back soon, tell them.
+// Not inlined, so that an ordinary request does not carry this code.
+#[inline(never)]
 fn cover(crew: Option<&pool::Crew<'_, '_>>) { if let Some(crew) = crew { crew.cover(); } }
 
 /// `start` is when the read budget of a first request began. A follow-up has none yet.
