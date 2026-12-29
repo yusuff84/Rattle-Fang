@@ -1,0 +1,163 @@
+name: When a worker lets others run while the workers call in advance
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Both parts as reviewed, with counters and one of three rules.
+          - {name: now, kind: echo, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py now'}
+          - {name: mode, kind: echo, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py mode'}
+          - {name: since, kind: echo, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py since'}
+          - {name: now, kind: bin, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py now'}
+          - {name: mode, kind: bin, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py mode'}
+          - {name: since, kind: bin, commit: 559ae9835cd447fde33010185073b60f08b2f7d4, rule: 'rules156.py since'}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      # The proofs of the pinned standard library, made like those of proof-cache.yml. No result of Fang is among them.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rattle-proofs
+          run-id: 52426585879
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/proofs
+      - name: Unpack the proofs of the standard library
+        shell: bash
+        run: |
+          mkdir -p "$HOME/.cache/rattle-proofs"
+          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
+          rm -r "$RUNNER_TEMP/proofs"; du -sh "$HOME/.cache/rattle-proofs"
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 server
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp .github/side/rules156.py .github/side/echo_server.rt "$RUNNER_TEMP/"
+          git checkout --detach ${{ matrix.commit }}
+          python3 -I "$RUNNER_TEMP"/${{ matrix.rule }}
+          git --no-pager diff
+          if [ "${{ matrix.kind }}" = echo ]; then cp "$RUNNER_TEMP/echo_server.rt" benchmarks/fang_server.rt; fi
+          cd benchmarks
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/${{ matrix.name }}"
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ${{ matrix.kind }}-${{ matrix.name }}
+          path: ${{ runner.temp }}/bin/
+  measure:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: echo-one, sample: 1, os: ubuntu-24.04}
+          - {part: spin-one, sample: 1, os: ubuntu-24.04}
+          - {part: near-two, sample: 1, os: ubuntu-24.04}
+          - {part: near-one, sample: 1, os: ubuntu-24.04}
+          - {part: nearspin-one, sample: 1, os: ubuntu-24.04}
+          - {part: echo-split, sample: 1, os: ubuntu-24.04}
+          - {part: spin-split, sample: 1, os: ubuntu-24.04}
+          - {part: nearspin-two, sample: 1, os: ubuntu-24.04}
+          - {part: echo-one, sample: 2, os: ubuntu-24.04}
+          - {part: spin-one, sample: 2, os: ubuntu-24.04}
+          - {part: near-two, sample: 2, os: ubuntu-24.04}
+          - {part: near-one, sample: 2, os: ubuntu-24.04}
+          - {part: echo-one, sample: 3, os: ubuntu-24.04}
+          - {part: spin-one, sample: 3, os: ubuntu-24.04}
+          - {part: near-two, sample: 3, os: ubuntu-24.04}
+          - {part: echo-one, sample: 11, os: ubuntu-22.04}
+          - {part: spin-one, sample: 11, os: ubuntu-22.04}
+          - {part: near-two, sample: 11, os: ubuntu-22.04}
+          - {part: near-one, sample: 11, os: ubuntu-22.04}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # Axum, Gin and the client. They have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-others
+          run-id: 52197959725
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      # Pull request 552 after a merge with the current master.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-due
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-due
+          run-id: 52547217964
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      # The three rules, built above.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: echo-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/echoes
+      - name: Measure in a separate network namespace
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/*
+          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
+          chmod +x "$RUNNER_TEMP"/echoes/*
+          cp "$RUNNER_TEMP/echoes/due" "$RUNNER_TEMP/echoes/copy"
+          cc -O2 -pthread -o "$RUNNER_TEMP/echoes/echo" .github/side/echo.c
+          cp "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/echoes/client"
+          sha256sum "$RUNNER_TEMP"/bin/* "$RUNNER_TEMP"/echoes/*
+          mkdir -p "$RUNNER_TEMP/out"
+          cc -O2 -Wall -Wextra -Werror -o "$RUNNER_TEMP/clock" .github/side/clock.c; taskset -c 0 "$RUNNER_TEMP/clock"
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'; cat /sys/fs/cgroup/cpu.max 2>/dev/null || echo 'no cpu.max'
+          sudo cat /sys/kernel/debug/sched/base_slice_ns || echo 'no scheduler settings'
+          # As in benchmarks.yml, 1,024 clients need this limit.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
+          ulimit -Sn
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          inside() {
+            sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+              env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
+          }
+          part=${{ matrix.part }}
+          case "$part" in
+            echo-one) repetitions=8;;
+            echo-*) repetitions=6;;
+            spin-*) repetitions=5;;
+            *) repetitions=3;;
+          esac
+          inside .github/side/cells156.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/echoes" "$part" "$repetitions" ${{ matrix.sample }}
