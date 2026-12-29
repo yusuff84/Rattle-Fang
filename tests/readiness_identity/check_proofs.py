@@ -238,6 +238,7 @@ NATIVE_NAMES = (
     "fang::only_a_followup_that_waits_spends_its_read_budget",
     "fang::only_a_response_that_waits_spends_its_write_budget",
     "fang::only_a_silent_client_that_announced_its_last_request_is_closed_at_once",
+    "fang::pool::a_busy_worker_rests_after_its_turn_only_if_another_one_waits",
     "fang::pool::a_close_that_comes_with_a_request_frees_the_slot",
     "fang::pool::a_drain_waits_for_a_connection_that_returns_to_its_slot",
     "fang::pool::a_failed_wait_reaches_the_acceptor",

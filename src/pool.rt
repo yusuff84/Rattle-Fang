@@ -379,14 +379,15 @@ impl<'a> Pool<'a> {
     /// Serve ready connections until `close`. `spare` counts the workers beyond the number of CPUs.
     pub(super) fn work(&self, spare: usize) {
         let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
-        // Fixed pools without surplus workers can never yield for crowding.
+        // Fixed pools without surplus workers can never be crowded.
         // Adaptive pools recompute their surplus as workers join and retire.
         if self.adaptive.is_none() && spare == 0 {
             while self.step(&mut input) {}
             return;
         }
         let mut start = Instant::try_now().ok();
-        while self.step(&mut input) {
+        let mut gives_way = false;
+        while self.step_after(&mut input, gives_way) {
             let now = match input.seen.take() {
                 Some(now) => Some(now),
                 None => Instant::try_now().ok(),
@@ -395,12 +396,9 @@ impl<'a> Pool<'a> {
                 (Some(start), Some(now)) => now.duration_since(start) >= Duration::from_micros(TURN_MICROS),
                 _ => true,
             };
-            if !is_over { continue; }
             // Nobody waits for this worker here. Later the kernel may stop it in the middle of a request.
-            start = if self.is_crowded(spare) {
-                thread::yield_now();
-                Instant::try_now().ok()
-            } else { now };
+            gives_way = is_over && self.is_crowded(spare);
+            if is_over { start = now; }
         }
     }
 
@@ -415,8 +413,11 @@ impl<'a> Pool<'a> {
     }
 
     /// Take one report and act on it. False means that this worker is done.
-    pub(super) fn step(&self, input: &mut Input) -> bool {
-        match self.next_report() {
+    pub(super) fn step(&self, input: &mut Input) -> bool { self.step_after(input, false) }
+
+    /// `step` of a worker that may have to give way to the others first.
+    fn step_after(&self, input: &mut Input, gives_way: bool) -> bool {
+        match self.next_report(gives_way) {
             Ok(Some(BELL)) => return false,
             Ok(Some(token)) => {
                 let claimed = self.claim(token);
@@ -452,11 +453,14 @@ impl<'a> Pool<'a> {
 
     /// Wait for a report. When enough other workers do that already, take one that
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
-    fn next_report(&self) -> io::Result<Option<u64>> {
-        if !self.join_watch(false) {
+    /// One that gives way leaves it to any other that waits, and rests.
+    fn next_report(&self, gives_way: bool) -> io::Result<Option<u64>> {
+        if gives_way {
+            if !self.join_watch(1, true) { return Ok(Some(BELL)); }
+        } else if !self.join_watch(WATCHERS, false) {
             let ready = self.readiness.look()?;
             if ready.is_some() && ready != Some(LISTENER_HINT) { return Ok(ready); }
-            if !self.join_watch(true) { return Ok(Some(BELL)); }
+            if !self.join_watch(WATCHERS, true) { return Ok(Some(BELL)); }
         }
         // Keep this watcher reservation across the single hint. A socket
         // report may already be queued. BELL, EINTR and errors flow through
@@ -471,10 +475,10 @@ impl<'a> Pool<'a> {
         report
     }
 
-    /// Join the watch. While it is full, rest until called, or return false at once.
-    fn join_watch(&self, may_rest: bool) -> bool {
+    /// Join the watch unless `places` others are there. Then rest until called, or return false at once.
+    fn join_watch(&self, places: usize, may_rest: bool) -> bool {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers < WATCHERS {
+        if watch.watchers < places {
             watch.watchers += 1;
             return true;
         }
@@ -1995,7 +1999,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(pool.join_watch(false)); }
+        for _ in 0..WATCHERS { assert!(pool.join_watch(WATCHERS, false)); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
         served.store(true, Ordering::Release);
@@ -2005,6 +2009,59 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
     assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
     let watch = pool.watch.lock().unwrap();
     assert!(watch.watchers == WATCHERS && watch.resting == 0 && watch.called == 0);
+}
+
+#[test]
+fn a_busy_worker_rests_after_its_turn_only_if_another_one_waits() {
+    use crate::server::requested;
+    use std::io::Read;
+    use std::net::TcpListener;
+    let mut builder = crate::RouterBuilder::new(&[]);
+    builder.add_pattern_with_context(b"GET", b"/", |_, _| {
+        thread::sleep(Duration::from_micros(TURN_MICROS));
+        crate::Response::text("ok")
+    }, &[]).unwrap();
+    let router = builder.build().unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    // Two workers on one CPU are too many, and on two CPUs they are not.
+    for (spare, is_watched, rests) in [(1, true, false), (2, true, true), (1, false, false)] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 1).unwrap();
+        // Another worker waits, but has not seen the reports yet.
+        if is_watched { assert!(pool.join_watch(WATCHERS, false)); }
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            let (client, stream) = requested(&listener);
+            let start = Instant::now();
+            while !readiness::has_bytes(&stream) {
+                assert!(start.elapsed() < Duration::from_secs(5), "the request did not arrive");
+            }
+            pool.admit(stream, None, Instant::now());
+            clients.push(client);
+        }
+        thread::scope(|scope| {
+            let worker = scope.spawn(|| pool.work(spare));
+            if rests {
+                let start = Instant::now();
+                while pool.watch.lock().unwrap().resting == 0 {
+                    assert!(start.elapsed() < Duration::from_secs(5), "the worker did not rest");
+                    thread::sleep(Duration::from_millis(1));
+                }
+                // It has left the second report to the one that waits, which calls it now.
+                let report = pool.readiness.look().unwrap().unwrap();
+                pool.leave_watch();
+                pool.serve(pool.claim(report).unwrap(), &mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None });
+            }
+            for client in &mut clients {
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).unwrap();
+                assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n"));
+            }
+            pool.close();
+            worker.join().unwrap();
+        });
+    }
 }
 
 #[test]
