@@ -20,9 +20,12 @@ use super::{Crew, Pool, Watch};
 use crate::readiness::{Readiness, MANY_REPORTS};
 #[cfg(test)]
 use crate::readiness::Wake;
+use std::fs;
 use std::io;
 use std::mem;
 use std::sync::atomic::{AtomicU16, Ordering};
+#[cfg(test)]
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Workers that wait for reports at the same time while they call in advance. Every
@@ -58,11 +61,14 @@ const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 const LONG_STREAK: u32 = 8;
 /// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
-/// A worker lets others run only when it has worked for this long since it last did so or waited for a report.
-/// For Linux, a yield uses up the whole time slice, 0.7 ms on one CPU and more on several. If the workers
-/// yield too often, another program on their CPU gets most of its time. If they yield too rarely, the kernel
-/// stops them in the middle of a request.
-const WORK_NANOS: u64 = 200_000;
+/// A worker lets others run only when it has worked for this long since it last did so or waited for a report,
+/// and for longer if the system has several CPUs. This is a seventh of the time slice of Linux, which is 0.7 ms
+/// with one CPU. A yield uses up the rest of the slice: if the workers yield too often, another program on their
+/// CPU gets most of its time. If they yield too rarely, the slice ends first, and the kernel stops them in the
+/// middle of a request.
+const WORK_NANOS: u64 = 100_000;
+/// Linux lists its CPUs here, also those that this process may not use.
+const SYSTEM_CPUS: &str = "/sys/devices/system/cpu/online";
 /// Whoever waits for less than this may not have slept.
 const PAUSE_NANOS: u64 = 10_000;
 /// For this long after calls on demand have begun, the workers measure every handler. Later they measure those
@@ -130,9 +136,38 @@ impl Ready {
     }
 }
 
+/// The number of CPUs of the system. None if it does not tell.
+fn count_system_cpus() -> Option<usize> {
+    let list = fs::read_to_string(SYSTEM_CPUS).ok()?;
+    count_listed(list.as_str())
+}
+
+/// Count the CPUs in a list such as `0-3,5`.
+fn count_listed(list: &str) -> Option<usize> {
+    let mut count = 0usize;
+    for range in list.trim_ascii().split(',') {
+        let mut ends = range.split('-');
+        let first = ends.next()?.parse::<usize>().ok()?;
+        let last = match ends.next() {
+            Some(last) => last.parse::<usize>().ok()?,
+            None => first,
+        };
+        count = count.checked_add(last.checked_sub(first)?)?.checked_add(1)?;
+    }
+    Some(count)
+}
+
+/// How long a worker works before it lets others run. The time slice of Linux grows in the same way.
+fn work_nanos(system_cpus: usize) -> u64 {
+    let factor = match system_cpus { 0 | 1 => 1, 2 | 3 => 2, 4..=7 => 3, _ => 4 };
+    factor * WORK_NANOS
+}
+
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
     cpus: usize,
+    /// How long a worker works before it lets others run.
+    work_nanos: u64,
     ready: Ready,
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
@@ -161,12 +196,16 @@ impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
+        let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
-            cpus, ready: Ready::new(), overlaps: 0, next_count: 1,
+            cpus, work_nanos: work_nanos(system_cpus), ready: Ready::new(), overlaps: 0, next_count: 1,
             on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0, taken: 0,
             is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
+
+    /// A new worker that follows these rules.
+    pub(super) fn worker(&self, epoch: Instant) -> OnDemand { OnDemand::with_limit(epoch, self.work_nanos) }
 
     pub(super) fn is_on_demand(&self, now: u64) -> bool { now >= self.on_demand_from }
 
@@ -380,6 +419,8 @@ pub(super) struct OnDemand {
     done: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
+    /// How long it works before it lets others run.
+    work_nanos: u64,
     /// How many reports in a row it has found without a rest.
     streak: u32,
     /// Connections that it has accepted during its step after the first one.
@@ -396,12 +437,16 @@ pub(super) struct OnDemand {
 }
 
 impl OnDemand {
-    pub(super) fn new(epoch: Instant) -> Self {
+    fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
-            epoch, now: 0, began: 0, done: 0, resumed: 0, streak: 0, more: 0, only_looks: false,
+            epoch, now: 0, began: 0, done: 0, resumed: 0, work_nanos, streak: 0, more: 0, only_looks: false,
             round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
+
+    /// One on a system with a single CPU.
+    #[cfg(test)]
+    pub(super) fn new(epoch: Instant) -> Self { Self::with_limit(epoch, WORK_NANOS) }
 
     pub(super) fn set_now(&mut self, now: Option<Instant>) {
         self.now = now.map_or(0, |now| nanos(now, self.epoch));
@@ -479,7 +524,7 @@ impl Worker for OnDemand {
     }
     fn needs_break(&self, now: Option<Instant>) -> bool {
         // Without a clock it does so after every turn.
-        now.map_or(true, |now| nanos(now, self.epoch).saturating_sub(self.resumed) >= WORK_NANOS)
+        now.map_or(true, |now| nanos(now, self.epoch).saturating_sub(self.resumed) >= self.work_nanos)
     }
     fn end_break(&mut self, now: Option<Instant>) { self.resumed = now.map_or(0, |now| nanos(now, self.epoch)); }
     fn finish(&mut self, now: Option<Instant>) {
@@ -1180,20 +1225,46 @@ fn no_order_of_requests_hides_a_slow_one() {
 fn a_worker_needs_a_break_after_enough_work() {
     let epoch = Instant::now();
     let at = |micros| Some(later(epoch, micros));
-    // How long it waits for its next report after 150 microseconds of work, and whether this is a break.
+    // How long it waits for its next report after 50 microseconds of work, and whether this is a break.
     for (wait, is_break) in [(0, false), (9, false), (10, true), (1_000, true)] {
         let mut one = OnDemand::new(epoch);
         one.end_break(at(1_000));
-        for (time, needs_break) in [(1_000, false), (1_199, false), (1_200, true)] {
+        for (time, needs_break) in [(1_000, false), (1_099, false), (1_100, true)] {
             assert_eq!((time, one.needs_break(at(time))), (time, needs_break));
         }
-        one.finish(at(1_150));
-        one.set_now(at(1_150 + wait));
+        one.finish(at(1_050));
+        one.set_now(at(1_050 + wait));
         one.begin();
-        assert_eq!((wait, one.needs_break(at(1_349 + wait))), (wait, !is_break));
-        assert!(one.needs_break(at(1_350 + wait)));
+        assert_eq!((wait, one.needs_break(at(1_149 + wait))), (wait, !is_break));
+        assert!(one.needs_break(at(1_150 + wait)));
         // A worker of the other kind lets others run after every turn. So does this one without a clock.
         assert!(one.needs_break(None) && InAdvance.needs_break(at(1_000)));
+    }
+}
+
+#[test]
+fn a_worker_works_for_longer_if_the_system_has_more_cpus() {
+    let epoch = Instant::now();
+    for (system_cpus, micros) in [(1, 100), (2, 200), (3, 200), (4, 300), (7, 300), (8, 400), (256, 400)] {
+        let mut pace = Pace::new(1, 2).unwrap();
+        pace.work_nanos = work_nanos(system_cpus);
+        let one = pace.worker(epoch);
+        for (time, needs_break) in [(micros - 1, false), (micros, true)] {
+            assert_eq!((system_cpus, one.needs_break(Some(later(epoch, time)))), (system_cpus, needs_break));
+        }
+    }
+    // The server may use fewer CPUs than the system has.
+    let system_cpus = count_system_cpus().unwrap();
+    assert!(system_cpus >= thread::available_parallelism().unwrap().get());
+    for cpus in 1..=MAX_CPUS { assert_eq!(Pace::new(cpus, 2).unwrap().work_nanos, work_nanos(system_cpus)); }
+}
+
+#[test]
+fn the_cpus_in_a_list_of_linux_are_counted() {
+    for (list, count) in [("0\n", Some(1)), ("0-3\n", Some(4)), ("0,2-5\n", Some(5)), ("0-1,4-7,9", Some(7)),
+        ("", None), ("\n", None), ("0-", None), ("-3", None), ("3-1", None), ("0,", None), ("all", None),
+        ("0-18446744073709551615", None)] {
+        assert_eq!((list, count_listed(list)), (list, count));
     }
 }
 
