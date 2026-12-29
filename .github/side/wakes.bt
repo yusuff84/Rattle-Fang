@@ -1,0 +1,13 @@
+/* Who wakes whom, and how long the send calls of both sides take. A send over the loopback does the work of the receiving
+   socket too, so the sender pays for the wake of a thread that sleeps on that socket. */
+BEGIN { printf("READY\n"); }
+tracepoint:sched:sched_waking { @wakes[comm, args->comm] = count(); }
+kprobe:tcp_sendmsg { @start[tid] = nsecs; }
+kretprobe:tcp_sendmsg
+/@start[tid]/
+{
+  @send_ns[comm] = sum(nsecs - @start[tid]);
+  @send_count[comm] = count();
+  delete(@start[tid]);
+}
+END { clear(@start); }

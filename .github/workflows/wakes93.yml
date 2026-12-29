@@ -1,4 +1,4 @@
-name: Stages of a request with few clients at shares of the capacity
+name: Who pays for the wakes with few clients
 on:
   push:
     branches: [chore/425-sweep]
@@ -51,4 +51,4 @@ jobs:
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" \
-            python3 -I .github/side/stages.py "$RUNNER_TEMP/bin" 8 ${{ matrix.sample }} base same pace axum
+            python3 -I .github/side/wakes.py "$RUNNER_TEMP/bin" 6 ${{ matrix.sample }} base same pace axum
