@@ -819,18 +819,20 @@ impl<'a> Pool<'a> {
         watch.called -= 1;
         let found = worker.answer(&mut watch.pace);
         let Some(report) = found else { return Ok(Duty::Wait) };
-        self.leave(watch, worker);
+        watch.watchers -= 1;
+        self.hand_over(watch, worker);
         Ok(Duty::Act(report))
     }
 
+    /// Almost every request comes this way. It repeats `hand_over`, because a function with several callers
+    /// does not become part of the loop.
     fn leave_watch<W: Worker>(&self, worker: &mut W) {
-        let watch = self.watch.lock().unwrap();
-        self.leave(watch, worker);
-    }
-
-    fn leave<W: Worker>(&self, mut watch: MutexGuard<'_, Watch>, worker: &mut W) {
+        let mut watch = self.watch.lock().unwrap();
         watch.watchers -= 1;
-        self.hand_over(watch, worker);
+        let is_called = worker.take(&mut *watch);
+        drop(watch);
+        if is_called { self.call.notify_one(); }
+        worker.begin();
     }
 
     /// A worker takes a report, and its step begins. If nobody waits for the next one, it calls a resting
