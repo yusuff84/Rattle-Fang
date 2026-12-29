@@ -6,7 +6,9 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Added
 
-- The optional [OpenAPI schema generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a small OpenAPI 3.2.0 JSON subset. The standalone source candidate validates identifiers, finite schema references and limits before output; client/server generation and instance validation are not included. Hosted qualification is pending. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
+- The optional [OpenAPI generator](tools/fang-openapi-codegen/README.md) emits plain Rattle model declarations from a bounded OpenAPI 3.2.0 JSON subset. Its opt-in literal GET and POST modes and a mixed-method mode add declarations for one to eight fixed operations total and their typed 200 JSON responses; POST also declares a required typed JSON request body. The new opt-in scalar codec profile emits bounded encode/decode methods for closed scalar models using the existing Fang JSON APIs; no network I/O or full-schema validation is generated. See [#383](https://github.com/hvckfy/Rattle-Fang/issues/383).
+
+- The optional [SQLite row snapshot generator](packages/fang-sqlite/tools/row-codegen/README.md) emits a typed Rattle result model and decoder from an ordered projection. It uses existing strict SQLite row accessors; it does not inspect a live schema or validate SQL. See [#389](https://github.com/hvckfy/Rattle-Fang/issues/389).
 
 - [PostgreSQL](packages/fang-postgres/README.md#audited-transactions) adds opt-in audited transactions, per-bind insert counts before caller commit and session counters. [Secure PostgreSQL](packages/fang-postgres-secure/README.md#measure-synchronization) buffers up to 8 KiB per session by default, the usual size of a PostgreSQL TLS record, and offers an unbuffered control. See [#652](https://github.com/hvckfy/Rattle-Fang/issues/652) and [#663](https://github.com/hvckfy/Rattle-Fang/issues/663).
 
