@@ -1096,6 +1096,9 @@ fn is_on_demand(pool: &Pool<'_>, now: Instant) -> bool {
     pool.watch.lock().unwrap().pace.as_ref().unwrap().is_on_demand(pace::nanos(now, pool.epoch))
 }
 
+/// From now on only so many calls to save are missing until there are enough of them. A count has begun.
+fn lack(pool: &Pool<'_>, count: u32) { pool.watch.lock().unwrap().pace.as_mut().unwrap().lack(count); }
+
 fn leave(pool: &Pool<'_>, worker: &mut OnDemand, now: Instant) {
     worker.set_now(Some(now));
     pool.leave_watch(worker);
@@ -1466,6 +1469,7 @@ fn reports_that_leave_the_kernel_together_are_calls_to_save() {
         let _clients = admit_ready(&pool, &listener, count);
         let now = in_an_hour();
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::busy(1, pace::nanos(now, pool.epoch))));
+        lack(&pool, 20);
         let mut worker = OnDemand::tireless(pool.epoch);
         // Each step takes a microsecond.
         for step in 0..count {
@@ -1920,7 +1924,7 @@ fn a_call_before_slow_work_is_no_call_to_save() {
         let now = Instant::now();
         let mut worker = OnDemand::new(pool.epoch);
         // Just enough reports come while nobody else waits.
-        for _ in 0..20 {
+        for _ in 0..pace::MANY_OVERLAPS {
             assert!(joins(&pool, &mut worker));
             leave(&pool, &mut worker, now);
         }
@@ -1946,7 +1950,7 @@ fn a_long_request_needs_one_call_at_most() {
     let now = Instant::now();
     let mut worker = OnDemand::new(pool.epoch);
     // One more than enough, for the long request.
-    for _ in 0..21 {
+    for _ in 0..=pace::MANY_OVERLAPS {
         assert!(joins(&pool, &mut worker));
         leave(&pool, &mut worker, now);
     }
@@ -1987,10 +1991,11 @@ fn connections_that_arrive_during_a_step_are_calls_to_save() {
         // The count starts here.
         assert!(joins(&pool, &mut worker));
         leave(&pool, &mut worker, now);
-        pool.call_cover(true);
         pool.serve_arrivals(&mut worker, long_turn(), &mut input());
         // The kernel can deliver a request after its connection.
         for client in &mut clients { assert_served(&pool, client); }
+        // The connections count when the worker comes back.
+        lack(&pool, 20);
         let end = pace::later(now, 10_000);
         assert!(joins(&pool, &mut worker));
         leave(&pool, &mut worker, end);
@@ -2016,8 +2021,10 @@ fn reports_that_come_during_a_step_are_calls_to_save() {
             clients.push(client);
         }
         let mut worker = OnDemand::new(pool.epoch);
-        for _ in 0..21 {
+        for step in 0..21 {
             assert!(matches!(pool.next_report(&mut worker), Ok(Some(_))));
+            // The count begins with the first report.
+            if step == 0 { lack(&pool, 20); }
             // The step was much longer than the time until the next report.
             worker.finish(Some(in_an_hour()));
         }

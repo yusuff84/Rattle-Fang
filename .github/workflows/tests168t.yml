@@ -1,4 +1,4 @@
-name: Tests of both parts with the higher threshold
+name: Tests of both parts with the corrected counts
 on:
   push:
     branches: [chore/425-sweep]
@@ -9,7 +9,7 @@ defaults:
   run:
     shell: bash
 env:
-  REVISION: 4fb848cc4e2fe666506a8b210089252d3e01683b
+  REVISION: 4bacaa0ce473122316c9fe785c330f0223d401a7
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -66,7 +66,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: 4fb848cc4e2fe666506a8b210089252d3e01683b
+          ref: 4bacaa0ce473122316c9fe785c330f0223d401a7
       - name: Prepare the profiler copy
         run: |
           python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
