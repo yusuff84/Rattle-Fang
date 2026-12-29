@@ -1138,7 +1138,7 @@ fn a_resting_worker_takes_reports_from_a_late_one() {
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     for cpus in 1..=3 {
-        let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
+        let mut pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
         pool.call_on_demand(cpus, 2);
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::always_busy(cpus)));
         let (mut late, mut worker) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
