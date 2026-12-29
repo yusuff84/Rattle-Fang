@@ -1777,26 +1777,37 @@ fn another_worker_serves_requests_while_one_waits_for_a_client() {
         assert!(sender.publish().unwrap());
         Ok(())
     }, &[]).unwrap();
+    router.add_pattern_with_completion(b"GET", b"/soon", 2, |_, _, mut sender| {
+        assert!(sender.set_status(Status::Ok));
+        assert!(sender.append(b"ok"));
+        assert!(sender.publish().unwrap());
+        Ok(())
+    }, &[]).unwrap();
     let router = router.build().unwrap();
-    // What the client sends at first and later. In the last two cases it does not read the response at first.
-    let cases: [(&[u8], &[u8]); 5] = [
-        (b"GET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n"),
-        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 2\r\n\r\na", b"b"),
+    // What the client sends at first and later, and whether it gets something before the worker waits.
+    let cases: [(&[u8], &[u8], bool); 6] = [
+        (b"GET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", false),
+        (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nContent-Length: 2\r\n\r\na", b"b", false),
         (b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na",
-            b"b\r\n0\r\n\r\n"),
-        (b"GET /large HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b""),
-        (b"GET /later HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b""),
+            b"b\r\n0\r\n\r\n", false),
+        // The client does not read these responses at first.
+        (b"GET /large HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true),
+        (b"GET /later HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n", b"", true),
+        // The worker that sends the first response goes on with the second request.
+        (b"GET /soon HTTP/1.1\r\nHost:x\r\n\r\nGET / HTTP/1.1\r\nHo", b"st:x\r\nConnection: close\r\n\r\n", true),
     ];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for (first, rest) in cases {
+    for (first, rest, has_answer) in cases {
         let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 2).unwrap();
         pool.enable_completion(CompletionConfig { extra_count: 1, initialized_bytes: 16512 + 2 * SIZE }).unwrap();
         on_demand(&mut pool);
+        // The first step of this one must not be a surprise.
+        expect_slow(&pool, b"/soon");
         with_two_workers(pool, &listener, |pool| {
             let mut client = dial(&listener, first);
             admit_next(pool, &listener);
             // A worker has taken the request or has sent a part of the response.
-            wait_until("the exchange", || if rest.is_empty() { readiness::has_bytes(&client) }
+            wait_until("the exchange", || if has_answer { readiness::has_bytes(&client) }
                 else { (0..2).all(|index| !waits(pool, index)) });
             assert_another_served(pool, &listener);
             client.write_all(rest).unwrap();
@@ -1872,10 +1883,14 @@ fn a_call_before_slow_work_is_no_call_to_save() {
 
 #[test]
 fn a_long_request_needs_one_call_at_most() {
+    use crate::{App, Response};
+    let mut app = App::new();
+    app.post(b"/", |_, _| Response::text("ok")).unwrap();
+    let router = app.into_router().unwrap();
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
+    let mut pool = Pool::new(1, Service::Compiled(&router), &config, &stop, 1).unwrap();
     pool.call_on_demand(1, 2);
     let now = Instant::now();
     let mut worker = OnDemand::new(pool.epoch);
@@ -2010,7 +2025,7 @@ fn workers_expect_slow_requests_after_a_surprise() {
         }
         // Serve a request that takes this long. Returns whether the worker expected a slow one, and its end.
         let serve = |path: &[u8], micros| {
-            let run = Exchange::new(&pool, true).begin(b"GET", path).unwrap();
+            let run = pool.crew(true).unwrap().begin(b"GET", path).unwrap();
             let (is_covered, end) = (run.is_covered, pace::later(run.start, micros));
             pool.learn(run, end);
             (is_covered, end)
@@ -2036,17 +2051,17 @@ fn requests_of_an_unknown_kind_may_be_slow_until_one_was_fast() {
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // With many CPUs nobody needs to know.
     pool.call_on_demand(4, 2);
-    assert!(pool.habits.is_none());
+    assert!(pool.crew(true).is_none());
     pool.call_on_demand(1, 2);
     // The worker measures a request that may be slow in every step.
     for (micros, is_timed) in [(10, false), (1_000, true), (9, false)] {
-        let run = Exchange::new(&pool, is_timed).begin(b"GET", b"/").unwrap();
+        let run = pool.crew(is_timed).unwrap().begin(b"GET", b"/").unwrap();
         assert!(run.is_covered);
         let end = pace::later(run.start, micros);
         pool.learn(run, end);
     }
-    assert!(Exchange::new(&pool, false).begin(b"GET", b"/").is_none());
-    assert!(!Exchange::new(&pool, true).begin(b"GET", b"/").unwrap().is_covered);
+    assert!(pool.crew(false).unwrap().begin(b"GET", b"/").is_none());
+    assert!(!pool.crew(true).unwrap().begin(b"GET", b"/").unwrap().is_covered);
 }
 
 #[test]
@@ -2059,7 +2074,7 @@ fn the_time_of_a_handler_starts_after_the_call_of_another_worker() {
     let (released, start) = thread::scope(|scope| {
         let watch = pool.watch.lock().unwrap();
         // This call has to wait for the lock.
-        let run = scope.spawn(|| Exchange::new(pool, true).begin(b"GET", b"/").unwrap().start);
+        let run = scope.spawn(|| pool.crew(true).unwrap().begin(b"GET", b"/").unwrap().start);
         thread::sleep(Duration::from_millis(1));
         let now = Instant::now();
         drop(watch);

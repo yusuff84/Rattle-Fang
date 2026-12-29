@@ -1,4 +1,4 @@
-name: Request path of all parts
+name: Request path of the second part
 
 on:
   push:
@@ -15,9 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: due, revision: cef973174e27f52433f513781b73bfafde0a7399 }
-          - { name: first, revision: de4bed2a42b90f1b9986ff6e4bca11126f67e99d }
-          - { name: second, revision: c42581747b6eadd440a5052c95894e5290324b95 }
+          - { name: second, revision: dee2c1a650c09d85dbc0f441649f75bda876b17a }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}
