@@ -41,9 +41,9 @@ const LOOK_NANOS: u64 = 1_000_000;
 /// The workers count the reports of this time that came during a step, and call on demand if there
 /// are enough. In advance each of them wakes another worker, and these are the calls to save.
 const COUNT_NANOS: u64 = 10_000_000;
-const MANY_OVERLAPS: u32 = 20;
-/// With one CPU they need more. While another program uses it for a moment, the only busy worker cannot take the
-/// next report. If the workers call in advance, another one wakes up for it and often gets the CPU at once.
+/// With one CPU they need many of these reports. While another program uses it for a moment, the only busy worker
+/// cannot take the next one. If the workers call in advance, another one wakes up for it and often gets the CPU at
+/// once.
 const MANY_ON_ONE_CPU: u32 = 100;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
@@ -171,8 +171,14 @@ fn work_nanos(system_cpus: usize) -> u64 {
     factor * WORK_NANOS
 }
 
-/// How many reports in one count are enough for calls on demand.
-pub(super) fn many_overlaps(cpus: usize) -> u32 { if cpus == 1 { MANY_ON_ONE_CPU } else { MANY_OVERLAPS } }
+/// How many reports in one count are enough for calls on demand. With several CPUs a resting worker looks for
+/// reports as often in this time, which needs more CPU time than fewer calls would save.
+pub(super) fn many_overlaps(cpus: usize) -> u32 {
+    if cpus == 1 { MANY_ON_ONE_CPU } else { (COUNT_NANOS / look_nanos(cpus)) as u32 }
+}
+
+/// How long a worker rests before it looks for reports.
+fn look_nanos(cpus: usize) -> u64 { LOOK_NANOS / cpus as u64 }
 
 /// How the workers of a pool call each other. The watch lock protects it.
 pub(super) struct Pace {
@@ -326,11 +332,8 @@ impl Pace {
         if !is_on_demand { return rest_in_advance(watchers); }
         self.round = self.round.wrapping_add(1);
         self.active = 0;
-        Rest::AtMost(Duration::from_nanos(self.look_nanos()))
+        Rest::AtMost(Duration::from_nanos(look_nanos(self.cpus)))
     }
-
-    /// How long a worker rests before it looks for reports.
-    fn look_nanos(&self) -> u64 { LOOK_NANOS / self.cpus as u64 }
 
     /// This time is over. `is_unwatched` tells whether nobody waits for reports. Returns whether the
     /// worker has to look for them, or can go on resting.
@@ -800,9 +803,9 @@ fn workers_call_on_demand_only_with_many_overlaps() {
     // The count starts again every ten milliseconds, and there have been few reports.
     assert_eq!(takes(&mut pace, &mut one, after(now, 10_000)), Need::Watcher);
     assert_eq!(comes_back(&mut pace, &mut one, after(now, 10_010)), WATCHERS);
-    // One CPU needs more of them. Calls that the workers have to make anyway do not count.
+    // Each number of CPUs needs its own number of them. Calls that the workers have to make anyway do not count.
     for (cpus, overlaps, covers, is_on_demand) in [(1, 99, 0, false), (1, 100, 0, true), (1, 100, 1, false),
-        (1, 101, 1, true), (2, 19, 0, false), (2, 20, 0, true), (3, 19, 0, false), (3, 20, 0, true)] {
+        (1, 101, 1, true), (2, 19, 0, false), (2, 20, 0, true), (3, 29, 0, false), (3, 30, 0, true)] {
         let (mut pace, mut one) = (Pace::new(cpus, 2).unwrap(), worker());
         // There is nothing to take from the count yet.
         pace.cover(true, false);
