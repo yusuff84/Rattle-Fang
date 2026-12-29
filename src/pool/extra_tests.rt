@@ -822,7 +822,10 @@ fn a_worker_does_not_look_for_new_connections_after_a_wait_and_a_short_step() {
     let stop = AtomicBool::new(false);
     let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
     listener.set_nonblocking(true).unwrap();
-    let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 100).unwrap();
+    // An unknown path keeps the connection open.
+    let routes: [crate::Route; 0] = [];
+    let middleware: [crate::Middleware; 0] = [];
+    let mut pool = Pool::new(2, Service::Exact(&routes, &middleware), &config, &stop, 100).unwrap();
     pool.call_on_demand(1, 2);
     pool.share(listener.clone()).unwrap();
     let pool = &pool;
