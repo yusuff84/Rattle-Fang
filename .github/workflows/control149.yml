@@ -17,16 +17,16 @@ jobs:
       max-parallel: 7
       matrix:
         controls:
-          - none works-longer never-fresh wait-is-work short-wait-counts longer-wait-needed
-          - timeless-worker-goes-on advance-goes-on yields-alone yields-early break-forgotten
+          - none works-longer never-fresh wait-is-work short-wait-counts longer-wait-needed turn-through-wait
+          - timeless-worker-goes-on advance-goes-on yields-alone yields-early break-forgotten busy-through-wait busy-since-wait
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: |
-          cp .github/side/control148.py "$RUNNER_TEMP/control.py"
-          git checkout --detach b6c812de59724f15764e8f91931f2f0c85d78d5a
+          cp .github/side/control149.py "$RUNNER_TEMP/control.py"
+          git checkout --detach b5bdb1b35543886976b79c965e0486e89522eed9
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:

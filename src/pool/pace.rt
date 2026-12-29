@@ -326,6 +326,9 @@ pub(super) trait Worker {
     fn go_on(&mut self);
     /// Whether this kind of worker needs the time at the end of every step.
     fn needs_time(&self) -> bool;
+    /// How long it has been busy since `start`. If this kind of worker knows when it has waited for a report,
+    /// only the time after that counts.
+    fn busy_for(&self, start: Instant, now: Instant) -> Duration;
     /// Whether the worker lets others run at the end of its turn if they are too many.
     fn needs_break(&self, now: Option<Instant>) -> bool;
     /// It has done so.
@@ -353,6 +356,7 @@ impl Worker for InAdvance {
     fn crew<'a, 'b>(&self, _pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { None }
     fn go_on(&mut self) {}
     fn needs_time(&self) -> bool { false }
+    fn busy_for(&self, start: Instant, now: Instant) -> Duration { now.duration_since(start) }
     fn needs_break(&self, _now: Option<Instant>) -> bool { true }
     fn end_break(&mut self, _now: Option<Instant>) {}
     fn finish(&mut self, _now: Option<Instant>) {}
@@ -469,6 +473,10 @@ impl Worker for OnDemand {
     fn crew<'a, 'b>(&self, pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { pool.crew(self.is_timed) }
     fn go_on(&mut self) { self.more = self.more.saturating_add(1); }
     fn needs_time(&self) -> bool { true }
+    fn busy_for(&self, start: Instant, now: Instant) -> Duration {
+        let since = nanos(start, self.epoch).max(self.resumed);
+        Duration::from_nanos(nanos(now, self.epoch).saturating_sub(since))
+    }
     fn needs_break(&self, now: Option<Instant>) -> bool {
         // Without a clock it does so after every turn.
         now.map_or(true, |now| nanos(now, self.epoch).saturating_sub(self.resumed) >= WORK_NANOS)
@@ -1186,6 +1194,25 @@ fn a_worker_needs_a_break_after_enough_work() {
         assert!(one.needs_break(at(1_350 + wait)));
         // A worker of the other kind lets others run after every turn. So does this one without a clock.
         assert!(one.needs_break(None) && InAdvance.needs_break(at(1_000)));
+    }
+}
+
+#[test]
+fn the_turn_of_a_worker_begins_again_after_a_wait() {
+    let epoch = Instant::now();
+    let at = |micros| later(epoch, micros);
+    // How long it waits for its next report, and how long its turn has lasted 30 microseconds after that.
+    for (wait, busy) in [(0, 80), (9, 89), (10, 30), (1_000, 30)] {
+        let mut one = OnDemand::new(epoch);
+        one.finish(Some(at(1_050)));
+        one.set_now(Some(at(1_050 + wait)));
+        one.begin();
+        let now = at(1_080 + wait);
+        assert_eq!((wait, one.busy_for(at(1_000), now)), (wait, Duration::from_micros(busy)));
+        // The turn can also have begun after the wait.
+        assert_eq!((wait, one.busy_for(at(1_070 + wait), now)), (wait, Duration::from_micros(10)));
+        // A worker of the other kind does not know that it has waited.
+        assert_eq!((wait, InAdvance.busy_for(at(1_000), now)), (wait, Duration::from_micros(80 + wait)));
     }
 }
 

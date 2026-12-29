@@ -32,7 +32,9 @@ ORDERS, BESIDES = "no_order_of_requests_hides", "a_worker_measures_no_handler_if
 CALL_TIME, START = "the_time_of_a_handler_starts_after", "the_time_before_the_start_of_a_worker"
 RESTED, REPORTED = "a_worker_that_has_rested_for_a_while", "a_step_begins_when_a_report_comes"
 TIRES, YIELDS = "a_worker_needs_a_break_after", "a_worker_lets_others_run_only_if"
+TURNS, LOOKS_LATER = "the_turn_of_a_worker_begins_again", "a_worker_does_not_look_for_new_connections"
 # What the mistakes change.
+BUSY = "        let since = nanos(start, self.epoch).max(self.resumed);\n"
 TIRED = ".saturating_sub(self.resumed) >= WORK_NANOS)"
 PAUSED = "        if self.began.saturating_sub(self.done) >= PAUSE_NANOS { self.resumed = self.began; }\n"
 FEW_CPUS = "if cpus > MAX_CPUS || workers < 2 { return None; }"
@@ -276,6 +278,9 @@ CONTROLS = {
     "advance-goes-on": (PACE, [("    fn needs_break(&self, _now: Option<Instant>) -> bool { true }\n", "    fn needs_break(&self, _now: Option<Instant>) -> bool { false }\n")], TIRES),
     "yields-alone": (POOL, [("if !worker.needs_break(now) || !self.is_crowded(spare) { return now; }", "if !worker.needs_break(now) || self.is_crowded(spare) && spare == usize::MAX { return now; }")], YIELDS),
     "yields-early": (POOL, [("if !worker.needs_break(now) || !self.is_crowded(spare) { return now; }", "if !self.is_crowded(spare) { return now; }")], YIELDS),
+    "turn-through-wait": (POOL, [("worker.busy_for(start, now)", "now.duration_since(start)")], LOOKS_LATER),
+    "busy-through-wait": (PACE, [(BUSY, BUSY.replace(".max(self.resumed)", ""))], TURNS),
+    "busy-since-wait": (PACE, [(BUSY, BUSY.replace("nanos(start, self.epoch).max(self.resumed)", "nanos(start, self.epoch).min(self.resumed).max(self.resumed)"))], TURNS),
     "break-forgotten": (POOL, [("        worker.end_break(now);\n", "")], YIELDS),
     # Each kind of worker decides by itself whether to call another one.
     "advance-never-calls": (PACE, [("{ watch.watchers == 0 && watch.call() }", "{ watch.watchers == usize::MAX && watch.call() }")], CLOSED),

@@ -817,6 +817,40 @@ fn a_worker_looks_for_new_connections_after_a_turn_with_followups() {
 }
 
 #[test]
+fn a_worker_does_not_look_for_new_connections_after_a_wait_and_a_short_step() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = Arc::new(TcpListener::bind("127.0.0.1:0").unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 100).unwrap();
+    pool.call_on_demand(1, 2);
+    pool.share(listener.clone()).unwrap();
+    let pool = &pool;
+    thread::scope(|scope| {
+        scope.spawn(|| pool.work(0));
+        let mut client = dial(&listener, b"");
+        let mut ask = || {
+            client.write_all(KEPT_REQUEST).unwrap();
+            let mut wire = vec![0; KEPT_RESPONSE.len()];
+            client.read_exact(&mut wire).unwrap();
+            assert_eq!(wire.as_slice(), KEPT_RESPONSE);
+            wait_until("the end of the step", || pool.watch.lock().unwrap().watchers == 1);
+        };
+        ask();
+        // Another program can take the CPU for a whole turn.
+        let has_not_looked = (0..20).any(|_| {
+            // This is much longer than a turn, but the worker waits for a report.
+            thread::sleep(Duration::from_millis(1));
+            ask();
+            // A look clears this. The request has set it, because the connection had been open.
+            pool.has_followups.load(Ordering::Relaxed)
+        });
+        pool.close();
+        assert!(has_not_looked);
+    });
+}
+
+#[test]
 fn a_report_without_a_connection_changes_nothing() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);

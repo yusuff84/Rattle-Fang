@@ -9,7 +9,7 @@ defaults:
   run:
     shell: bash
 env:
-  REVISION: b6c812de59724f15764e8f91931f2f0c85d78d5a
+  REVISION: b5bdb1b35543886976b79c965e0486e89522eed9
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -66,7 +66,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: b6c812de59724f15764e8f91931f2f0c85d78d5a
+          ref: b5bdb1b35543886976b79c965e0486e89522eed9
       - name: Prepare the profiler copy
         run: |
           python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
