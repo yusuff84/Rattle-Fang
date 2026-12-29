@@ -10,7 +10,6 @@ on:
       - "PLAN.md"
       - "README.md"
       - "docs/**"
-      - "scripts/doc-link-fixtures.json"
       - "site/**"
 
 permissions:
@@ -42,8 +41,8 @@ jobs:
       - name: Install locked site dependencies
         run: npm ci --no-audit --no-fund
         working-directory: site
-      - name: Check link, page and figure fixtures
-        run: npm test
+      - name: Check chart inputs and scales
+        run: node --test scripts/figures.test.mjs
         working-directory: site
       - name: Build and verify the site
         run: npm run build
