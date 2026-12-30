@@ -1102,6 +1102,10 @@ LOGICAL_COUNTERS = {
         ("    let mut chunks = protocol::Chunks::new(config.request_body_limit);",
          "    let mut chunks = protocol::Chunks::new(config.request_body_limit);\n"
          "    let mut logical_growth = crate::profile_meter::ChunkGrowth::new();"),
+        ("                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);",
+         "                let before = request.body.len();\n"
+         "                request.body.extend_from_bytes(&input.bytes[input.next..input.next + count]);\n"
+         "                logical_growth.observe(before, request.body.len());"),
         ("            match chunks.push(byte, &mut request.body, config.request_body_limit) {",
          "            let before = request.body.len();\n"
          "            let decision = chunks.push(byte, &mut request.body, config.request_body_limit);\n"
@@ -1385,11 +1389,11 @@ pub fn print_core_profile() {
                             "        fang::print_core_profile();\n"
                             "        return result;\n"
                             "    }\n    let result = thread::scope(|scope| {")
-    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })\n}\n",
+    tls.write_text(replace_once(tls_text, "        b.join().unwrap()\n    })?;\n",
                                 "        b.join().unwrap()\n    });\n"
                                 "    drop(router);\n    drop(server);\n"
                                 "    fang::print_core_profile();\n"
-                                "    result\n}\n"))
+                                "    result?;\n"))
 
 
 
