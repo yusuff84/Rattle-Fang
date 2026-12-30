@@ -30,9 +30,10 @@ MAX_FUNCTIONS, MAX_CALLS = 2_000, 20_000
 UNAVAILABLE = {"frame": None, "size": None, "unlisted": None, "call_sites": None}
 # The address, the bytes if there are any, and the instruction.
 INSTRUCTION = re.compile(r"^( *([0-9a-f]+):\t)(?:([0-9a-f ]+)\t)?(.*)", re.MULTILINE)
-# Changes of the stack pointer that the parser of version 1 cannot count: a size in a register, the end of a loop that
-# reserves page by page, an alignment, and a negative constant.
-UNCOUNTED = re.compile(r"(?:(?:sub|cmp)q?\s+%\w+|andq?\s+\S+|(?:add|sub)q?\s+\$0xf{8}[0-9a-f]{8}),\s*%rsp\b")
+# The parser of version 1 counts a constant reservation, but only in the prologue. It cannot count a size in a register
+# or a negative constant. A later `push` is no evidence, because data between functions can look like one.
+CONSTANT = re.compile(r"(?:subq?\s+\$0x[0-9a-f]+|leaq?\s+-0x[0-9a-f]+\(%rsp\)),\s*%rsp\b")
+UNCOUNTED = re.compile(r"(?:subq?\s+%\w+|(?:add|sub)q?\s+\$0xf{8}[0-9a-f]{8}),\s*%rsp\b")
 
 
 def parse_code(text):
@@ -40,9 +41,10 @@ def parse_code(text):
 
     The size ends after the last listed instruction, so it includes listed padding or data before the next function.
     `unlisted` is the part of the size without a listed instruction. Without the bytes of the last instruction, both are
-    unavailable. A frame is unavailable if no instruction is listed or the prologue has an uncounted reservation."""
+    unavailable. A frame is unavailable if no instruction is listed, if a reservation cannot be counted, or if the
+    prologue reserves nothing and a later instruction does."""
     frames, _, sites = hot_path.parse_code(INSTRUCTION.sub(r"\1\4", text))
-    sizes, listed, uncounted = {}, {}, set()
+    sizes, listed, uncounted, late = {}, {}, set(), set()
     current, start, prologue = None, 0, 0
     for line in text.splitlines():
         if header := re.match(r"([0-9a-f]+) <(.+)>:$", line):
@@ -50,17 +52,21 @@ def parse_code(text):
             listed[current] = 0
             sizes.pop(current, None)
             uncounted.discard(current)
+            late.discard(current)
         elif current is not None and (code := INSTRUCTION.match(line)):
             length = len((code.group(3) or "").split())
             listed[current] += length
             sizes[current] = int(code.group(2), 16) + length - start if length else None
             if code.group(4).startswith("call"):
                 prologue = 0
-            if prologue > 0 and UNCOUNTED.match(code.group(4)):
+            if UNCOUNTED.match(code.group(4)):
                 uncounted.add(current)
+            elif prologue <= 0 and CONSTANT.match(code.group(4)):
+                late.add(current)
             prologue -= 1
     if not any(listed.values()):
         raise ValueError("no instruction bytes in the disassembly")
+    uncounted.update(function for function in late if frames[function] == hot_path.RETURN_ADDRESS)
     return {function: {"frame": frame if function in sizes and function not in uncounted else None,
                        "size": (size := sizes.get(function)), "unlisted": None if size is None else size - listed[function],
                        "call_sites": sites.get(function, 0)} for function, frame in frames.items()}

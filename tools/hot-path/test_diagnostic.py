@@ -93,15 +93,26 @@ class Code(unittest.TestCase):
         found = diagnostic.build({"json": [one(frames=("work", "unknown"))] * 3}, CODE, INPUTS)
         self.assertEqual(found["functions"]["unknown"], dict.fromkeys(("frame", "size", "unlisted", "call_sites")))
 
+    def frame(self, *instructions):
+        return diagnostic.parse_code(disassembly((0x1000, "f", [(4, one) for one in instructions])))["f"]["frame"]
+
     def test_a_reservation_that_the_parser_cannot_count_has_no_frame(self):
-        for instruction in ("sub    %rax,%rsp", "subq   %rax,%rsp", "cmp    %r11,%rsp", "and    $0xffffffffffffffe0,%rsp",
-                            "add    $0xffffffffffffff80,%rsp", "sub    $0xffffffffffffff80,%rsp"):
-            for before, frame in (([], None), ([(5, "call   1000 <f>")], 8), ([(1, "nop")] * 39, None), ([(1, "nop")] * 40, 8)):
-                with self.subTest(instruction, before=len(before)):
-                    code = diagnostic.parse_code(disassembly((0x1000, "f", [*before, (4, instruction), (1, "ret")])))
-                    self.assertEqual(code["f"]["frame"], frame)
-        for instruction in ("add    $0x80,%rsp", "mov    %rsp,%rbp", "sub    %rax,%rcx", "cmp    %rsp,%rax"):
-            self.assertEqual(diagnostic.parse_code(disassembly((0x1000, "f", [(4, instruction)])))["f"]["frame"], 8)
+        for instruction in ("sub    %rax,%rsp", "subq   %rax,%rsp", "add    $0xffffffffffffff80,%rsp", "sub    $0xffffffffffffff80,%rsp"):
+            for before in ([], ["push   %rbp", "call   1000 <f>"]):
+                self.assertIsNone(self.frame(*before, instruction))
+        # The check of the stack limit, the release of a frame and an alignment do not reserve a countable size.
+        for instruction in ("cmp    %r15,%rsp", "add    $0x80,%rsp", "mov    %rsp,%rbp", "sub    %rax,%rcx",
+                            "and    $0xffffffffffffffc0,%rsp"):
+            self.assertEqual(self.frame(instruction), 8)
+
+    def test_a_reservation_only_after_the_prologue_has_no_frame(self):
+        for instruction in ("lea    -0x58(%rsp),%rsp", "sub    $0x58,%rsp"):
+            self.assertEqual(self.frame(*["nop"] * 39, instruction), 96)
+            self.assertIsNone(self.frame(*["nop"] * 40, instruction))
+            self.assertIsNone(self.frame("call   1000 <f>", instruction))
+            # A branch that reserves again does not hide the frame of the prologue.
+            self.assertEqual(self.frame(instruction, "call   1000 <f>", instruction), 96)
+        self.assertEqual(self.frame("ret", *["nop"] * 40, "push   $0x76fffff8"), 8)
 
 
 class Selection(unittest.TestCase):
