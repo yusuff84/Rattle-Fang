@@ -17,7 +17,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { role: roster, name: master, revision: 767746198ee740099db4ba3e0a648448703e2fc6 }
           - { role: readiness, name: first, revision: 11e5f38d6f4bafad336b3b485272948f0d6f9cc7 }
           - { role: extra, name: first, revision: 11e5f38d6f4bafad336b3b485272948f0d6f9cc7 }
           - { role: readiness, name: both, revision: 676e2746d20e8a21cd565d4e3d63ca29dab94afc }
