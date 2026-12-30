@@ -1,4 +1,4 @@
-name: Request path of accepts by the workers on one CPU
+name: Request path of all three steps on the current master
 
 on:
   push:
@@ -15,7 +15,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: simple, revision: fd9f77260568fcb8a0c3b69c5068a935947586fd }
+          - { name: due, revision: 5e872945104dad36f5a270cacca264d7e940f57e }
+          - { name: first, revision: d3df9245d82e430d84f708d337bbe608b1159804 }
+          - { name: both, revision: 4aeb6f81521e707e7338a5e3994a697711083a68 }
     timeout-minutes: 60
     env:
       REVISION: ${{ matrix.revision }}

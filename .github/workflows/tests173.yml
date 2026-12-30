@@ -1,4 +1,4 @@
-name: Tests of accepts by the workers on one CPU
+name: Tests of both steps on the current master
 on:
   push:
     branches: [chore/425-sweep]
@@ -8,16 +8,19 @@ permissions:
 defaults:
   run:
     shell: bash
-env:
-  REVISION: fd9f77260568fcb8a0c3b69c5068a935947586fd
 jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      REVISION: ${{ matrix.head.sha }}
     strategy:
       fail-fast: false
       matrix:
         cpus: ['0-3', '0-2', '0,1', '0']
+        head:
+          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
+          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -61,12 +64,20 @@ jobs:
   sources:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      REVISION: ${{ matrix.head.sha }}
+    strategy:
+      fail-fast: false
+      matrix:
+        head:
+          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
+          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
           fetch-depth: 0
-          ref: fd9f77260568fcb8a0c3b69c5068a935947586fd
+          ref: ${{ matrix.head.sha }}
       - name: Prepare the profiler copy
         run: |
           python3 -I -m unittest discover -s tools/fang-prof -p 'test_fang_prof.py' 2>&1 | tail -5
@@ -76,4 +87,4 @@ jobs:
         run: |
           python3 -I -m unittest discover -s tools/api -p 'test_*.py' 2>&1 | tail -4
           python3 -I tools/api/public_api.py --repository "$GITHUB_WORKSPACE" \
-            --base fe1bd270fb23e78bffb7f790166a90774fb010d8 --head "$REVISION" --output "$RUNNER_TEMP/api"
+            --base 126308d7c322d8dafa9ca126c0931a82934cb4f5 --head "$REVISION" --output "$RUNNER_TEMP/api"

@@ -1,4 +1,4 @@
-name: Consumer checks of accepts by the workers on one CPU
+name: Consumer servers with both steps on the current master
 on:
   push:
     branches: [chore/425-sweep]
@@ -8,16 +8,19 @@ permissions:
 defaults:
   run:
     shell: bash
-env:
-  REVISION: fd9f77260568fcb8a0c3b69c5068a935947586fd
 jobs:
   consumer:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      REVISION: ${{ matrix.head.sha }}
     strategy:
       fail-fast: false
       matrix:
         cpus: ['0-3', '0-2', '0,1', '0']
+        head:
+          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
+          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
