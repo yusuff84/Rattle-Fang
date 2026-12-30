@@ -26,6 +26,10 @@ PHASE_MESSAGES = 65536
 REPORT_LIMIT = 16 * 2**20  # The largest matched report holds about 202,000 latencies in about 2 MiB.
 EXCERPT_LIMIT = 4096
 INDEX = "progress.jsonl"
+OVERFLOW_SESSIONS = 1024  # The client probes the session limit only with this count,
+SLOW_READER_SESSIONS = 64  # and the slow reader only with this one.
+SLOW_READER_FRAMES = 64
+SLOW_READER_OUTCOMES = ("all_frames_sent", "client_write_timeout", "transport_closed_or_error")
 
 
 def phase_operations(sessions):
@@ -119,40 +123,108 @@ def decode(raw):
         raise ValueError("JSON is nested too deeply") from None
 
 
+def nearest_rank(ordered, share):
+    return ordered[math.ceil(len(ordered) * share) - 1] if ordered else 0
+
+
+def check_measurements(phase):
+    """Check what the client derived from the raw values of a phase. Return whether it observed the phase to its end.
+
+    The client derives nothing when it cannot read a process or when CPU ticks decrease. Its CPU status is empty then."""
+    status = phase["CPUStatus"]
+    fractions = [phase[key] for key in ("ServerCPUFraction", "ClientCPUFraction", "ClientNearBudget")]
+    if not status:
+        derived = ("RPS", "P50NS", "P95NS", "P99NS", "ServerCPUSeconds", "ClientCPUSeconds")
+        if any(phase[key] for key in derived) or fractions != [None] * 3:
+            raise ValueError("has derived values without a CPU status")
+        return False
+    if phase["WallSeconds"] <= 0 or phase["RPS"] != phase["Success"] / phase["WallSeconds"]:
+        raise ValueError("has a rate that does not follow from its operations and time")
+    ordered = sorted(phase["LatencyNS"] or [])
+    if [phase["P50NS"], phase["P95NS"], phase["P99NS"]] != [nearest_rank(ordered, share) for share in (0.50, 0.95, 0.99)]:
+        raise ValueError("has percentiles that do not follow from its latencies")
+    if any(phase[name + "After"]["Ticks"] < phase[name + "Before"]["Ticks"] for name in ("Server", "Client")):
+        raise ValueError("has decreasing CPU ticks")
+    if status == "measured":
+        server, client, near = fractions
+        if None in fractions or max(server, client) > 1.1 or near != (client >= 0.9):
+            raise ValueError("has inconsistent CPU fractions")
+    elif status not in ("insufficient_window", "implausible_tick_window") or fractions != [None] * 3:
+        raise ValueError("has an inconsistent CPU status")
+    return True
+
+
 def check_phases(phases, sessions):
-    """Check the operation counts, and return whether the client completed all phases.
+    """Check each phase against its raw values. Return how many phases the client completed.
 
     The client stops at its first incomplete phase, so only the last one can be incomplete. Each error costs at least
     one expected operation. A failed process observation can leave a phase without either."""
     operations = list(phase_operations(sessions).items())
     if len(phases) > len(operations):
         raise ValueError("report has too many phases")
-    complete = True
-    for phase, (name, expected) in zip(phases, operations):
+    completed = 0
+    for position, (phase, (name, expected)) in enumerate(zip(phases, operations)):
         check_shape(phase, PHASE, f"report phase {name}")
-        if not complete:
+        if completed != position:
             raise ValueError(f"report continues with {name} after an incomplete phase")
         if (phase["Name"], phase["Expected"]) != (name, expected):
             raise ValueError(f"report does not have the expected {name} phase")
         errors = len(phase["Errors"] or [])
         if phase["Success"] != len(phase["LatencyNS"] or []) or phase["Success"] + errors > expected:
             raise ValueError(f"report phase {name} has inconsistent operation counts")
-        complete = phase["Success"] == expected
-    return complete and len(phases) == len(operations)
+        try:
+            observed = check_measurements(phase)
+        except ValueError as error:
+            raise ValueError(f"report phase {name} {error}") from None
+        completed += observed and phase["Success"] == expected
+    return completed
+
+
+def check_probes(report, sessions, completed):
+    """Check the probes around the phases: the client stops at the first one that fails, and later ones stay unset."""
+    phases = len(report["Phases"] or [])
+    if (report["OversizeCloseCode"], report["OversizeResult"]) not in ((0, ""), (0, "abrupt"), (1009, "1009")):
+        raise ValueError("report has an inconsistent oversize result")
+    passed = [report["OriginStatus"] == 403, report["MaximumEcho"], report["OversizeResult"] != "",
+              report["ReadyServer"]["Affinity"] != "", report["ReadyClient"]["Affinity"] != ""]
+    if passed != sorted(passed, reverse=True) or all(passed) != (phases > 0):
+        raise ValueError("report does not stop at its first failed probe")
+
+    probed = sessions == OVERFLOW_SESSIONS and completed > 0
+    refused = report["OverflowStatus"] == 503
+    if report["OverflowStatus"] and not probed or probed and refused != (phases > 1):
+        raise ValueError("report has an overflow status that does not match its phases")
+    if 0 < phases == completed < len(phase_operations(sessions)) and not (probed and phases == 1):
+        raise ValueError("report stops after a complete phase")
+
+    frames, outcome = report["SlowReaderFrames"], report["SlowReaderOutcome"]
+    if not outcome:
+        consistent = frames == report["SlowReaderHTTPNS"] == 0
+    else:
+        consistent = (outcome in SLOW_READER_OUTCOMES and frames <= SLOW_READER_FRAMES and report["SlowReaderHTTPNS"] > 0
+                      and (frames == SLOW_READER_FRAMES) == (outcome == "all_frames_sent"))
+    due = sessions == SLOW_READER_SESSIONS and completed == len(phase_operations(sessions))
+    if not consistent or outcome and not due or due and report["ShutdownObserved"] and not outcome:
+        raise ValueError("report has an inconsistent slow-reader result")
 
 
 def check_report(report, sessions):
-    """Raise ValueError unless the client can produce this report for `sessions` sessions."""
+    """Raise ValueError unless the report for `sessions` sessions is consistent with its own raw values.
+
+    README.md lists the fields that this does not establish."""
     check_shape(report, REPORT, "report")
     if report["Sessions"] != sessions:
         raise ValueError("report has a different session count")
     completed = check_phases(report["Phases"] or [], sessions)
+    check_probes(report, sessions, completed)
     observed = report["ShutdownObserved"]
-    if observed and not completed:
+    if observed and completed != len(phase_operations(sessions)):
         raise ValueError("report observed shutdown before all phases were complete")
     ended = report["ShutdownGoingAway"] + report["ShutdownAbrupt"] + report["ShutdownInvalid"]
     if ended != (sessions if observed else 0):
         raise ValueError("report does not count each observed shutdown once")
+    if (report["ShutdownSeconds"] > 0) != observed:
+        raise ValueError("report has a shutdown time that does not match its observation")
     passed = observed and report["ShutdownInvalid"] == 0
     if report["Status"] != ("passed" if passed else "failed") or passed == bool(report["Error"]):
         raise ValueError("report status does not match its outcome")
@@ -412,20 +484,6 @@ def read_sample(output, entry):
     return raw
 
 
-def replay_sample(name, raw, identity, directory):
-    """Return the row of a saved sample. Remove a report that an interruption left beside its saved copy."""
-    try:
-        row = parse_sample(raw, identity)
-        report = directory / "report.json"
-        if "Metrics" in row and report.exists():
-            if parse_report(report.read_bytes(), identity["Sessions"]) != row["Metrics"]:
-                raise ValueError("report.json differs from the saved report")
-            report.unlink()
-    except ValueError as error:
-        raise ValueError(f"{name}: {error}") from error
-    return row
-
-
 def summary_row(row):
     """Return the row without its per-operation arrays, which the summary does not need."""
     if "Metrics" not in row:
@@ -435,13 +493,30 @@ def summary_row(row):
     return {**row, "Metrics": {**row["Metrics"], "Phases": phases}}
 
 
+def replay_sample(name, raw, identity, directory):
+    """Return the summary row of a saved sample, and the report that an interruption left beside its saved copy, if any.
+
+    This changes nothing."""
+    report = directory / "report.json"
+    try:
+        row = parse_sample(raw, identity)
+        if "Metrics" not in row or not report.exists():
+            return summary_row(row), None
+        if parse_report(report.read_bytes(), identity["Sessions"]) != row["Metrics"]:
+            raise ValueError("report.json differs from the saved report")
+    except ValueError as error:
+        raise ValueError(f"{name}: {error}") from error
+    return summary_row(row), report
+
+
 def resume_series(output, metadata, schedule):
     """Return the index entries and summary rows of an interrupted series, and clear its unfinished sample.
 
-    The index only names and identifies the saved samples. Every row comes from its verified file."""
+    The index only names and identifies the saved samples. Every row comes from its verified file. All saved samples
+    are checked before the first change, so a mismatch leaves the series as it was."""
     path = output / INDEX
-    raw = path.read_bytes()
-    complete = raw[:raw.rfind(b"\n") + 1]
+    index = path.read_bytes()
+    complete = index[:index.rfind(b"\n") + 1]
     if not complete:
         raise ValueError("the interrupted series has no complete index entry")
     header, *entries = map(decode, complete.splitlines())
@@ -452,22 +527,35 @@ def resume_series(output, metadata, schedule):
     names = list(schedule)
     if [entry["Sample"] for entry in entries] != names[:len(entries)]:
         raise ValueError("the interrupted series has a different sample order")
-    rows = [summary_row(replay_sample(name, read_sample(output, entry), schedule[name], output / name))
-            for name, entry in zip(names, entries)]
-    if len(complete) != len(raw):
-        os.truncate(path, len(complete))
-    if len(entries) < len(names):
-        name = names[len(entries)]
+    replayed = [replay_sample(name, read_sample(output, entry), schedule[name], output / name)
+                for name, entry in zip(names, entries)]
+    recovered = unfinished = None
+    for name in names[len(entries):]:
         directory = output / name
+        if not directory.exists():
+            continue
+        if name != names[len(entries)]:
+            raise ValueError(f"{name}: the interrupted series cannot have reached this sample")
         if (directory / "sample.json").exists():
             # The interruption came between the saved sample and its index entry.
             raw = (directory / "sample.json").read_bytes()
-            rows.append(summary_row(replay_sample(name, raw, schedule[name], directory)))
-            entries.append(index_entry(name, raw))
-            append_index(output, entries[-1])
-        elif directory.exists():
-            shutil.rmtree(directory)
-    return entries, rows
+            replayed.append(replay_sample(name, raw, schedule[name], directory))
+            recovered = index_entry(name, raw)
+        else:
+            unfinished = directory
+
+    # Everything is checked. After an interruption of any step below, the series can be resumed again.
+    for _, report in replayed:
+        if report:
+            report.unlink()
+    if len(complete) != len(index):
+        os.truncate(path, len(complete))
+    if recovered:
+        append_index(output, recovered)
+        entries.append(recovered)
+    if unfinished:
+        shutil.rmtree(unfinished)
+    return entries, [row for row, _ in replayed]
 
 
 def run_series(output, metadata, schedule, execute, resume=False):

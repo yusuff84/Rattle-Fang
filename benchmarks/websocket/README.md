@@ -28,7 +28,13 @@ Artifacts contain exact binary hashes, dependency lock provenance, runner detail
 
 ## Samples, failures and interrupted runs
 
-Each sample is independent: a failed one is recorded and the series continues. The runner reads the client's report once and accepts only its exact fields and types, up to 16 MiB. The operation counts, the phase order and the close counts must be possible for the client: it stops at its first incomplete phase, and it observes shutdown only after all phases are complete.
+Each sample is independent: a failed one is recorded and the series continues. The runner reads the client's report once and accepts only its exact fields and types, up to 16 MiB. It then checks that the report agrees with itself:
+
+- **Phases:** the order, the expected operations and the counts match, and only the last phase can be incomplete. The rate and the nearest-rank P50, P95 and P99 are computed again from the recorded operations, time and latencies.
+- **Probes:** a measured phase requires HTTP 403 for the wrong origin, the echo of the maximum frame, the rejection of the oversized frame and readable processes. The phases after the upgrade require HTTP 503 for session 1025, in runs with 1024 sessions. An observed shutdown requires the slow-reader result, in runs with 64 sessions. A probe that the client did not reach has no result.
+- **Shutdown:** it is observed only after all phases are complete, and each session counts exactly once.
+
+This does not establish that the values were measured. The report keeps no raw evidence for the probe results, the wall times, the latencies, the memory and thread values or the error text, so the runner takes them as recorded. It does not compute the CPU seconds and fractions again from the ticks. It only checks that ticks do not decrease and that the CPU status, the two fractions and the near-budget flag agree.
 
 | File | Content |
 | --- | --- |
@@ -53,9 +59,10 @@ A sample is finished in this order: the runner writes `sample.json` under a temp
 To continue, repeat the command with `--resume`:
 
 - The metadata must be equal: commit, CPU model, CPU placement, clock ticks, listener queue, kernel, runner image, tool versions, dependency locks and binary digests. This detects a changed setup, but it does not prove that the host is the same machine or has the same load. Resume only on the same host.
-- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must be the scheduled sample, have a report that the client can produce, and have an outcome that follows from it. The summary uses these files, not the index.
-- A `report.json` that is still beside its saved copy is removed if both are equal.
-- The sample that was not saved is discarded and runs again. Any other mismatch stops the command and changes no result.
+- Each indexed file must match its size and SHA-256. A sample that was saved but not indexed has no recorded digest. Both kinds must be the scheduled sample, have a report that passes the checks above, and have an outcome that follows from it. The summary uses these files, not the index.
+- A `report.json` that is still beside its saved copy must be equal to it. No sample after the first one without an index entry can have a directory.
+- Any mismatch stops the command. All of these checks come before the first change, so the directory stays as it was.
+- Then the command removes the equal `report.json` files, cuts an incomplete last index line, and adds the missing index entry. A sample that was not saved is discarded and runs again. If this is interrupted, `--resume` can be repeated.
 - `metadata.replayed_samples` and the summary show how many samples were not run by the last command.
 
 The checks find accidental damage and mixed runs. They do not authenticate the files. The hosted workflow does not resume; its artifact keeps the saved samples of a stopped run.

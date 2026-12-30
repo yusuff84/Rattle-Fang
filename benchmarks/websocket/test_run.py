@@ -40,15 +40,26 @@ def make_process(cpu=0):
     return {"Ticks": 1, "RSS": 2**20, "PeakRSS": 2**21, "Threads": 3, "Affinity": str(cpu)}
 
 
-def make_phase(name, expected):
+def make_phase(name, expected, success=None, errors=None):
+    """A phase that the client observed to its end. Every operation took 100 ns."""
     process = make_process()
+    success = expected if success is None else success
+    latency = 100 if success else 0
     return {
-        "Name": name, "Expected": expected, "Success": expected, "WallSeconds": 1, "RPS": 2.5,
-        "P50NS": 100, "P95NS": 100, "P99NS": 100, "LatencyNS": [100] * expected or None, "Errors": None,
+        "Name": name, "Expected": expected, "Success": success, "WallSeconds": 0.5, "RPS": success * 2,
+        "P50NS": latency, "P95NS": latency, "P99NS": latency, "LatencyNS": [100] * success or None, "Errors": errors,
         "ServerBefore": process, "ServerAfter": process, "ClientBefore": process, "ClientAfter": process,
         "ServerCPUSeconds": 0.5, "ClientCPUSeconds": 0.25, "CPUStatus": "measured",
         "ServerCPUFraction": 0.5, "ClientCPUFraction": 0.25, "ClientNearBudget": False,
     }
+
+
+UNOBSERVED = {"RPS": 0, "P50NS": 0, "P95NS": 0, "P99NS": 0, "ServerCPUSeconds": 0, "ClientCPUSeconds": 0,
+              "CPUStatus": "", "ServerCPUFraction": None, "ClientCPUFraction": None, "ClientNearBudget": None}
+NOT_READ = {"Ticks": 0, "RSS": 0, "PeakRSS": 0, "Threads": 0, "Affinity": ""}
+NO_PROBES = {"OriginStatus": 0, "MaximumEcho": False, "OversizeCloseCode": 0, "OversizeResult": "",
+             "ReadyServer": NOT_READ, "ReadyClient": NOT_READ}
+NO_SLOW_READER = {"SlowReaderFrames": 0, "SlowReaderOutcome": "", "SlowReaderHTTPNS": 0}
 
 
 def make_report(cpu=0, abrupt=0, invalid=0):
@@ -58,17 +69,27 @@ def make_report(cpu=0, abrupt=0, invalid=0):
         "Sessions": SESSIONS, "ReadyServer": make_process(cpu), "ReadyClient": make_process(cpu),
         "Phases": [make_phase(*phase) for phase in run.phase_operations(SESSIONS).items()],
         "OriginStatus": 403, "MaximumEcho": True, "OversizeCloseCode": 1009, "OversizeResult": "1009",
-        "OverflowStatus": 0, "ShutdownObserved": True, "ShutdownGoingAway": SESSIONS - abrupt - invalid,
+        "OverflowStatus": 503 if SESSIONS == 1024 else 0, "ShutdownObserved": True, "ShutdownGoingAway": SESSIONS - abrupt - invalid,
         "ShutdownAbrupt": abrupt, "ShutdownInvalid": invalid, "ShutdownSeconds": 0.1,
-        "SlowReaderFrames": 1, "SlowReaderOutcome": "client_write_timeout", "SlowReaderHTTPNS": 5,
+        **({"SlowReaderFrames": 1, "SlowReaderOutcome": "client_write_timeout", "SlowReaderHTTPNS": 5}
+           if SESSIONS == 64 else NO_SLOW_READER),
     }
 
 
 def stopped_report(phases, error="failed"):
-    """The report of a client that stopped before shutdown, after the given number of phases."""
+    """The report of a client that stopped before shutdown, after the given number of phases.
+
+    Without a phase, the first probe failed. A last phase before the final one has no process observation at its end."""
     report = make_report()
-    return {**report, "Status": "failed", "Error": error, "Phases": report["Phases"][:phases] or None,
-            "ShutdownObserved": False, "ShutdownGoingAway": 0, "ShutdownSeconds": 0}
+    report = {**report, "Status": "failed", "Error": error, "Phases": report["Phases"][:phases] or None,
+              "ShutdownObserved": False, "ShutdownGoingAway": 0, "ShutdownSeconds": 0}
+    if not phases:
+        report.update(NO_PROBES)
+    if phases < len(run.phase_operations(SESSIONS)):
+        report.update(NO_SLOW_READER)
+        if phases:
+            report = with_phase(report, phases - 1, **UNOBSERVED)
+    return report
 
 
 def with_phase(report, position, **fields):
@@ -117,23 +138,84 @@ class ReportTest(SmallPhases):
         cases = {
             "passed": make_report(), "disconnects": make_report(abrupt=4), "failed shutdown": make_report(invalid=4),
             "before the first phase": stopped_report(0),
-            "some upgrades failed": with_phase(stopped_report(1), 0, Success=62, LatencyNS=[1] * 62, Errors=[refused] * 2),
-            "all upgrades failed": with_phase(stopped_report(1), 0, Success=0, LatencyNS=[], Errors=[refused] * SESSIONS),
-            "overflow not refused": stopped_report(1),
+            "wrong origin refused with another status": {**stopped_report(0), "OriginStatus": 500},
+            "maximum frame not echoed": {**stopped_report(0), "OriginStatus": 403},
+            "server not readable before the phases": {**stopped_report(0), "OriginStatus": 403, "MaximumEcho": True,
+                                                      "OversizeResult": "abrupt"},
+            "oversized frame ended abruptly": {**make_report(), "OversizeCloseCode": 0, "OversizeResult": "abrupt"},
+            "all slow frames sent": {**make_report(), "SlowReaderFrames": 64, "SlowReaderOutcome": "all_frames_sent"},
+            "slow reader not admitted": {**stopped_report(6), **NO_SLOW_READER},
+            "some upgrades failed": with_phase(stopped_report(1), 0, **make_phase("upgrade", SESSIONS, 62, [refused] * 2)),
+            "all upgrades failed": with_phase(stopped_report(1), 0, **make_phase("upgrade", SESSIONS, 0, [refused] * SESSIONS)),
+            "short CPU window": with_phase(make_report(), 0, CPUStatus="insufficient_window", ServerCPUFraction=None,
+                                           ClientCPUFraction=None, ClientNearBudget=None),
+            "client near its budget": with_phase(make_report(), 0, ClientCPUFraction=0.9, ClientNearBudget=True),
             "process not readable before the phase": with_phase(stopped_report(3), 2, Success=0, LatencyNS=None),
             "process not readable after the phase": stopped_report(3),
-            "one session stopped early": with_phase(stopped_report(4), 3, Success=0, LatencyNS=[], Errors=[refused]),
+            "one session stopped early": with_phase(stopped_report(4), 3, **make_phase("text", 2, 0, [refused])),
             "slow reader blocked HTTP": stopped_report(6),
         }
         for name, report in cases.items():
             with self.subTest(name):
                 self.assertEqual(run.parse_report(json.dumps(report).encode(), SESSIONS), report)
 
+    def test_accepts_the_overflow_probe(self):
+        with patch(f"{__name__}.SESSIONS", 1024):
+            admitted = {**with_phase(stopped_report(1), 0, **make_phase("upgrade", 1024)), "OverflowStatus": 101}
+            for report in (make_report(), admitted):
+                self.assertEqual(run.parse_report(json.dumps(report).encode(), 1024), report)
+            for report in ({**make_report(), "OverflowStatus": 0}, {**admitted, "OverflowStatus": 503}):
+                with self.assertRaisesRegex(ValueError, "overflow status"):
+                    run.parse_report(json.dumps(report).encode(), 1024)
+
+    def test_recomputes_the_latency_aggregates(self):
+        # Nearest rank of 64 values: positions 32, 61 and 64.
+        exact = {"LatencyNS": list(range(64, 0, -1)), "P50NS": 32, "P95NS": 61, "P99NS": 64}
+        run.check_report(with_phase(make_report(), 0, **exact), SESSIONS)
+        changes = [{key: exact[key] + step} for key in ("P50NS", "P95NS", "P99NS") for step in (-1, 1)]
+        changes.append({"LatencyNS": list(range(65, 1, -1))})
+        for change in changes:
+            with self.subTest(change), self.assertRaisesRegex(ValueError, "upgrade has percentiles"):
+                run.check_report(with_phase(make_report(), 0, **{**exact, **change}), SESSIONS)
+
+    def test_rejects_values_that_contradict_each_other(self):
+        valid = make_report()
+        cases = {
+            "failed probe": [{**valid, "OriginStatus": 200}, {**valid, "MaximumEcho": False},
+                             {**valid, "OversizeCloseCode": 0, "OversizeResult": ""}, {**valid, "ReadyServer": NOT_READ},
+                             {**valid, "ReadyClient": NOT_READ}, {**stopped_report(0), "MaximumEcho": True},
+                             {**valid, **stopped_report(0), "OriginStatus": 403, "MaximumEcho": True, "OversizeResult": "abrupt",
+                              "ReadyServer": make_process(), "ReadyClient": make_process()}],
+            "oversize result": [{**valid, "OversizeCloseCode": 0}, {**valid, "OversizeResult": "abrupt"},
+                                {**valid, "OversizeCloseCode": 1000}, {**valid, "OversizeResult": "closed"}],
+            "overflow status": [{**valid, "OverflowStatus": 503}],
+            "slow-reader result": [{**valid, **NO_SLOW_READER}, {**valid, "SlowReaderOutcome": "other"},
+                                   {**valid, "SlowReaderFrames": 64}, {**valid, "SlowReaderFrames": 65},
+                                   {**valid, "SlowReaderOutcome": "all_frames_sent"}, {**valid, "SlowReaderHTTPNS": 0},
+                                   {**valid, "SlowReaderOutcome": ""},
+                                   {**stopped_report(3), "SlowReaderFrames": 1, "SlowReaderHTTPNS": 5,
+                                    "SlowReaderOutcome": "client_write_timeout"}],
+            "stops after a complete phase": [with_phase(stopped_report(3), 2, **make_phase("mixed_http", 2))],
+            "after an incomplete phase": [with_phase(valid, 2, **UNOBSERVED)],
+            "derived values without": [with_phase(stopped_report(3), 2, RPS=1), with_phase(stopped_report(3), 2, P99NS=1),
+                                       with_phase(stopped_report(3), 2, ClientNearBudget=False)],
+            "has a rate": [with_phase(valid, 3, RPS=5), with_phase(valid, 3, WallSeconds=1), with_phase(valid, 3, WallSeconds=0)],
+            "decreasing CPU ticks": [with_phase(valid, 3, **{f"{name}Before": {**make_process(), "Ticks": 2}})
+                                     for name in ("Server", "Client")],
+            "CPU fractions": [with_phase(valid, 3, ServerCPUFraction=None), with_phase(valid, 3, ServerCPUFraction=1.2),
+                              with_phase(valid, 3, ClientNearBudget=True), with_phase(valid, 3, ClientCPUFraction=0.9)],
+            "CPU status": [with_phase(valid, 3, CPUStatus="insufficient_window"), with_phase(valid, 3, CPUStatus="other")],
+            "shutdown time": [{**valid, "ShutdownSeconds": 0}, {**stopped_report(6), "ShutdownSeconds": 1}],
+        }
+        for message, reports in cases.items():
+            for position, report in enumerate(reports):
+                with self.subTest(message, position=position), self.assertRaisesRegex(ValueError, message):
+                    run.check_report(report, SESSIONS)
+
     def test_rejects_any_other_report(self):
         valid = make_report()
         raw = json.dumps(valid).encode()
         missing = {key: value for key, value in valid.items() if key != "ShutdownInvalid"}
-        incomplete = {"Success": 1, "LatencyNS": [1], "Errors": ["EOF"]}
         cases = {
             "empty": b"", "truncated": raw[:-20], "not UTF-8": b"\xff" + raw, "array": b"[]", "null": b"null",
             "deep": b"[" * 200_000, "two values": raw + raw, "missing field": missing, "extra field": {**valid, "Extra": 1},
@@ -153,8 +235,9 @@ class ReportTest(SmallPhases):
             "text latency": with_phase(valid, 3, LatencyNS=["1", "2"]), "latency count": with_phase(valid, 3, LatencyNS=[1]),
             "too many successes": with_phase(stopped_report(4), 3, Success=3, LatencyNS=[1] * 3),
             "more errors than failed operations": with_phase(stopped_report(4), 3, Errors=["EOF"]),
-            "phase after an incomplete one": with_phase(stopped_report(5), 3, **incomplete),
-            "shutdown after an incomplete phase": with_phase(make_report(invalid=4), 5, **incomplete),
+            "phase after an incomplete one": with_phase(stopped_report(5), 3, **make_phase("text", 2, 1, ["EOF"])),
+            "shutdown after an incomplete phase": with_phase({**make_report(invalid=4), **NO_SLOW_READER}, 5,
+                                                             **make_phase("ping", 2, 1, ["EOF"])),
             "uncounted shutdown": {**valid, "ShutdownGoingAway": SESSIONS - 1},
             "counts without observation": {**stopped_report(6), "ShutdownGoingAway": SESSIONS},
         }
@@ -359,11 +442,27 @@ class SeriesTest(SmallPhases):
         left = [path for path in self.output.rglob("*") if path.name == "report.json" or path.name.endswith(".partial")]
         self.assertEqual(left, [])
 
+    def contents(self):
+        return {path: path.read_bytes() if path.is_file() else None for path in self.output.rglob("*")}
+
     def assert_refused(self, message, schedule=None, metadata=METADATA):
-        index = (self.output / run.INDEX).read_bytes()
+        """Require that resuming fails and leaves every file and directory as it was."""
+        before = self.contents()
         with self.assertRaisesRegex(ValueError, message):
             run.resume_series(self.output, metadata, schedule or self.schedule)
-        self.assertEqual((self.output / run.INDEX).read_bytes(), index)
+        self.assertEqual(self.contents(), before)
+
+    def restore_report(self, name):
+        """Put back the report that `commit_sample` removed, as if it had been interrupted before that."""
+        (self.output / name / "report.json").write_text(json.dumps(self.rows[name]["Metrics"]) + "\n")
+
+    def leave_every_remainder(self):
+        """Leave all that resuming cleans up beside saved samples: two reports, a cut index entry and no second entry."""
+        self.interrupt_before_index("second")
+        self.restore_report("first")
+        self.restore_report("second")
+        with (self.output / run.INDEX).open("ab") as index:
+            index.write(b'{"Sample":"sec')
 
     def test_interruption_in_any_sample_keeps_all_completed_rows(self):
         for completed, name in enumerate(self.rows):
@@ -475,6 +574,65 @@ class SeriesTest(SmallPhases):
         report.write_text(json.dumps(make_report(invalid=5)))
         self.assert_refused("second: report.json differs")
         self.assertTrue(report.exists())
+
+    def test_resume_checks_every_sample_before_it_changes_anything(self):
+        self.leave_every_remainder()
+        saved = self.output / "second" / "sample.json"
+        raw = saved.read_bytes()
+        saved.write_bytes(run.encode({**self.rows["second"], "Error": "other"}))
+        self.assert_refused("second: .*outcome does not follow")
+        saved.write_bytes(raw)
+        report = self.output / "second" / "report.json"
+        report.write_text(json.dumps(make_report(invalid=5)))
+        self.assert_refused("second: report.json differs")
+        self.restore_report("second")
+        (self.output / "fourth").mkdir()
+        self.assert_refused("fourth: .*cannot have reached")
+        (self.output / "fourth").rmdir()
+        self.assert_resumes(2)
+
+    def test_resume_can_be_interrupted_at_every_change(self):
+        def stop_at(call, original, partly=None):
+            """Return `original` that is interrupted at the given call, after an optional part of its work."""
+            calls = []
+
+            def changed(*args, **kwargs):
+                calls.append(args)
+                if len(calls) == call:
+                    if partly:
+                        partly(*args)
+                    raise KeyboardInterrupt
+                return original(*args, **kwargs)
+            return changed
+
+        def append_part(output, value):
+            with (output / run.INDEX).open("ab") as index:
+                index.write(run.encode(value)[:20])
+
+        cases = {
+            "first report": (Path, "unlink", 1, None), "second report": (Path, "unlink", 2, None),
+            "index cut": (run.os, "truncate", 1, None), "index entry": (run, "append_index", 1, None),
+            "part of the index entry": (run, "append_index", 1, append_part),
+        }
+        for name, (owner, attribute, call, partly) in cases.items():
+            with self.subTest(name):
+                self.output = self.root / name
+                self.leave_every_remainder()
+                changed = stop_at(call, getattr(owner, attribute), partly)
+                with patch.object(owner, attribute, changed), self.assertRaises(KeyboardInterrupt):
+                    run.resume_series(self.output, METADATA, self.schedule)
+                self.assert_resumes(2)
+
+    def test_resume_can_be_interrupted_while_it_discards_a_sample(self):
+        self.interrupt("second")
+
+        def remove_part(directory):
+            (directory / "report.json").unlink()
+            raise KeyboardInterrupt
+
+        with patch.object(run.shutil, "rmtree", remove_part), self.assertRaises(KeyboardInterrupt):
+            run.resume_series(self.output, METADATA, self.schedule)
+        self.assert_resumes(1)
 
     def test_changed_sample_leaves_no_final_file(self):
         entries, rows, _, _ = self.run_series()
