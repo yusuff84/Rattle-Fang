@@ -63,17 +63,19 @@ jobs:
   repeat:
     needs: build
     runs-on: ubuntu-24.04
-    name: repeat (${{ matrix.cpus }}, ${{ matrix.load }})
+    name: repeat (${{ matrix.cpus }}, ${{ matrix.copies }}, ${{ matrix.load }}, ${{ matrix.net }})
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
+        # Bazel gives every test a network of its own, which has only the loopback device.
         include:
-          - { cpus: '0-2', load: suite, copies: 1 }
-          - { cpus: '0-2', load: none, copies: 1 }
-          - { cpus: '0-2', load: copies, copies: 3 }
-          - { cpus: '0-3', load: suite, copies: 1 }
-          - { cpus: '0,1', load: suite, copies: 1 }
+          - { cpus: '0-2', copies: 1, load: suite, net: own }
+          - { cpus: '0-2', copies: 1, load: none, net: own }
+          - { cpus: '0-2', copies: 3, load: none, net: own }
+          - { cpus: '0-2', copies: 1, load: suite, net: shared }
+          - { cpus: '0-3', copies: 1, load: suite, net: own }
+          - { cpus: '0,1', copies: 1, load: suite, net: own }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -86,17 +88,11 @@ jobs:
         run: |
           uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_mem
           tar -xzf "$RUNNER_TEMP/archive/tests.tgz" -C "$RUNNER_TEMP"; cd "$RUNNER_TEMP/tests"
-          read -r number name expected < <(grep -F " $TEST" list); echo "test $number $name $expected"
-          program=./harness; status=0; ./harness "$number" || status=$?
-          if [ "$status" = 52 ]; then program=./io_harness; status=0; ./io_harness "$number" || status=$?; fi
-          echo "$program ends with status $status"
-          if [ '${{ matrix.load }}' = suite ]; then
-            (while true; do taskset -c '${{ matrix.cpus }}' bash run_tests.sh ./harness ./io_harness list 20 > "$RUNNER_TEMP/suite.log" 2>&1 || cp "$RUNNER_TEMP/suite.log" "$RUNNER_TEMP/suite.failed.$SECONDS"; echo "$SECONDS" >> "$RUNNER_TEMP/suite.rounds"; done) &
-          fi
-          python3 -I "$GITHUB_WORKSPACE/.github/side/stall197.py" '${{ matrix.cpus }}' '${{ matrix.copies }}' 1500 "$program" "$number"
-          if [ '${{ matrix.load }}' = suite ]; then
-            wc -l "$RUNNER_TEMP/suite.rounds"
-            for log in "$RUNNER_TEMP"/suite.failed.*; do [ -e "$log" ] || continue; echo "== $log"; grep -E 'FAILED|panicked|failed$|Err|no end' "$log" | head; done
+          command=(bash "$GITHUB_WORKSPACE/.github/side/repeat197.sh" "$TEST" '${{ matrix.cpus }}' '${{ matrix.copies }}' 1500 '${{ matrix.load }}')
+          if [ '${{ matrix.net }}' = own ]; then
+            sudo unshare --net -- bash -c 'ip link set lo up; ip -br addr; user=$1; shift; exec setpriv --reuid="$user" --regid="$user" --init-groups "$@"' bash "$(id -un)" "${command[@]}"
+          else
+            "${command[@]}"
           fi
   plain:
     runs-on: ubuntu-24.04
