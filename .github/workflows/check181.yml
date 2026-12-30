@@ -1,4 +1,4 @@
-name: Check the even reconnects
+name: Check the client and its documentation
 on:
   push:
     branches: [chore/425-sweep]
@@ -35,9 +35,28 @@ jobs:
           python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
       - name: Check the documentation
         if: always()
-        run: |
-          python3 -I scripts/check-docs.py
-          python3 -I scripts/check-doc-references.py
+        run: python3 -I scripts/check-docs.py
+      - name: Check the path fixtures
+        if: always()
+        run: python3 -I scripts/test-check-docs.py
+      - name: Check the reference fixtures
+        if: always()
+        run: python3 -I scripts/test-check-doc-references.py
+      - name: Check the CI change fixtures
+        if: always()
+        run: python3 -I scripts/test-classify-ci-changes.py
+      - name: Check the CI impact fixtures
+        if: always()
+        run: python3 -I scripts/test-ci-impact.py
+      - name: Check the changelog fixtures
+        if: always()
+        run: python3 -I scripts/test-check-changelog.py
+      - name: Check the references
+        if: always()
+        run: python3 -I scripts/check-doc-references.py
+      - name: Check the changelog
+        if: always()
+        run: python3 -I scripts/check-changelog.py
   mistakes:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
