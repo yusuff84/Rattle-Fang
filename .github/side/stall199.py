@@ -34,10 +34,15 @@ def counters():
 def look(pid, age):
     """What every thread of this process waits for, and the state of its connections in the kernel."""
     lines = [f'-- after {age} s']
+    # The columns: user nice system idle iowait irq softirq steal. A CPU that the host has stopped shows as steal.
+    lines += [line for line in Path('/proc/stat').read_text().splitlines() if line.startswith('cpu')]
+    lines += [f'{name} {Path("/proc/pressure", name).read_text().splitlines()[0]}' for name in ('cpu', 'io', 'memory')]
     for task in sorted(Path(f'/proc/{pid}/task').glob('*'), key=lambda task: int(task.name)):
         values = {what: shell('sudo', 'cat', str(task / what)) for what in ('wchan', 'syscall', 'stack')}
         state = re.search(r'State:\s+(\S+)', shell('sudo', 'cat', str(task / 'status')))
-        lines.append(f"thread {task.name}: {state.group(1) if state else '?'} {values['wchan']} | syscall {values['syscall']}")
+        fields = shell('sudo', 'cat', str(task / 'stat')).rsplit(')', 1)[-1].split()
+        place = fields[36] if len(fields) > 36 else '?'
+        lines.append(f"thread {task.name}: {state.group(1) if state else '?'} on CPU {place} {values['wchan']} | syscall {values['syscall']}")
         lines += ['    ' + line for line in values['stack'].splitlines()[:9]]
     lines.append(shell('sudo', 'bash', '-c', f'ls -l /proc/{pid}/fd | tail -n +2 | cut -d" " -f9-'))
     lines.append(shell('sudo', 'bash', '-c', f'grep -H tfd /proc/{pid}/fdinfo/* || true'))
