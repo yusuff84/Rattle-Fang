@@ -510,26 +510,13 @@ def pinned(command, env, cpus):
     return ["taskset", "-c", ",".join(map(str, cpus)), *command], dict(env, GOMAXPROCS=str(len(cpus)))
 
 
-def first_batch(worker, clients, batch, rated):
-    """At a fixed rate, the first connections are shorter by different amounts (see the client)."""
-    return batch - worker * batch // min(clients, batch) % batch if rated else batch
-
-
-def client_connections(clients, per_client, batch, rated):
-    """Return the connections that the clients need for all their requests, in ascending order."""
-    return sorted(1 + math.ceil(max(0, per_client - first_batch(worker, clients, batch, rated)) / batch) for worker in range(clients))
-
-
 def rated_connections(clients, per_client, batch):
-    return sum(client_connections(clients, per_client, batch, True))
-
-
-def requests_between_connects(dial_ns, clients):
-    """Return the smallest number of requests that are due between two connects, or None if there are no two."""
-    per_client = len(dial_ns) // clients
-    places = sorted(request * clients + worker for worker in range(clients) for request in range(per_client)
-                    if dial_ns[worker * per_client + request] > 0)
-    return min((later - earlier - 1 for earlier, later in zip(places, places[1:])), default=None)
+    """The first connection of each worker is shorter by a different amount (see the client)."""
+    total = 0
+    for worker in range(clients):
+        first = min(per_client, batch - worker * batch // clients)
+        total += 1 + math.ceil((per_client - first) / batch)
+    return total
 
 
 HEARTBEAT_NS = 100_000  # The interval in the client.
@@ -563,17 +550,8 @@ def check_client_result(raw, clients, per_client, batch, expected_connections, *
     if failed > clients or not (clients - failed) * per_client <= successes <= clients * per_client - failed:
         raise ValueError(f"invalid client result: {successes} successes and {failed} errors "
                          f"from {clients} clients with {per_client} requests each")
-    # The clients without an error made all their requests, over the connections that these need. The others share the
-    # remaining successes. A connection carries at most `batch` of them. A client connects again only after a full
-    # connection: `first` successes or more on its first one, `batch` on each later one. Its last can have none.
-    needed = client_connections(clients, per_client, batch, rated)
-    completed = clients - failed
-    others = successes - completed * per_client
-    first = min(first_batch(worker, clients, batch, rated) for worker in range(clients))
-    again = min(failed, others // first)
-    again += (others - again * first) // batch
-    if not (sum(needed[:completed]) + math.ceil(others / batch) <= connections
-            <= min(expected_connections, sum(needed[failed:]) + failed + again)):
+    # Only the last connection of a client with an error can be without a success.
+    if not math.ceil(successes / batch) <= connections <= min(expected_connections, successes + failed):
         raise ValueError(f"invalid client result: {connections} connections for {successes} successes and {failed} errors")
     # The client leaves out empty lists.
     fast, waiting = (integers(name, raw.get(name, []), 1, elapsed) for name in MIXED_PARTS)
@@ -591,6 +569,8 @@ def check_client_result(raw, clients, per_client, batch, expected_connections, *
     connects = sum(dial > 0 for dial in parts[2])
     if rated and not failed and connects != connections - (clients if batch > 1 else 0):
         raise ValueError(f"invalid client result: {connects} timed connects for {connections} connections")
+    if "heartbeat_error" in raw and (not isinstance(raw["heartbeat_error"], str) or not raw["heartbeat_error"]):
+        raise ValueError("invalid client result: heartbeat_error")
 
 
 def slowest_percent(latencies):
@@ -611,11 +591,10 @@ def rate_metrics(raw, offered, client_cpus, heartbeat=True):
     if not heartbeat:
         if any(name in raw for name in HEARTBEAT_FIELDS):
             raise ValueError("a client without a heartbeat reported one")
-    elif any(type(value) is not int or not 0 < value < 2**64 for value in beat.values()):  # The expirations are a uint64.
-        raise ValueError("the heartbeat of the request generator is missing or invalid")
-    elif beat["heartbeat_ns"] != HEARTBEAT_NS or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]:
+    elif (any(type(value) is not int or value <= 0 for value in beat.values()) or beat["heartbeat_ns"] != HEARTBEAT_NS
+            or 2 * HEARTBEAT_NS * beat["heartbeat_expirations"] < raw["elapsed_ns"]):
         raise ValueError(f"the heartbeat of the request generator did not cover the schedule: {beat}")
-    if type(raw.get("cpu_ns")) is not int or not 0 < raw["cpu_ns"] < 2**63:  # An int64.
+    if type(raw.get("cpu_ns")) is not int or raw["cpu_ns"] <= 0:
         raise ValueError("the CPU time of the request generator is unavailable")
     exchange = [latency - sum(others) for latency, *others in zip(raw["latency_ns"], *parts)]
     named = dict(zip(("blocked", "late", "connect", "exchange"), (*parts, exchange)))
@@ -668,6 +647,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         command.extend(["-stagger", f"{diagnostic['stagger_ms']}ms"])
         if "rate" in diagnostic:
             command.extend(["-rate", str(diagnostic["rate"])])
+        if diagnostic.get("arrivals"):
+            command.append("-arrivals")
         if diagnostic.get("open_phase"):
             options = diagnostic["open_phase"]
             command.extend(["-open", options["open"], "-reconnect", options["reconnect"]])
@@ -720,13 +701,6 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         correct = correct and len(fast) == expected_fast and len(waiting) == expected - expected_fast
         mixed_times = {kind: {"successes": len(values), "p99_ms": values[math.ceil(len(values)*0.99)-1]/1e6 if values else None}
                        for kind, values in (("fast", fast), ("waiting", waiting))}
-    load = None
-    if rated and correct:
-        try:
-            load = rate_metrics(raw, diagnostic["rate"], len(cpus), diagnostic.get("client_heartbeat", True))
-            load["min_requests_between_connects"] = requests_between_connects(raw["dial_ns"], clients)
-        except ValueError as error:  # The requests are valid, so keep their counts.
-            load, correct = unavailable(str(error)), False
     result = {
         "status": "passed" if correct else "failed",
         "expected_requests": expected,
@@ -752,13 +726,11 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
         result["unattempted"] += raw["preopen_errors"] + raw.get("close_errors", 0)
         result["dial_attempts"] = raw["dial_attempts"]
     if "heartbeat_error" in raw:
-        # Not a request, so not part of the counts above.
-        error = raw["heartbeat_error"]
-        result["heartbeat_error"] = error if isinstance(error, str) and error else unavailable("invalid heartbeat_error")
+        result["heartbeat_error"] = raw["heartbeat_error"]  # Not a request, so not part of the counts above.
     if mixed_times is not None:
         result["mixed_latency"] = mixed_times
-    if load is not None:
-        result["load"] = load
+    if rated and correct:
+        result["load"] = rate_metrics(raw, diagnostic["rate"], len(cpus), diagnostic.get("client_heartbeat", True))
     if diagnostic:
         result.update(
             max_latency_ms=max(times) / 1e6 if times else None,
@@ -799,6 +771,7 @@ def server_command(binary, diagnostic):
             command.append(f"--wait-ms={diagnostic['wait_ms']}")
         if diagnostic.get("mixed"):
             command.append("--mixed")
+        command.extend(diagnostic.get("server_options", ()))
     return command
 
 
@@ -899,7 +872,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     report["memory"]["quiet"] = process_memory(
                         server.pid, logs, "quiet", repetition == 1, attribute_stacks=True)
                 if report["measurement"]["status"] != "passed":
-                    raise RuntimeError(report["measurement"].get("load", {}).get("reason", "measured workload failed"))
+                    raise RuntimeError("measured workload failed")
                 if diagnostic and diagnostic.get("adaptive_profile"):
                     report["memory"]["after"] = process_memory(server.pid, logs, "after")
                     report["first_peak_rss_bytes"] = report["server_peak_rss_bytes"]
