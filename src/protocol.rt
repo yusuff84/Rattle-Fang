@@ -3,11 +3,14 @@ mod framing;
 mod head_lines;
 mod multipart;
 mod unsigned;
+mod whitespace;
 
 pub use self::multipart::{MultipartError, MultipartLimits, MultipartPart};
 
 use self::framing::{Coding, Field, Fields, Name, Verdict};
 use self::head_lines::{Lines, Step};
+use self::whitespace::ows;
+pub(crate) use self::whitespace::trim_ows;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
     JsonText, JsonTree, RequestError, TextValue, TextValues, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -1318,20 +1321,6 @@ impl Chunks {
     }
 }
 
-fn ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
-}
-
-pub(super) fn trim_ows(mut value: &[u8]) -> &[u8] {
-    while !value.is_empty() && ows(value[0]) {
-        value = &value[1..];
-    }
-    while !value.is_empty() && ows(value[value.len() - 1]) {
-        value = &value[..value.len() - 1];
-    }
-    value
-}
-
 pub(super) fn valid_host(value: &[u8]) -> bool {
     let value = trim_ows(value);
     if value.is_empty() { return false; }
@@ -1749,6 +1738,30 @@ fn chunk_data_byte_updates_body_and_remaining_together() {
         let mut body = b"a".to_vec();
         assert_eq!(chunk_data::consume(&mut body, left, b'x'), Some(next));
         assert_eq!(body.as_slice(), b"ax");
+    }
+}
+
+#[test]
+fn payload_prefix_stops_before_framing_at_every_split() {
+    let line = b"10000\r\n";
+    for split in 0..=65536 {
+        let mut chunks = Chunks::new(65536);
+        let mut body = Vec::new();
+        for &byte in line {
+            assert_eq!(chunks.take_payload(usize::MAX), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 65536), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(split), split);
+        assert_eq!(chunks.take_payload(usize::MAX), 65536 - split);
+        assert_eq!(chunks.overhead, line.len());
+        assert!(matches!(chunks.state, ChunkState::DataCr));
+        for &byte in b"\r\n0\r\n\r" {
+            assert_eq!(chunks.take_payload(1), 0);
+            assert!(matches!(chunks.push(byte, &mut body, 0), Ok(false)));
+        }
+        assert_eq!(chunks.take_payload(1), 0);
+        assert!(matches!(chunks.push(b'\n', &mut body, 0), Ok(true)));
+        assert!(body.is_empty());
     }
 }
 
