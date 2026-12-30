@@ -18,6 +18,12 @@ CASES = [
     ("harness: connections not in order", "benchmarks/run.py", "return sorted(1 + math.ceil(max(0, per_client", "return list(1 + math.ceil(max(0, per_client", PYTHON),
     ("harness: the last client is the shortest", "benchmarks/run.py", "first = min(first_batch(worker, clients, batch, rated) for worker in range(clients))",
      "first = first_batch(clients - 1, clients, batch, rated)", PYTHON),
+    ("report: the order of the output", "benchmarks/run.py", "places = sorted(request * clients + worker for", "places = sorted(worker * per_client + request for", PYTHON),
+    ("report: not in order", "benchmarks/run.py", "places = sorted(request * clients + worker for", "places = list(request * clients + worker for", PYTHON),
+    ("report: the largest number", "benchmarks/run.py", "return min((later - earlier - 1 for", "return max((later - earlier - 1 for", PYTHON),
+    ("report: one too many", "benchmarks/run.py", "return min((later - earlier - 1 for", "return min((later - earlier for", PYTHON),
+    ("report: requests without a connect", "benchmarks/run.py", "if dial_ns[worker * per_client + request] > 0)", "if dial_ns[worker * per_client + request] >= 0)", PYTHON),
+    ("report: no number", "benchmarks/run.py", 'load["min_requests_between_connects"] = requests_between_connects(raw["dial_ns"], clients)', "pass", PHASES),
     ("startup diagnostic: the new rule for the pinned client", "benchmarks/startup_phases.py", "first = batch - worker * batch // clients if rate else batch",
      "first = batch - worker * batch // min(clients, batch) % batch if rate else batch", PHASES),
 ]
