@@ -1,0 +1,33 @@
+name: Does the profiler accept the sources of master
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  sources:
+    runs-on: ubuntu-24.04
+    name: sources (${{ matrix.head.name }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        head:
+          - { name: master, sha: 8cbb2219f9bf31dc2f22c349d9847dcb88eb9e75 }
+          - { name: fixed, sha: df3047b23c428a5f631bf1d94e7d9537f9511099 }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ matrix.head.sha }}
+      - name: Test the profiler
+        run: python3 -I -m unittest discover -s tools/fang-prof -p 'test_*.py'
+      - name: Materialize isolated core instrumentation
+        if: always()
+        run: |
+          python3 -I tools/fang-prof/prepare_core.py --source . --destination "$RUNNER_TEMP/core"
+          grep -n -B2 -A3 'POST_MIDDLEWARE' "$RUNNER_TEMP/core/src/routing.rt"
