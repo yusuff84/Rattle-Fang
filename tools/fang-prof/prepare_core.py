@@ -39,7 +39,7 @@ INJECTIONS = {
         ("fn write_response<F: FnMut() -> Option<Duration>>(stream: &mut TcpStream, wire: &[u8], reuse: bool,\n    mut budget: F) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
         # An ordinary buffered response has its own sender. Neither calls the other.
-        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,\n    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {",
+        ("fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {",
          "SOCKET_WRITE", "wire.len()"),
     ],
     "src/routing.rt": [
@@ -73,9 +73,9 @@ INJECTIONS = {
         ("        let accepted = accept();", "ACCEPT_CALL", "0"),
     ],
     "src/pool.rt": [
-        ("fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
-        ("fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {", "WATCH_JOIN", "0"),
-        ("fn leave_watch<W: Worker>(&self, worker: &mut W) {", "WATCH_LEAVE", "0"),
+        ("fn next_report(&self) -> io::Result<Option<u64>> {", "WORKER_WAIT", "0"),
+        ("fn join_watch(&self, may_rest: bool) -> bool {", "WATCH_JOIN", "0"),
+        ("fn leave_watch(&self) {", "WATCH_LEAVE", "0"),
         ("stream: TcpStream, peer: Option<SocketAddr>,\n        now: Instant) -> Lease {", "ADMISSION", "0"),
         ("fn claim(&self, token: u64) -> Option<Lease> {", "SLOT_CLAIM", "0"),
         ("fn park(&self, lease: Lease) {", "PARK", "0"),
@@ -191,9 +191,6 @@ WORKER_ACCEPT = {
         "            listener.accept()\n"
         "        };",
 }
-
-# One call can take many reports. It shares the stage of the calls that take one.
-LOOK_FOR_MANY = "pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {"
 
 # End the old request's span before handing ownership to another protocol or
 # dispatching a buffered later request. The outer serve context may still exist
@@ -341,9 +338,8 @@ WAIT_OPERATIONS = {
     "src/pool.rt": (
         ("CLAIM_SLOT_LOCK", "self.slots.get(index)?.lock().unwrap()"),
         ("TAKE_ROOM_LOCK", "self.room.lock().unwrap();\n        let is_full = room.lingering.len()"),
-        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        let duty = watch.join(worker, &self.readiness)?;\n"
-                            "        if let Duty::Act(_)"),
-        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        self.leave(watch, worker)"),
+        ("JOIN_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers < WATCHERS"),
+        ("LEAVE_WATCH_LOCK", "self.watch.lock().unwrap();\n        if watch.watchers > 1"),
         ("DEFERRED_RESERVE", "self.reserve_deferred()"),
         ("DEFERRED_REFUND", "pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge()"),
     ),
@@ -1186,9 +1182,6 @@ def transform(root, sample_rate=16, capacity=16384):
         if path == "src/lib.rt":
             for old, new in TLS_CORE.items():
                 text = replace_once(text, old, new)
-        if path == "src/readiness.rt":
-            text = replace_once(text, LOOK_FOR_MANY, LOOK_FOR_MANY
-                                + "\n        let _profile = crate::profile_meter::span(&crate::profile_meter::READINESS, 0);")
         if path == "src/routing.rt":
             for old, new in HANDLERS.items():
                 text = replace_once(text, old, new)
