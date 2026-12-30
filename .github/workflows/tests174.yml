@@ -1,4 +1,4 @@
-name: Tests of both steps on the current master
+name: Tests of both steps on the reconciled head of 552
 on:
   push:
     branches: [chore/425-sweep]
@@ -11,6 +11,7 @@ defaults:
 jobs:
   test:
     runs-on: ubuntu-24.04
+    name: test (${{ matrix.head.name }}, ${{ matrix.cpus }})
     timeout-minutes: 90
     env:
       REVISION: ${{ matrix.head.sha }}
@@ -19,8 +20,9 @@ jobs:
       matrix:
         cpus: ['0-3', '0-2', '0,1', '0']
         head:
-          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
-          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
+          - { name: due, sha: 91c73972864f8dbe9d0a8bf9d83417d06bcea901 }
+          - { name: first, sha: 1e31963dc23f79a927b6d27a9534c93efb3b3365 }
+          - { name: both, sha: 70685b8a6e76aa32d943dc9959ef2d49199b5474 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -63,6 +65,7 @@ jobs:
           exit "$failed"
   sources:
     runs-on: ubuntu-24.04
+    name: sources (${{ matrix.head.name }})
     timeout-minutes: 15
     env:
       REVISION: ${{ matrix.head.sha }}
@@ -70,8 +73,9 @@ jobs:
       fail-fast: false
       matrix:
         head:
-          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
-          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
+          - { name: due, sha: 91c73972864f8dbe9d0a8bf9d83417d06bcea901 }
+          - { name: first, sha: 1e31963dc23f79a927b6d27a9534c93efb3b3365 }
+          - { name: both, sha: 70685b8a6e76aa32d943dc9959ef2d49199b5474 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -87,4 +91,4 @@ jobs:
         run: |
           python3 -I -m unittest discover -s tools/api -p 'test_*.py' 2>&1 | tail -4
           python3 -I tools/api/public_api.py --repository "$GITHUB_WORKSPACE" \
-            --base 126308d7c322d8dafa9ca126c0931a82934cb4f5 --head "$REVISION" --output "$RUNNER_TEMP/api"
+            --base 2dd717d4f470d8795b893012955429bab53b13be --head "$REVISION" --output "$RUNNER_TEMP/api"

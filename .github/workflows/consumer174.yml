@@ -1,4 +1,4 @@
-name: Consumer servers with both steps on the current master
+name: Consumer servers with both steps on the reconciled head of 552
 on:
   push:
     branches: [chore/425-sweep]
@@ -11,6 +11,7 @@ defaults:
 jobs:
   consumer:
     runs-on: ubuntu-24.04
+    name: consumer (${{ matrix.head.name }}, ${{ matrix.cpus }})
     timeout-minutes: 90
     env:
       REVISION: ${{ matrix.head.sha }}
@@ -19,8 +20,8 @@ jobs:
       matrix:
         cpus: ['0-3', '0-2', '0,1', '0']
         head:
-          - { name: first, sha: d3df9245d82e430d84f708d337bbe608b1159804 }
-          - { name: both, sha: 4aeb6f81521e707e7338a5e3994a697711083a68 }
+          - { name: first, sha: 1e31963dc23f79a927b6d27a9534c93efb3b3365 }
+          - { name: both, sha: 70685b8a6e76aa32d943dc9959ef2d49199b5474 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
