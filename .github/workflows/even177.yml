@@ -1,4 +1,4 @@
-name: Both parts against Axum with a client that never sleeps
+name: Two schedules for new connections
 on:
   push:
     branches: [chore/425-sweep]
@@ -20,13 +20,14 @@ jobs:
         with:
           go-version-file: benchmarks/gin/go.mod
           cache: false
-      - name: Build the exact client and two variants of the request generator
+      - name: Build the exact client and the request generator with the even schedule
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           go version; gcc --version | head -1
           gcc -O2 -Wall -Wextra -Werror -pthread -o "$RUNNER_TEMP/bin/exact" .github/side/exact.c
-          python3 -I .github/side/variants176.py benchmarks/client/main.go "$RUNNER_TEMP/variants"
-          for name in quiet raw; do go build -trimpath -o "$RUNNER_TEMP/bin/client-$name" "$RUNNER_TEMP/variants/$name/main.go"; done
+          python3 -I .github/side/evenclient.py benchmarks/client/main.go "$RUNNER_TEMP/even/main.go"
+          diff benchmarks/client/main.go "$RUNNER_TEMP/even/main.go" || true
+          go build -trimpath -o "$RUNNER_TEMP/bin/client-even" "$RUNNER_TEMP/even/main.go"
           sha256sum "$RUNNER_TEMP"/bin/*
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -40,7 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         sample: [1, 2, 3, 4, 5, 6, 7, 8]
-        placement: [apart, split]
+        placement: [apart, split, single]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -69,8 +70,6 @@ jobs:
         run: |
           cp "$RUNNER_TEMP/others/axum" "$RUNNER_TEMP/bin/axum"
           chmod +x "$RUNNER_TEMP"/bin/*
-          cp "$RUNNER_TEMP/bin/base" "$RUNNER_TEMP/bin/same"
-          cp "$RUNNER_TEMP/bin/due" "$RUNNER_TEMP/bin/copy"
           sha256sum "$RUNNER_TEMP"/bin/*
           grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
           # As in benchmarks.yml, 1,024 clients need this limit.
@@ -80,4 +79,4 @@ jobs:
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/exact176.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.placement }} 6 ${{ matrix.sample }}
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/even177.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.placement }} 6 ${{ matrix.sample }}

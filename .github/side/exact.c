@@ -4,7 +4,8 @@
  * "due" counts to the same time, but from the time when the request was due. "seen" counts from the send until this client has the response.
  * "scheduled" is the time since the due time for a client without any delay of its own, again as in benchmarks/apart.py.
  * "late" is the time by which this client itself sent too late. A request that waited for the previous response is not late.
- * Arguments: port, connections, requests per connection, requests per second, requests, threads, 1 for receive times or 0 without them.
+ * Arguments: port, connections, requests per connection, requests per second, requests, threads, 1 for receive times or 0 without them,
+ * 0 for the first connections of the official client or 1 to spread the later ones evenly.
  * Each thread has its own CPU. */
 #define _GNU_SOURCE
 #include <arpa/inet.h>
@@ -26,7 +27,7 @@ struct worker { pthread_t thread; int number, count; long total, done, dials, bl
 
 static struct sockaddr_in address;
 static pthread_barrier_t barrier;
-static int connections, batch, threads, is_stamped;
+static int connections, batch, threads, is_stamped, is_even;
 static long long rate, begin, wall;
 static const char KEEP[] = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", LAST[] = "GET /plaintext HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n", BODY[] = "Hello, World!";
 
@@ -68,6 +69,13 @@ static void pin(int number) {
 /* When a connection has to send its next request. The connections of one thread are far from each other in the order. */
 static long long due(int place, long request) { return begin + (request * connections + place) * 1000000000LL / rate; }
 
+/* The requests on the first connection. The official rule gives connections / batch neighbors the same number, so they reconnect one after another.
+ * The even rule gives neighbors different numbers. Both give the same numbers up to the batch size. */
+static int first(int place) {
+    if (is_even) return batch - place * batch / (connections < batch ? connections : batch) % batch;
+    return batch - (int)((long)place * batch / connections);
+}
+
 static void dial(int poll, struct connection *c) {
     int on = 1;
     c->wire = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
@@ -77,7 +85,7 @@ static void dial(int poll, struct connection *c) {
     struct epoll_event event = {.events = EPOLLIN, .data.ptr = c};
     if (epoll_ctl(poll, EPOLL_CTL_ADD, c->wire, &event)) fail("epoll_ctl");
     /* Otherwise all connections would reach their last request together. */
-    c->left = c->is_new ? batch - (int)((long)c->place * batch / connections) : batch;
+    c->left = c->is_new ? first(c->place) : batch;
     c->is_new = 0;
 }
 
@@ -186,9 +194,9 @@ static void show(const char *name, long long *values, long count) {
 }
 
 int main(int count, char **arguments) {
-    if (count != 8) return 2;
+    if (count != 9) return 2;
     address = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(atoi(arguments[1])), .sin_addr = {htonl(INADDR_LOOPBACK)}};
-    connections = atoi(arguments[2]); batch = atoi(arguments[3]); rate = atoll(arguments[4]); threads = atoi(arguments[6]); is_stamped = atoi(arguments[7]);
+    connections = atoi(arguments[2]); batch = atoi(arguments[3]); rate = atoll(arguments[4]); threads = atoi(arguments[6]); is_stamped = atoi(arguments[7]); is_even = atoi(arguments[8]);
     long per = atol(arguments[5]) / connections, done = 0, dials = 0, blocked = 0;
     struct worker *workers = calloc(threads, sizeof *workers);
     if (!workers || per < 1 || connections < threads) return 2;

@@ -27,7 +27,7 @@ def ran(pid):
     return total
 
 
-def exact(arm, clients, rate, is_stamped, places, binaries, output):
+def exact(arm, clients, rate, is_stamped, places, binaries, output, is_even=False):
     """One sample with the client that never sleeps."""
     # As in apart175.py, a fresh copy, because a file that stays keeps the same memory pages for the whole job.
     fresh = output / "server"
@@ -51,7 +51,7 @@ def exact(arm, clients, rate, is_stamped, places, binaries, output):
             port = line.split()[1]
 
             def load(requests):
-                command = [binaries["exact"], port, clients, run.RATE_BATCH, rate, requests, len(places["client"]), int(is_stamped)]
+                command = [binaries["exact"], port, clients, run.RATE_BATCH, rate, requests, len(places["client"]), int(is_stamped), int(is_even)]
                 command, client_env = run.pinned([str(part) for part in command], env, places["client"])
                 done = subprocess.run(command, capture_output=True, text=True, env=client_env, timeout=60)
                 if done.returncode:
