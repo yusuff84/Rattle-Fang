@@ -1,0 +1,105 @@
+name: Both parts with the unchanged comparison of master
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  BUILDS: 52822715621
+  MASTER: 4d66fbbd91c2432525e75173d8f07b8dca652f25
+  BOTH: 79131e7e0bafd79ea36b97252474c00f7a8571f5
+jobs:
+  # benchmarks/apart.py of master without a change, for master and for both parts on the same runner.
+  official:
+    runs-on: ubuntu-24.04
+    name: official (${{ matrix.sample }})
+    timeout-minutes: 300
+    env:
+      RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+      SAMPLE: ${{ matrix.sample }}
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # As in benchmarks.yml. The comparison records the version of Bazel.
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          run-id: ${{ env.BUILDS }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bin
+      - name: Compare master and both parts with Axum
+        run: |
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket'
+          chmod +x "$RUNNER_TEMP"/bin/*; sha256sum "$RUNNER_TEMP"/bin/*
+          git worktree add --detach "$RUNNER_TEMP/tree-base" "$MASTER"
+          git worktree add --detach "$RUNNER_TEMP/tree-both" "$BOTH"
+          diff -r "$RUNNER_TEMP/tree-base/benchmarks" "$RUNNER_TEMP/tree-both/benchmarks"
+          (cd "$RUNNER_TEMP/tree-base/benchmarks/axum" && rustup toolchain install "$(awk -F '"' '$1 == "channel = " {print $2}' rust-toolchain.toml)" --profile minimal && rustc --version)
+          # The comparison records the version of Bazel, and its network namespace cannot download Bazel.
+          for name in base both; do (cd "$RUNNER_TEMP/tree-$name" && bazel --version); done
+          for name in base both; do
+            mkdir "$RUNNER_TEMP/$name"
+            cp "$RUNNER_TEMP/bin/$name" "$RUNNER_TEMP/$name/fang"; cp "$RUNNER_TEMP/bin/$name" "$RUNNER_TEMP/$name/fang-copy"
+            cp "$RUNNER_TEMP/bin/$name-slow" "$RUNNER_TEMP/$name/slow"; cp "$RUNNER_TEMP/bin/axum" "$RUNNER_TEMP/bin/client" "$RUNNER_TEMP/$name/"
+          done
+          # As in benchmarks.yml, 1,024 clients need this limit.
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
+          sudo ip netns add latency
+          sudo ip -n latency link set lo up
+          order=(base both); ((SAMPLE % 2)) || order=(both base)
+          status=0
+          for name in "${order[@]}"; do
+            cd "$RUNNER_TEMP/tree-$name"
+            date -u; echo "== $name on $(git rev-parse HEAD)"
+            sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              nsenter --net=/run/netns/latency --setuid "$(id -u)" --setgid "$(id -g)" \
+              env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/apart.py run --bin-dir "$RUNNER_TEMP/$name" --output "$RUNNER_TEMP/results/out-$name" || status=1
+            cat "$RUNNER_TEMP/results/out-$name/summary.md" || true
+          done
+          date -u; exit "$status"
+      - name: Keep only the values that the pool needs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/keep"
+          for name in base both; do
+            mkdir -p "$RUNNER_TEMP/keep/out-$name"
+            cp "$RUNNER_TEMP/results/out-$name"/{apart-results.json,summary.md} "$RUNNER_TEMP/keep/out-$name/" || true
+          done
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: apart-${{ matrix.sample }}
+          path: ${{ runner.temp }}/keep/
+  pool:
+    needs: official
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: apart-*
+          path: ${{ runner.temp }}/results
+      - name: Pool the runners with the checks of the comparison
+        run: python3 -I .github/side/pool187.py "$RUNNER_TEMP/results" base both | tee -a "$GITHUB_STEP_SUMMARY"
