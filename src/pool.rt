@@ -40,6 +40,7 @@ mod identity;
 mod due_policy;
 mod extra_budget;
 pub(super) mod completion;
+pub(super) mod ready;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
