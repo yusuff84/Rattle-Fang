@@ -1,0 +1,120 @@
+name: Repeat the test that failed once on three CPUs
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  TEST: fang::pool::extra_tests::another_worker_serves_requests_while_one_waits_for_a_client
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      REVISION: 676e2746d20e8a21cd565d4e3d63ca29dab94afc
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          cp -r .github/side "$RUNNER_TEMP/side"
+          git checkout --detach "$REVISION"
+          git log -1 --format='%H %s'
+          python3 -I "$RUNNER_TEMP/side/patch197.py" "$GITHUB_WORKSPACE"
+          git diff
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      # The proofs of the pinned standard library, made like those of proof-cache.yml. No result of Fang is among them.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rattle-proofs
+          run-id: 52426585879
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/proofs
+      - name: Unpack the proofs of the standard library
+        run: |
+          mkdir -p "$HOME/.cache/rattle-proofs"
+          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
+          rm -r "$RUNNER_TEMP/proofs"; du -sh "$HOME/.cache/rattle-proofs"
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the tests
+        run: |
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" //:protocol_test
+          script=$(find -L bazel-bin -maxdepth 1 -name 'protocol_test.sh' | head -1); cat "$script"
+          read -r _ runner harness io_harness list _ < <(grep '^exec ' "$script")
+          mkdir -p "$RUNNER_TEMP/tests"; cd "$script.runfiles/_main" || cd "$script.runfiles"/*/
+          cp -L "$runner" "$RUNNER_TEMP/tests/run_tests.sh"; cp -L "$harness" "$RUNNER_TEMP/tests/harness"
+          cp -L "$io_harness" "$RUNNER_TEMP/tests/io_harness"; cp -L "$list" "$RUNNER_TEMP/tests/list"
+          cd "$RUNNER_TEMP/tests"; ls -la; wc -l list; grep -F "$TEST" list
+          tar -czf "$RUNNER_TEMP/tests.tgz" -C "$RUNNER_TEMP" tests
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tests197
+          path: ${{ runner.temp }}/tests.tgz
+  repeat:
+    needs: build
+    runs-on: ubuntu-24.04
+    name: repeat (${{ matrix.cpus }}, ${{ matrix.load }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpus: '0-2', load: suite, copies: 1 }
+          - { cpus: '0-2', load: none, copies: 1 }
+          - { cpus: '0-2', load: copies, copies: 3 }
+          - { cpus: '0-3', load: suite, copies: 1 }
+          - { cpus: '0,1', load: suite, copies: 1 }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: tests197
+          path: ${{ runner.temp }}/archive
+      - name: Repeat it for 25 minutes
+        run: |
+          uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem net.ipv4.tcp_mem
+          tar -xzf "$RUNNER_TEMP/archive/tests.tgz" -C "$RUNNER_TEMP"; cd "$RUNNER_TEMP/tests"
+          read -r number name expected < <(grep -F " $TEST" list); echo "test $number $name $expected"
+          program=./harness; status=0; ./harness "$number" || status=$?
+          if [ "$status" = 52 ]; then program=./io_harness; status=0; ./io_harness "$number" || status=$?; fi
+          echo "$program ends with status $status"
+          if [ '${{ matrix.load }}' = suite ]; then
+            (while true; do taskset -c '${{ matrix.cpus }}' bash run_tests.sh ./harness ./io_harness list 20 > "$RUNNER_TEMP/suite.log" 2>&1 || cp "$RUNNER_TEMP/suite.log" "$RUNNER_TEMP/suite.failed.$SECONDS"; echo "$SECONDS" >> "$RUNNER_TEMP/suite.rounds"; done) &
+          fi
+          python3 -I "$GITHUB_WORKSPACE/.github/side/stall197.py" '${{ matrix.cpus }}' '${{ matrix.copies }}' 1500 "$program" "$number"
+          if [ '${{ matrix.load }}' = suite ]; then
+            wc -l "$RUNNER_TEMP/suite.rounds"
+            for log in "$RUNNER_TEMP"/suite.failed.*; do [ -e "$log" ] || continue; echo "== $log"; grep -E 'FAILED|panicked|failed$|Err|no end' "$log" | head; done
+          fi
+  plain:
+    runs-on: ubuntu-24.04
+    name: plain (${{ matrix.cpus }}, ${{ matrix.copies }})
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { cpus: '0-2', copies: 1 }
+          - { cpus: '0-2', copies: 3 }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Repeat the same exchange without Fang for 15 minutes
+        run: |
+          uname -r; lscpu | grep -E 'Model name|^CPU\(s\)'; sysctl net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+          cc -O2 -Wall -Wextra -pthread -o "$RUNNER_TEMP/large" .github/side/large197.c
+          status=0; "$RUNNER_TEMP/large" || status=$?; echo "ends with status $status"
+          python3 -I .github/side/stall197.py '${{ matrix.cpus }}' '${{ matrix.copies }}' 900 "$RUNNER_TEMP/large"
