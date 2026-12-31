@@ -214,32 +214,36 @@ pub(super) struct Pace {
     /// Counts the patrols, and the workers that have been active since the last one began and do not rest.
     round: u32,
     active: usize,
-    /// The CPUs, if there are several and the process may use no others. Each has the berth of its place in this list.
-    cpu_list: Vec<u32>,
+}
+
+/// Where the workers rest.
+pub(super) struct Berths {
+    /// The CPUs that the process may use. Each has the berth of its place in this list.
+    cpus: Vec<u32>,
     /// How many workers rest in each berth, without those that were called, and how many of these have not woken yet.
     resting: [usize; BERTHS],
     called: [usize; BERTHS],
 }
 
-/// The CPUs that this process may use. Empty if there are not so many.
-fn list_cpus(count: usize) -> Vec<u32> {
-    let mut list = Vec::new();
-    if count < 2 { return list; }
-    let Some(mask) = readiness::allowed_cpus() else { return list };
-    for cpu in 0..1024usize {
-        if (mask[cpu / 8] >> (cpu % 8)) & 1 != 0 { list.push(cpu as u32); }
+impl Berths {
+    /// None if all workers share one berth, because the process may use only one CPU or the kernel does not tell
+    /// which ones.
+    pub(super) fn new(count: usize) -> Option<Self> {
+        if count < 2 || count > BERTHS { return None; }
+        let mask = readiness::allowed_cpus()?;
+        let mut cpus = Vec::new();
+        for cpu in 0..8 * mask.len() {
+            if (mask[cpu / 8] >> (cpu % 8)) & 1 != 0 { cpus.push(cpu as u32); }
+        }
+        if cpus.len() != count { return None; }
+        Some(Self { cpus, resting: [0; BERTHS], called: [0; BERTHS] })
     }
-    if list.len() != count { list.clear(); }
-    list
-}
 
-impl Pace {
     /// The berth of the CPU that runs this thread.
     fn here(&self) -> usize {
-        if self.cpu_list.is_empty() { return 0; }
         let Some(cpu) = readiness::current_cpu() else { return 0 };
-        for berth in 0..self.cpu_list.len() {
-            if self.cpu_list[berth] == cpu { return berth; }
+        for berth in 0..self.cpus.len() {
+            if self.cpus[berth] == cpu { return berth; }
         }
         0
     }
@@ -272,7 +276,9 @@ impl Pace {
     pub(super) fn get_up(&mut self, berth: usize) { self.resting[berth] = self.resting[berth].saturating_sub(1); }
 
     pub(super) fn answer(&mut self, berth: usize) { self.called[berth] -= 1; }
+}
 
+impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
@@ -281,7 +287,6 @@ impl Pace {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
             overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0,
             taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
-            cpu_list: list_cpus(cpus), resting: [0; BERTHS], called: [0; BERTHS],
         })
     }
 
@@ -607,7 +612,7 @@ impl Worker for OnDemand {
             Need::Nothing => None,
             Need::Watcher => watch.call(),
             // It does not wait for reports, so it has no place in the watch.
-            Need::Patrol => Some(watch.pace.as_ref().map_or(0, |pace| pace.beside())),
+            Need::Patrol => Some(watch.beside()),
         }
     }
     fn only_looks(&self) -> bool { self.only_looks }
@@ -911,7 +916,9 @@ fn workers_without_a_pace_call_in_advance() {
         assert_eq!(worker.places(&mut None), WATCHERS);
         assert!(worker.look(&mut None, false));
         for (watchers, is_called, rest) in [(0, true, Rest::Not), (1, false, Rest::UntilCall)] {
-            let mut watch = Watch { watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None };
+            let mut watch = Watch {
+                watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None, berths: None,
+            };
             assert_eq!((watchers, worker.take(&mut watch).is_some()), (watchers, is_called));
             // Either way one worker waits then.
             assert_eq!((watch.watchers, watch.called == 1, watch.resting == 0), (1, is_called, is_called));

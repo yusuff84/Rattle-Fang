@@ -46,7 +46,7 @@ pub(super) mod ready;
 #[cfg(test)]
 mod extra_tests;
 use extra_budget::{ExtraBudget, ExtraPermit, Kind as ExtraKind};
-use pace::{Habits, InAdvance, OnDemand, Pace, Rest, Run, Worker, BERTHS};
+use pace::{Berths, Habits, InAdvance, OnDemand, Pace, Rest, Run, Worker, BERTHS};
 #[cfg(test)]
 use pace::WATCHERS;
 
@@ -205,6 +205,9 @@ struct Watch {
     /// Lets the workers call each other on demand. Without it they always call in advance. It has its own
     /// memory, so that every worker finds the lock and the counts above close together.
     pace: Option<Box<Pace>>,
+    /// Where the workers rest. None if all of them share one berth. It outlives the pace, because workers still
+    /// rest when that ends.
+    berths: Option<Box<Berths>>,
 }
 
 /// What a worker does that has come back for a report.
@@ -236,19 +239,19 @@ impl Watch {
         self.resting -= 1;
         self.called += 1;
         self.watchers += 1;
-        Some(self.pace.as_mut().map_or(0, |pace| pace.call()))
+        Some(self.berths.as_mut().map_or(0, |berths| berths.call()))
     }
 
     /// A worker rests from now on. Returns its berth.
     fn settle(&mut self) -> usize {
         self.resting += 1;
-        self.pace.as_mut().map_or(0, |pace| pace.settle())
+        self.berths.as_mut().map_or(0, |berths| berths.settle())
     }
 
     /// Whether a worker in this berth has been called.
     fn is_called(&self, berth: usize) -> bool {
-        match &self.pace {
-            Some(pace) => pace.is_called(berth),
+        match &self.berths {
+            Some(berths) => berths.is_called(berth),
             None => self.called != 0,
         }
     }
@@ -256,14 +259,17 @@ impl Watch {
     /// A worker in this berth goes, although nobody has called it.
     fn get_up(&mut self, berth: usize) {
         self.resting -= 1;
-        if let Some(pace) = &mut self.pace { pace.get_up(berth); }
+        if let Some(berths) = &mut self.berths { berths.get_up(berth); }
     }
 
     /// It has been called.
     fn answer(&mut self, berth: usize) {
         self.called -= 1;
-        if let Some(pace) = &mut self.pace { pace.answer(berth); }
+        if let Some(berths) = &mut self.berths { berths.answer(berth); }
     }
+
+    /// The berth of a resting worker, on another CPU if possible.
+    fn beside(&self) -> usize { self.berths.as_ref().map_or(0, |berths| berths.beside()) }
 }
 
 struct AdaptiveWorkers {
@@ -360,7 +366,9 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
-            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0, pace: None }),
+            watch: Mutex::new(Watch {
+                watchers: 0, resting: 0, called: 0, retiring: 0, live: 0, pace: None, berths: None,
+            }),
             call: [Condvar::new(), Condvar::new(), Condvar::new()],
             gate: Mutex::new(None),
             open: Arc::new(AtomicBool::new(true)),
@@ -393,7 +401,9 @@ impl<'a> Pool<'a> {
     pub(super) fn call_on_demand(&mut self, cpus: usize, workers: usize) {
         let pace = Pace::new(cpus, workers);
         self.habits = pace.as_ref().map(|_| Habits::new());
-        self.watch.lock().unwrap().pace = pace.map(Box::new);
+        let mut watch = self.watch.lock().unwrap();
+        watch.berths = if pace.is_some() { Berths::new(cpus).map(Box::new) } else { None };
+        watch.pace = pace.map(Box::new);
     }
 
     /// Who hears from a worker that answers requests now. None if the workers always call in advance.
@@ -2589,7 +2599,9 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // Eight workers on four CPUs.
     for (watchers, resting, crowded) in [(0, 0, true), (2, 1, true), (2, 2, false), (1, 7, false)] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0, pace: None };
+        *pool.watch.lock().unwrap() = Watch {
+            watchers, resting, called: 0, retiring: 0, live: 0, pace: None, berths: None,
+        };
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
@@ -2605,7 +2617,9 @@ fn a_worker_lets_others_run_only_if_they_are_too_many_and_it_has_worked_long_eno
     thread::sleep(Duration::from_millis(1));
     // Two workers on one CPU. The one that is not here waits for reports or is busy too.
     for watchers in [0, 1] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting: 0, called: 0, retiring: 0, live: 0, pace: None };
+        *pool.watch.lock().unwrap() = Watch {
+            watchers, resting: 0, called: 0, retiring: 0, live: 0, pace: None, berths: None,
+        };
         for (micros, is_tired) in [(99, false), (100, true)] {
             let now = pace::later(pool.epoch, micros);
             let is_crowded = watchers == 0;
@@ -2681,13 +2695,17 @@ fn adaptive_growth_rechecks_watcher_capacity() {
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
     pool.enable_adaptive(2, 4, Some(2));
-    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2, pace: None };
+    *pool.watch.lock().unwrap() = Watch {
+        watchers: 2, resting: 0, called: 0, retiring: 0, live: 2, pace: None, berths: None,
+    };
     assert_eq!(pool.reserve_growth(1, 1), 0);
     assert_eq!(pool.reserve_growth(1, 2), 1);
     pool.cancel_worker_reservations(1);
     assert_eq!(pool.reserve_growth(9, 2), 2);
     pool.cancel_worker_reservations(2);
-    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2, pace: None };
+    *pool.watch.lock().unwrap() = Watch {
+        watchers: 1, resting: 1, called: 0, retiring: 0, live: 2, pace: None, berths: None,
+    };
     assert_eq!(pool.reserve_growth(2, 1), 0);
 }
 
