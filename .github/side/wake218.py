@@ -13,9 +13,19 @@ import run
 CLIENTS, SERVER_CPUS, SECOND = 64, 2, 1_000_000_000
 ARMS = ("fang", "same", "axum")  # `same` is a copy of `fang`.
 CELLS = ("50s", "65s", "80s", "50e", "65e", "80e")
-# One request of the tracer: see wake.h.
-RECORD = struct.Struct("<9Q4I4B4x")
-SENT, LEFT, ARRIVED, WAKING, RUNNING, READ, ANSWERED, RETURNED, RECEIVED, PORT, WOKEN, READER, WRITER, WAKES, FROM_IDLE, CLIENT_CPU, SERVER_CPU = range(17)
+# One request and one step of the tracer: see wake.h.
+RECORD, STEP = struct.Struct("<9Q4I5B3x"), struct.Struct("<QIIBBB5x")
+FIELDS = ("sent", "left", "arrived", "waking", "running", "read", "answered", "returned", "received", "port", "woken", "reader", "writer", "wakes", "from_idle",
+          "client_cpu", "server_cpu", "answer_cpu")
+SENT, LEFT, ARRIVED, WAKING, RUNNING, READ, ANSWERED, RETURNED, RECEIVED, PORT, WOKEN, READER, WRITER, WAKES, FROM_IDLE, CLIENT_CPU, SERVER_CPU, ANSWER_CPU = range(18)
+RUNS, WOKEN_BY_CLIENT, WOKEN_BY_SERVER, WOKEN_BY_OTHERS = range(4)
+IDLE, OTHERS = 0, 1  # In place of a thread id.
+# What the CPUs of the server do while a request waits for its read:
+#   coming   one is free, and a woken or interrupted server thread has not started on it yet
+#   nobody   one is free, and no server thread is on its way
+#   stopped  none is free, and one runs another program or shows no step of the server thread on it for at least 50 µs
+#   busy     none is free, and both make progress with server threads
+WAITS, STOP_NS = ("coming", "nobody", "stopped", "busy"), 50_000
 # The parts of a request on the wire, in order. Their sum is the time from the send of the client to the end of its check.
 STAGES = ("send", "claim", "serve", "return", "read", "check")
 tracer = None  # The path of the tracer while a sample is traced.
@@ -25,8 +35,8 @@ plain_phase = run.request_phase
 def traced_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named):
     if phase != "measurement" or tracer is None:
         return plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
-    server = rest[1]
-    process = subprocess.Popen(["sudo", str(tracer), f"{tracer}.bpf.o", str(port), str(server), str(logs / "requests.bin")],
+    server, cpus = rest[1], sum(1 << cpu for cpu in rest[2]["cpus"]["server"])
+    process = subprocess.Popen(["sudo", str(tracer), f"{tracer}.bpf.o", str(port), str(server), str(cpus), str(logs / "requests.bin"), str(logs / "steps.bin")],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     if process.stdout.readline() != "ready\n":
         raise RuntimeError(f"the tracer did not start: {process.wait()}")
@@ -42,8 +52,9 @@ def traced_phase(client, port, workload, clients, per_client, batch, logs, phase
 
 
 def match(raw, records, begin, rate):
-    """Give each request of the client its record by the time of its send. A connection is a port and a run of up to 64 requests. It is found by the
-    times of a few sends, so that two threads which send at the same moment do not mix up their requests, and a lost record shifts nothing."""
+    """Give each request of the client its record. A connection is a port and a run of up to 64 requests. Its port is the one whose sends and reads
+    come closest to those that the client reports, over the first 16 requests of the run. Each request then takes the record of this port at its own time,
+    so a lost record shifts nothing."""
     count = len(raw["latency_ns"])
     per_client = count // CLIENTS
     late, blocked, dial = raw["late_ns"], raw["blocked_ns"], raw["dial_ns"]
@@ -53,27 +64,31 @@ def match(raw, records, begin, rate):
         lines.setdefault(record[PORT], []).append(record)
     times = {port: [record[SENT] for record in line] for port, line in lines.items()}
     found, gaps, unknown = [None] * count, [], 0
+
+    def distance(port, probes):
+        line, sends, apart = lines[port], times[port], []
+        for sent, end in probes:
+            place = bisect.bisect_left(sends, sent - 1000)
+            apart.append(abs(sends[place] - sent) + abs(end - line[place][RECEIVED]) if place < len(sends) else 10**12)
+        return statistics.median(apart)
+
     for client in range(CLIENTS):
-        expected = [begin + (number * CLIENTS + client) * SECOND // rate + blocked[client * per_client + number]
-                    + late[client * per_client + number] + dial[client * per_client + number] for number in range(per_client)]
+        due = [begin + (number * CLIENTS + client) * SECOND // rate for number in range(per_client)]
+        own = range(client * per_client, (client + 1) * per_client)
+        expected = [at + blocked[index] + late[index] + dial[index] for at, index in zip(due, own)]
+        ends = [at + raw["latency_ns"][index] for at, index in zip(due, own)]
         firsts = [number for number in range(per_client) if not number or dial[client * per_client + number]] + [per_client]
         for first, end in zip(firsts, firsts[1:]):
-            best = None
-            for anchor in range(first, min(first + 3, end)):
-                probe = expected[anchor:min(anchor + 8, end)]
-                for index in range(bisect.bisect_left(starts, probe[0] - 1000), len(records)):
-                    if starts[index] > probe[0] + 1_000_000:
-                        break
-                    line = times[records[index][PORT]]
-                    near = [bisect.bisect_left(line, time - 1000) for time in probe]
-                    distance = statistics.median(abs(line[place] - time) if place < len(line) else 10**12 for place, time in zip(near, probe))
-                    if best is None or distance < best[0]:
-                        best = distance, records[index][PORT]
-                    if distance < 3000:
-                        break
-                if best is not None and best[0] < 3000:
+            best, probes = None, list(zip(expected[first:end], ends[first:end]))[:16]
+            for reach in (20_000, 1_000_000):
+                ports = {}
+                for sent, _ in probes[:3]:
+                    for index in range(bisect.bisect_left(starts, sent - 1000), bisect.bisect_right(starts, sent + reach)):
+                        ports[records[index][PORT]] = True
+                best = min(((distance(port, probes), port) for port in ports), default=None)
+                if best is not None and best[0] < 10_000:
                     break
-            if best is None or best[0] > 20_000:
+            if best is None or best[0] > 50_000:
                 unknown += 1
                 continue
             line, sends = lines[best[1]], times[best[1]]
@@ -96,9 +111,84 @@ def spread(values):
     return {"p50": at(ordered, 500), "p90": at(ordered, 900), "p99": at(ordered, 990), "p99.9": at(ordered, 999), "mean": round(statistics.fmean(ordered) / 1000, 3)} if ordered else {}
 
 
-def analyze(logs, rate):
+class Timeline:
+    """How long the CPUs of the server were in each of the states of WAITS, for any interval."""
+
+    def __init__(self, steps, records, cpus):
+        steps = sorted(steps)
+        progress = {cpu: [] for cpu in cpus}
+        for time, _, _, cpu, kind, _ in steps:
+            if cpu in progress and kind in (RUNS, WOKEN_BY_SERVER):
+                progress[cpu].append(time)
+        for record in records:
+            for time, cpu in ((record[READ], record[SERVER_CPU]), (record[ANSWERED], record[ANSWER_CPU])):
+                if time and cpu in progress:
+                    progress[cpu].append(time)
+        # A change is a time, then what changes by how much: free CPUs, CPUs that are stopped or run others, threads that are ready without a CPU.
+        changes, now, ready = [], {}, set()
+        for cpu in cpus:
+            before = next((step[2] for step in steps if step[3] == cpu and step[4] == RUNS), OTHERS)
+            now[cpu] = before
+            changes.append((0, int(before == IDLE), int(before == OTHERS), 0))
+        spans = {cpu: [] for cpu in cpus}  # When a server thread is on this CPU.
+        since = {cpu: 0 for cpu in cpus}
+        for time, thread, before, cpu, kind, still in steps:
+            if kind != RUNS:
+                if thread not in ready and thread not in now.values():
+                    ready.add(thread)
+                    changes.append((time, 0, 0, 1))
+                continue
+            old = now[cpu]
+            if old > OTHERS:
+                spans[cpu].append((since[cpu], time))
+            now[cpu], since[cpu] = thread, time
+            count = 0
+            if thread > OTHERS and thread in ready:
+                ready.discard(thread)
+                count -= 1
+            if before > OTHERS and still and before not in ready:
+                ready.add(before)
+                count += 1
+            changes.append((time, (thread == IDLE) - (old == IDLE), (thread == OTHERS) - (old == OTHERS), count))
+        self.stops = []
+        for cpu in cpus:
+            if now[cpu] > OTHERS:
+                spans[cpu].append((since[cpu], 1 << 63))
+            times, at = sorted(progress[cpu]), 0
+            for start, end in zip(times, times[1:]):
+                if end - start < STOP_NS:
+                    continue
+                while at < len(spans[cpu]) and spans[cpu][at][1] < end:
+                    at += 1
+                if at < len(spans[cpu]) and spans[cpu][at][0] <= start:
+                    self.stops.append((start, end))
+                    changes += [(start, 0, 1, 0), (end, 0, -1, 0)]
+        changes.sort()
+        self.times, self.state, sums = [], [], [0, 0, 0, 0]
+        self.sums = []
+        free = stopped = waiting = last = state = 0
+        for time, one, two, three in changes:
+            sums[state] += time - last
+            free, stopped, waiting, last = free + one, stopped + two, waiting + three, time
+            state = (0 if waiting else 1) if free else 2 if stopped else 3
+            self.times.append(time)
+            self.state.append(state)
+            self.sums.append(tuple(sums))
+
+    def until(self, time):
+        place = bisect.bisect_right(self.times, time) - 1
+        sums = list(self.sums[place])
+        sums[self.state[place]] += time - self.times[place]
+        return sums
+
+    def between(self, start, end):
+        return [b - a for a, b in zip(self.until(start), self.until(end))]
+
+
+def analyze(logs, rate, cpus):
     raw, counters = json.loads((logs / "measurement.json").read_bytes()), json.loads((logs / "tracer.json").read_text())
     records = list(RECORD.iter_unpack((logs / "requests.bin").read_bytes()))
+    steps = list(STEP.iter_unpack((logs / "steps.bin").read_bytes()))
     begin = counters["begin_ns"]
     found, gaps, unknown = match(raw, records, begin, rate)
     count = len(found)
@@ -117,7 +207,8 @@ def analyze(logs, rate):
                          whole=raw["latency_ns"][index], before=raw["blocked_ns"][index] + raw["late_ns"][index] + raw["dial_ns"][index],
                          loop=client % loops, wire=raw["wire_ns"][index], late=raw["late_ns"][index]))
     result = dict(requests=count, matched=len(rows), unknown_connections=unknown, counters={k: v for k, v in counters.items() if k != "begin_ns"},
-                  negative=sum(min(row["stages"]) < 0 for row in rows), gap=spread(gaps),
+                  negative=sum(min(row["stages"]) < 0 for row in rows), used=len({(row["record"][SENT], row["record"][PORT]) for row in rows}),
+                  gap=spread(gaps), least_gap=min(gaps) / 1000,
                   # The client takes this time from the timestamps of the kernel, without the tracer.
                   wire_minus_trace=spread([row["wire"] - row["server"] for row in rows]))
     kept = [row for row in rows if not row["first"]]
@@ -149,6 +240,19 @@ def analyze(logs, rate):
                                        # The mean over all of these requests, so requests without a wake count as zero.
                                        delay=round(sum(delays) / len(slow) / 1000, 3),
                                        longest={stage: round(sum(max(range(6), key=row["stages"].__getitem__) == i for row in slow) / len(slow), 4) for i, stage in enumerate(STAGES)})
+    timeline = Timeline(steps, records, cpus)
+    first, last = min(record[SENT] for record in records), max(record[RECEIVED] for record in records)
+    result["steps"] = len(steps)
+    result["whole_run"] = {name: round(value / (last - first), 4) for name, value in zip(WAITS, timeline.between(first, last))}
+    result["stops"] = dict(count=len(timeline.stops), share=round(sum(end - start for start, end in timeline.stops) / (last - first) / len(cpus), 5),
+                           longest_us=max((end - start for start, end in timeline.stops), default=0) / 1000)
+    edge = sorted(row["server"] for row in kept)[(len(kept) * 990 + 999) // 1000 - 1]
+    result["waits"] = {}
+    for name, part in (("all", kept), ("slowest", [row for row in kept if row["server"] >= edge])):
+        sums = [0, 0, 0, 0]
+        for row in part:
+            sums = [a + b for a, b in zip(sums, timeline.between(row["record"][ARRIVED], row["record"][READ]))]
+        result["waits"][name] = {state: round(value / len(part) / 1000, 3) for state, value in zip(WAITS, sums)}
     # Is the next send of the same client thread later after a send that woke a thread?
     after = {True: [], False: []}
     lines = {}
@@ -165,10 +269,10 @@ def store(logs, folder, name):
     """Keep the records column by column, because these compress well: 64-bit times of the send, then 32-bit differences to it, then the other fields."""
     folder.mkdir(exist_ok=True)
     columns = list(zip(*sorted(RECORD.iter_unpack((logs / "requests.bin").read_bytes()))))
-    names = ("sent", "left", "arrived", "waking", "running", "read", "answered", "returned", "received", "port", "woken", "reader", "writer", "wakes", "from_idle",
-             "client_cpu", "server_cpu")
+    with gzip.open(folder / f"{name}.steps.gz", "wb", 6) as file:
+        file.write((logs / "steps.bin").read_bytes())
     with gzip.open(folder / f"{name}.requests.gz", "wb", 6) as file:
-        file.write(json.dumps(dict(columns=names, count=len(columns[0]), first="int64", others="int32, times as differences to sent, -1 if there is none")).encode() + b"\n")
+        file.write(json.dumps(dict(columns=FIELDS, count=len(columns[0]), first="int64", others="int32, times as differences to sent, -1 if there is none")).encode() + b"\n")
         file.write(array.array("q", columns[0]).tobytes())
         for number, column in enumerate(columns[1:], 1):
             values = [time - sent if time else -1 for time, sent in zip(column, columns[0])] if number < PORT else column
@@ -193,15 +297,16 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=
     if row["status"] == "passed":
         measurement, resources = row["measurement"], run.latency_metrics(row)
         result.update(rps=round(measurement["requests_per_second"]), **{name: round(resources[name], 4) for name in (
-            "server_cpu_us_per_request", "client_cpu_us_per_request", "server_switches_per_request") if resources[name] is not None})
+            "server_cpu_us_per_request", "client_cpu_us_per_request", "server_switches_per_request", "server_peak_rss_mib") if resources[name] is not None})
         if "rate" in diagnostic:
             raw, load = json.loads((logs / "measurement.json").read_bytes()), measurement["load"]
-            result.update({name: round(value, 3) for name, value in apart.request_times(raw, CLIENTS, diagnostic["rate"]).items()})
+            result.update({name: round(value, 3) for name, value in apart.request_times(raw, CLIENTS, diagnostic["rate"]).items()},
+                          latency_p95_us=round(1000 * measurement["latency_ms"]["p95"], 3))
             kept = sorted(time for time, dial in zip(raw["wire_ns"], raw["dial_ns"]) if not dial)
             result.update(kept_p50_us=at(kept, 500), kept_p99_us=at(kept, 990), late_p99_us=round(1000 * load["late_p99_ms"], 3),
                           rate_met=load["rate_met"], client_limits=load["client_limits"], client_cpu_share=round(load["client_cpu_share"], 4))
             if traced:
-                result["trace"] = analyze(logs, diagnostic["rate"])
+                result["trace"] = analyze(logs, diagnostic["rate"], diagnostic["cpus"]["server"])
                 if keep:
                     store(logs, output.parent / "raw", f"{cell}-{repetition}-{arm}")
     shutil.rmtree(logs, ignore_errors=True)

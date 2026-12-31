@@ -1,4 +1,4 @@
-name: Trial of a trace that follows each request of 64 clients
+name: Second trial of a trace that follows each request of 64 clients
 on:
   push:
     branches: [chore/425-sweep]

@@ -27,11 +27,18 @@ struct { __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); __uint(max_entries, 1); __type
 struct { __uint(type, BPF_MAP_TYPE_HASH); __uint(max_entries, 4096); __type(key, __u32); __type(value, __u32); } woken SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY); __uint(max_entries, COUNTERS); __type(key, __u32); __type(value, __u64); } counters SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 64 * 1024 * 1024); } finished SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 64 * 1024 * 1024); } steps SEC(".maps");
 
 static __always_inline void count(__u32 name)
 {
     __u64 *value = bpf_map_lookup_elem(&counters, &name);
     if (value) ++*value;
+}
+
+static __always_inline void note(__u8 kind, __u32 thread, __u32 before, __u8 ready)
+{
+    struct step step = {.time = bpf_ktime_get_ns(), .thread = thread, .before = before, .cpu = bpf_get_smp_processor_id(), .kind = kind, .ready = ready};
+    if (bpf_ringbuf_output(&steps, &step, sizeof(step), BPF_RB_NO_WAKEUP)) count(LOST);
 }
 
 static __always_inline struct request *at(__u32 port)
@@ -56,6 +63,7 @@ int BPF_PROG(send_begins, struct sock *sk)
         struct request *r = at(far);
         if (r && r->read && !r->answered) {
             r->writer = (__u32)bpf_get_current_pid_tgid();
+            r->answer_cpu = bpf_get_smp_processor_id();
             r->answered = bpf_ktime_get_ns();
         }
     }
@@ -103,9 +111,12 @@ int BPF_PROG(waking, struct task_struct *thread)
 {
     __u32 zero = 0;
     if (thread->tgid != settings.server) return 0;
-    if (bpf_get_current_pid_tgid() >> 32 == settings.server) count(SERVER_WAKES_ITSELF);
+    bool itself = bpf_get_current_pid_tgid() >> 32 == settings.server;
+    if (itself) count(SERVER_WAKES_ITSELF);
     __u32 *port = bpf_map_lookup_elem(&arriving, &zero);
-    if (!port || !*port) return 0;
+    bool arrival = port && *port;
+    note(arrival ? WOKEN_BY_CLIENT : itself ? WOKEN_BY_SERVER : WOKEN_BY_OTHERS, thread->pid, 0, 0);
+    if (!arrival) return 0;
     struct request *r = at(*port);
     if (!r) return 0;
     if (r->wakes < 255) ++r->wakes;
@@ -119,9 +130,13 @@ int BPF_PROG(waking, struct task_struct *thread)
 }
 
 SEC("tp_btf/sched_switch")
-int BPF_PROG(switches, bool preempted, struct task_struct *before, struct task_struct *next)
+int BPF_PROG(switches, bool preempted, struct task_struct *before, struct task_struct *next, unsigned int state)
 {
-    if (next->tgid != settings.server) return 0;
+    __u32 cpu = bpf_get_smp_processor_id();
+    if (cpu > 63 || !(settings.cpus >> cpu & 1)) return 0;
+    bool from = before->tgid == settings.server, to = next->tgid == settings.server;
+    note(RUNS, to ? next->pid : next->pid ? OTHERS : IDLE, from ? before->pid : before->pid ? OTHERS : IDLE, from && (preempted || !state));
+    if (!to) return 0;
     count(SERVER_SWITCHES);
     __u32 id = next->pid, *port = bpf_map_lookup_elem(&woken, &id);
     if (!port) return 0;
