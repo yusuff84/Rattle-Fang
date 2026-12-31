@@ -93,6 +93,7 @@ jobs:
         with: {name: server-tools, path: '${{ runner.temp }}/bin', retention-days: 14}
   instructions:
     needs: [plan, server]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -105,12 +106,13 @@ jobs:
           chmod +x bin/*
           gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
           set -o pipefail
-          python3 bench187/instructions.py "$RUNNER_TEMP/loader" out $(awk 'NF {print $1 "=bin/" $1}' bench187/revisions) | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench187/instructions.py "$RUNNER_TEMP/loader" out $(for a in $(cut -d' ' -f1 bench187/revisions); do [ -e bin/$a ] && echo $a=bin/$a; done) | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with: {name: instructions, path: out/instructions.json, retention-days: 90}
   cpu:
     needs: [plan, server, tools]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -126,7 +128,7 @@ jobs:
           chmod +x bin/*
           set -o pipefail
           # The same file twice shows the noise between two arms.
-          python3 bench187/cpu.py bin out 12 base=base same=base $(awk 'NF && $1 != "base" {print $1 "=" $1}' bench187/revisions) gin=gin | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 bench187/cpu.py bin out 12 base=base same=base $(for a in $(cut -d' ' -f1 bench187/revisions | grep -vx base); do [ -e bin/$a ] && echo $a=$a; done) gin=gin | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with: {name: 'cpu-${{ matrix.host }}', path: out/cpu.json, retention-days: 90}
