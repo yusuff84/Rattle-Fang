@@ -20,6 +20,7 @@ on:
       - '.bazelversion'
       - '.github/workflows/fang-grpc-server.yml'
   workflow_dispatch:
+  pull_request:
 
 permissions:
   contents: read
