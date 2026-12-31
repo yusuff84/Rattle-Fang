@@ -14,7 +14,7 @@ if [ "$load" = suite ]; then
      echo "$SECONDS" >> suite.rounds
    done) &
 fi
-python3 -I "$here/stall199.py" "$cpus" "$copies" "$seconds" "$program" "$number"
+python3 -I "$here/stall200.py" "$cpus" "$copies" "$seconds" "$program" "$number"
 touch suite.stop; wait
 if [ "$load" = suite ]; then
   echo "rounds of the suite: $(wc -l < suite.rounds)"
