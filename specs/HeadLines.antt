@@ -116,6 +116,11 @@ abbrev pub plain : List ℕ → Bool
 plain [] = true
 plain (byte ∷ line) = not (eqb byte 10) && not (eqb byte 13) && plain line
 
+-- Bytes that don't have `byte` among them.
+abbrev pub without : ℕ → List ℕ → Bool
+without byte [] = true
+without byte (first ∷ rest) = not (eqb first byte) && without byte rest
+
 abbrev pub all_plain : List (List ℕ) → Bool
 all_plain [] = true
 all_plain (line ∷ later) = plain line && all_plain later

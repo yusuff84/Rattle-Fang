@@ -29,7 +29,9 @@ CONTRACTS = (
     ("step", "        self.head -= 1;\n", "", "taken byte not counted"),
     ("step", "                self.fields -= 1;\n", "", "field line not counted"),
     ("run", "        if self.head < most { most = self.head; }\n", "", "run past the head limit"),
-    ("run", " && bytes[count] != b'\\n' {", " {", "run takes a line feed"),
+    ("before", "        at\n", "        at + 1\n", "the searched byte itself counted"),
+    ("plain_start", "        if carriage < count { count = carriage; }\n", "", "run takes a carriage return"),
+    ("plain_start", "        if feed < count { count = feed; }\n", "", "run takes a line feed"),
 )
 
 # A limit changed in the code alone. The contracts follow the constant, so
