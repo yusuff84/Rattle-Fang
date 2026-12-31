@@ -1,0 +1,6 @@
+// Where the server's threads spend their CPU time: 0 is outside system calls, others are the number plus one.
+BEGIN { printf("ready\n"); }
+tracepoint:raw_syscalls:sys_enter /pid == $1/ { @current[tid] = args->id + 1; }
+tracepoint:raw_syscalls:sys_exit /pid == $1/ { @current[tid] = 0; }
+profile:hz:1999 /pid == $1/ { @samples[tid == pid, @current[tid]] = count(); }
+END { clear(@current); }

@@ -1,0 +1,19 @@
+// Work of the server per request, counted in the kernel. $1 is the server's process.
+// The main thread (tid == pid) accepts, the others are workers.
+BEGIN { printf("ready\n"); }
+tracepoint:raw_syscalls:sys_enter /pid == $1/ { @calls[tid == pid, args->id] = count(); }
+tracepoint:syscalls:sys_enter_epoll_wait /pid == $1/ { @waits[args->timeout == 0] = count(); }
+tracepoint:syscalls:sys_exit_epoll_wait /pid == $1/ { @reports[args->ret] = count(); }
+tracepoint:syscalls:sys_enter_epoll_ctl /pid == $1/ { @control[args->op] = count(); }
+tracepoint:syscalls:sys_exit_recvfrom /pid == $1/ { @received[args->ret > 0 ? 1 : args->ret] = count(); }
+tracepoint:syscalls:sys_enter_futex /pid == $1/ { @futex[tid == pid, args->op & 127] = count(); }
+tracepoint:sched:sched_switch /pid == $1/ {
+  @switches[tid == pid, args->prev_state == 0] = count();
+  if (args->prev_state != 0) { @slept[tid] = 1; }
+}
+tracepoint:raw_syscalls:sys_exit /pid == $1 && @slept[tid]/ { @woke[tid] = nsecs; @slept[tid] = 0; }
+tracepoint:syscalls:sys_enter_sched_yield /pid == $1/ {
+  // A turn is 100 us long. A worker that woke later than that has slept during its turn.
+  @yields[@woke[tid] != 0 && nsecs - @woke[tid] < 100000] = count();
+}
+END { clear(@slept); clear(@woke); }

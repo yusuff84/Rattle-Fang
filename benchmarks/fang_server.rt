@@ -1,6 +1,6 @@
 #![dialect(Rust)]
 
-use fang::{AdaptiveConfig, App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status};
+use fang::{AdaptiveConfig, App, ApplicationError, CompletionConfig, ConcurrentConfig, Response, Server, ServerConfig, Status};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -19,6 +19,7 @@ fn main() -> io::Result<()> {
     let mut adaptive = false;
     let mut deferred = false;
     let mut mixed = false;
+    let mut completion = false;
     while let Some(option) = args.next_bytes() {
         if option == b"--backlog=128" && !backlog_set {
             config.listen_backlog = 128;
@@ -35,6 +36,8 @@ fn main() -> io::Result<()> {
             wait_set = true;
         } else if option == b"--mixed" && !mixed {
             mixed = true;
+        } else if option == b"--completion" && !completion {
+            completion = true;
         } else if option == b"--deferred" && !deferred {
             deferred = true;
         } else if option == b"--adaptive" && !adaptive {
@@ -105,6 +108,9 @@ fn main() -> io::Result<()> {
                 quiet_for: Duration::from_secs(1),
                 drain_timeout: Duration::ZERO,
             })
+        } else if completion {
+            server.run_concurrent_with_completion(&router, &stop, limits,
+                CompletionConfig { extra_count: 1024, initialized_bytes: 1024 * 16512 })
         } else { server.run_concurrent(&router, &stop, limits) };
         control.join().unwrap()?;
         served
