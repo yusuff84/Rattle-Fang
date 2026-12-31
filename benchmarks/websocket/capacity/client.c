@@ -5,7 +5,10 @@
 // With a rate, frame n is due at n / rate on session n % sessions. A late reply
 // never moves a later due time, and latency counts from the due time.
 //
-// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE]...
+// KIND+NS spends NS more nanoseconds of client CPU time on each reply. If that
+// does not lower the rate, the client was not the limit.
+//
+// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE|+NS]...
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -49,7 +52,7 @@ struct phase {
     const char *name;
     uint8_t opcode, answer;
     int payload;
-    int64_t rate;
+    int64_t rate, extra;
 };
 
 struct loop {
@@ -152,7 +155,6 @@ static void transmit(struct loop *loop, struct session *s, int64_t due) {
     s->have = 0;
     loop->outstanding++;
     if (send(s->fd, frame, (size_t)(6 + size), MSG_NOSIGNAL) != 6 + size) fatal("send frame");
-    if (phase.rate && s->due >= from && s->due < until) record(&loop->late, start - s->due);
 }
 
 static int64_t due_time(int64_t number) { return begin + (int64_t)((__int128)number * SECOND / phase.rate); }
@@ -172,6 +174,7 @@ static void receive(struct loop *loop, struct session *s) {
     if (end >= from && end < until) loop->completed++;
     if (phase.rate ? s->due >= from && s->due < until : end >= from && end < until) record(&loop->latency, end - s->due);
     if (!phase.rate) {
+        while (phase.extra && now() - end < phase.extra) {}
         if (end < until) transmit(loop, s, 0);
         return;
     }
@@ -195,6 +198,8 @@ static void pace(struct loop *loop) {
         if (s->busy || s->next != number) continue;
         s->next += count;
         transmit(loop, s, due);
+        // A frame that waited for its session's reply is not late because of the client, so only these count.
+        if (due >= from) record(&loop->late, s->sent - due);
     }
 }
 
@@ -371,17 +376,19 @@ static void sleep_until(int64_t time) {
 
 static void prepare(const char *word) {
     char name[16];
-    long long rate = 0;
-    if (sscanf(word, "%15[a-z]:%lld", name, &rate) < 1 || rate < 0) broken("invalid phase");
+    long long rate = 0, extra = 0;
+    if (sscanf(word, "%15[a-z]:%lld", name, &rate) == 1) sscanf(word, "%15[a-z]+%lld", name, &extra);
+    if (rate < 0 || extra < 0) broken("invalid phase");
     if (!strcmp(name, "text")) phase = (struct phase){.name = "text", .opcode = 1, .answer = 1, .payload = 64};
     else if (!strcmp(name, "binary")) phase = (struct phase){.name = "binary", .opcode = 2, .answer = 2, .payload = 64};
     else if (!strcmp(name, "ping")) phase = (struct phase){.name = "ping", .opcode = 9, .answer = 10, .payload = 16};
     else broken("unknown phase");
     phase.rate = rate;
+    phase.extra = extra;
 }
 
 int main(int words, char **word) {
-    if (words < 8) broken("usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE]...");
+    if (words < 8) broken("usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE|+NS]...");
     int port = atoi(word[1]);
     const char *pid = word[2];
     count = atoi(word[3]);
@@ -439,9 +446,9 @@ int main(int words, char **word) {
             missed += loops[t].missed;
             waits += loops[t].waits;
         }
-        printf("{\"kind\":\"%s\",\"offered\":%" PRId64 ",\"measure_ns\":%" PRId64 ",\"completed\":%" PRIu64
+        printf("{\"kind\":\"%s\",\"offered\":%" PRId64 ",\"extra_ns\":%" PRId64 ",\"measure_ns\":%" PRId64 ",\"completed\":%" PRIu64
             ",\"waited\":%" PRIu64 ",\"missed\":%" PRIu64 ",\"client_waits\":%" PRIu64 ",",
-            phase.name, phase.rate, measure, completed, waited, missed, waits);
+            phase.name, phase.rate, phase.extra, measure, completed, waited, missed, waits);
         print_usage("server", &server[0], &server[1]);
         printf(",");
         print_usage("client", &client[0], &client[1]);

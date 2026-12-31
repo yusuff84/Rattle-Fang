@@ -14,6 +14,7 @@ import run  # noqa: E402
 
 ARMS = ("fang", "same", "axum", "gin")
 CLOSED = ("text", "binary", "ping")
+EXTRA_NS = 300  # Added client CPU time per reply: it lowers the rate only if the client is the limit.
 
 
 def native(arm, sessions, server_cpus, client_cpus, binaries, output, options):
@@ -26,7 +27,7 @@ def native(arm, sessions, server_cpus, client_cpus, binaries, output, options):
                                   stdout=out, stderr=log, stdin=subprocess.PIPE, env=env)
     try:
         port = run.wait_ready(server, stdout)
-        phases = [*CLOSED, *(f"text:{rate}" for rate in options.rates)]
+        phases = [*CLOSED, f"text+{EXTRA_NS}", *(f"text:{rate}" for rate in options.rates)]
         done = subprocess.run(["taskset", "-c", run.affinity_string(client_cpus), str(binaries["native"]), str(port), str(server.pid),
                                str(sessions), str(len(client_cpus)), str(options.warm), str(options.measure), *phases],
                               capture_output=True, text=True, timeout=120)
@@ -75,11 +76,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fang", "same", "axum", "gin", "native", "client", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--repetitions", type=int, default=2)
+    parser.add_argument("--repetitions", type=int, default=4)
     parser.add_argument("--warm", type=int, default=300)
     parser.add_argument("--measure", type=int, default=1500)
     parser.add_argument("--rates", type=int, nargs="*", default=[40000, 80000, 120000, 160000])
-    parser.add_argument("--budgets", nargs="*", default=["split_2_2", "shared"])
+    parser.add_argument("--budgets", nargs="*", default=["split_2_2"])
     options = parser.parse_args()
     binaries = {name: getattr(options, name).resolve() for name in (*ARMS, "native", "client")}
     policy = run.placement(sorted(os.sched_getaffinity(0)))
@@ -115,8 +116,9 @@ def main():
                         for phase in phases:
                             phase.update(arm=arm, sessions=sessions, budget=budget, repetition=repetition)
                             raw.write(json.dumps(phase) + "\n")
-                            load = phase["kind"] + (f" at {phase['offered']}/s" if phase["offered"] else "")
-                            cells.setdefault((budget, load, sessions, arm), []).append(reduce(phase, len(server_cpus), len(client_cpus)))
+                            load = phase["kind"] + (f" at {phase['offered']}/s" if phase["offered"] else f" with {phase['extra_ns']} ns" if phase["extra_ns"] else "")
+                            cells.setdefault((budget, load, sessions, arm), []).append(
+                                {**reduce(phase, len(server_cpus), len(client_cpus)), "repetition": repetition})
                     if budget != "split_2_2":
                         continue
                     # The existing Go client in the same place, as the control.
@@ -133,7 +135,7 @@ def main():
                             if phase["Name"] in CLOSED and phase["ServerCPUFraction"] is not None:
                                 done = phase["Success"]
                                 cells.setdefault((budget, "Go client, " + phase["Name"], sessions, arm), []).append({
-                                    "rate": phase["RPS"], "p50": phase["P50NS"] / 1e3, "p95": phase["P95NS"] / 1e3, "p99": phase["P99NS"] / 1e3,
+                                    "repetition": repetition, "rate": phase["RPS"], "p50": phase["P50NS"] / 1e3, "p95": phase["P95NS"] / 1e3, "p99": phase["P99NS"] / 1e3,
                                     "server_cpu": phase["ServerCPUFraction"], "client_cpu": phase["ClientCPUFraction"],
                                     "server_us": phase["ServerCPUSeconds"] * 1e6 / done, "client_us": phase["ClientCPUSeconds"] * 1e6 / done})
     lines = ["# WebSocket client capacity", "", f"{metadata['cpu_model']}, kernel {metadata['kernel']}, commit {metadata['commit']}, "
@@ -144,6 +146,9 @@ def main():
         values = [format(statistics.median(row[key] for row in rows), form) if key in rows[0] else "n/a" for _, key, form in COLUMNS]
         lines.append(f"| {budget} | {load} | {sessions} | {arm} | {len(rows)} | " + " | ".join(values) + " |")
     lines += ["", *(f"Failed: {failure}" for failure in failures)]
+    rows = [{"budget": budget, "load": load, "sessions": sessions, "arm": arm, **row}
+            for (budget, load, sessions, arm), found in cells.items() for row in found]
+    (options.output / "rows.json").write_text(json.dumps({"metadata": metadata, "failures": failures, "rows": rows}) + "\n")
     (options.output / "summary.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
     return 1 if failures else 0
