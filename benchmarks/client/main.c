@@ -32,6 +32,7 @@ struct phases {
 
 struct trace {
     int64_t start, dial_start, dial_end, exchange, first_byte, validated, closing, closed;
+    uint16_t port;
 };
 
 enum state { IDLE, CONNECTING, WRITING, READING, FINISHED };
@@ -208,7 +209,13 @@ static void connected(struct loop *loop, struct client *c) {
     }
     int64_t end = now();
     if (c->phases) c->phases[c->successes].dial = end - c->start;
-    if (c->traces) c->traces[c->successes].dial_end = end;
+    if (c->traces) {
+        struct sockaddr_in local;
+        socklen_t size = sizeof(local);
+        if (getsockname(c->fd, (struct sockaddr *)&local, &size)) fatal("getsockname");
+        c->traces[c->successes].port = ntohs(local.sin_port);
+        c->traces[c->successes].dial_end = end;
+    }
     set_deadline(loop, c, end);
     send_request(loop, c);
 }
@@ -455,8 +462,8 @@ static void *worker(void *arg) {
 }
 
 static void print_trace(const struct run *run) {
-    printf(",\"workers\":[");
     const int64_t begin = run->begin;
+    printf(",\"begin_ns\":%" PRId64 ",\"workers\":[", begin);
     for (int i = 0; i < run->cfg->clients; ++i) {
         const struct client *c = &run->clients[i];
         printf("%s{\"ready_ns\":%" PRId64 ",\"released_ns\":%" PRId64
@@ -470,8 +477,8 @@ static void print_trace(const struct run *run) {
                    j ? "," : "", t->start - begin, t->exchange - begin,
                    t->first_byte - begin, t->validated - begin);
             if (t->dial_start)
-                printf(",\"dial_start_ns\":%" PRId64 ",\"dial_end_ns\":%" PRId64,
-                       t->dial_start - begin, t->dial_end - begin);
+                printf(",\"dial_start_ns\":%" PRId64 ",\"dial_end_ns\":%" PRId64 ",\"port\":%d",
+                       t->dial_start - begin, t->dial_end - begin, t->port);
             if (t->closed)
                 printf(",\"close_start_ns\":%" PRId64 ",\"close_end_ns\":%" PRId64,
                        t->closing - begin, t->closed - begin);

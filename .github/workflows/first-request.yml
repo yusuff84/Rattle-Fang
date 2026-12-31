@@ -1,0 +1,70 @@
+name: First request of a connection
+on:
+  push:
+    branches: [bench/799-first-request]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: first-request
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    name: pilot (${{ matrix.sample }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # The proof-enabled server of master at 106a7ee4. src/ has not changed since.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-106-master
+          run-id: 53012336604
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      # Axum of master at 4d66fbbd. Its source has not changed since.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-tools
+          run-id: 52822715621
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tools
+      - name: Build the client and the tracer
+        run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -qy libbpf-dev clang >/dev/null
+          mkdir "$RUNNER_TEMP/bin"
+          clang -O2 -g -Wall -Werror -target bpf "-I/usr/include/$(uname -m)-linux-gnu" -c .github/side/first/trace.bpf.c -o "$RUNNER_TEMP/bin/tracer.bpf.o"
+          cc -O2 -Wall -Wextra -Werror .github/side/first/trace.c -lbpf -o "$RUNNER_TEMP/bin/tracer"
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client"
+          ls -lR "$RUNNER_TEMP/built" "$RUNNER_TEMP/tools"
+          install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/fang"
+          install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/axum"
+      - name: Measure in a separate network namespace
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          { grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu; cat /proc/sys/kernel/sched_autogroup_enabled /proc/sys/net/core/somaxconn
+            grep . /sys/devices/system/cpu/cpu*/topology/thread_siblings_list; sudo sh -c 'grep -r . /sys/kernel/debug/sched/base_slice_ns /sys/kernel/debug/sched/features'; } | tee "$RUNNER_TEMP/out/host.txt"
+          ulimit -Sn 8192
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/first/first.py pilot "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 12 ${{ matrix.sample }} > "$RUNNER_TEMP/out/samples.jsonl" ||
+            { tail -c 3000 "$RUNNER_TEMP/out/samples.jsonl"; exit 1; }
+          rm -rf "$RUNNER_TEMP/out/samples"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: first-${{ matrix.sample }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: ignore
