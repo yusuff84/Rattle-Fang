@@ -1,0 +1,60 @@
+name: CPU time of handlers that wait, by stage
+on:
+  push:
+    branches: [measure/813]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  stages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [0]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      # src/ of f4a8a45a equals src/ of 106a7ee4, which run 53012336604 built with the proofs.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-106-master
+          run-id: 53012336604
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      # Axum and the client have not changed since 4d66fbbd.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-tools
+          run-id: 52822715621
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tools
+      - name: Install perf
+        run: |
+          sudo apt-get update -q >/dev/null
+          sudo apt-get install -qy "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -qy linux-tools-azure >/dev/null
+          sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=20000
+          perf --version; uname -r; grep -m1 'model name' /proc/cpuinfo
+      - name: Measure in a separate network namespace
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          ls -R "$RUNNER_TEMP/built" "$RUNNER_TEMP/tools"
+          install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/fang"
+          install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/same"
+          install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/axum"
+          install -m 755 "$RUNNER_TEMP/tools/client" "$RUNNER_TEMP/bin/client"
+          sha256sum "$RUNNER_TEMP"/bin/*
+          sudo ip netns add side; sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/wait813.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.runner }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: wait813-${{ matrix.runner }}
+          path: ${{ runner.temp }}/out/samples.jsonl.gz
