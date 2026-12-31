@@ -510,7 +510,7 @@ def check_metadata(metadata):
             and metadata["fang_server_connection_request_cap"] == 100
             and type(metadata.get("client_cpu_count")) is int and metadata["client_cpu_count"] == len(cpus)
             and isinstance(metadata.get("client_version"), str)
-            and metadata["client_version"].startswith(run.CLIENT_VERSION_PREFIX)
+            and metadata["client_version"].startswith(run.SAVED_CLIENT_VERSION_PREFIXES)
             and "\n" not in metadata["client_version"], "wrong build or generator settings")
     require(re.fullmatch(r"[0-9a-f]{40}", metadata["harness_commit"])
             and metadata["rattle_commit"] == RATTLE_COMMIT, "invalid source identity or Rattle pin")
