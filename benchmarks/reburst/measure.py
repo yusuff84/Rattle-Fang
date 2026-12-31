@@ -9,7 +9,7 @@ import array, gzip, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 
 QUIET_SECONDS, WARMUP = 3.0, 4
-FIELDS = ("begin", "dial", "queue", "handler", "return")  # Since the start of the phase, then the parts of the latency.
+FIELDS = ("begin", "dial", "queue", "handler", "return")  # Microseconds since the start of the phase, then the parts of the latency in nanoseconds.
 COUNTERS = ("ListenOverflows", "ListenDrops", "TCPTimeouts", "TCPSynRetrans", "TCPLossProbes", "RetransSegs")
 # A listener that dropped a connection or a retransmission timeout adds at least 200 ms that no server policy explains.
 # A loss probe repeats a segment that has arrived: the server acknowledges a request with its response, after the wait.
@@ -69,7 +69,7 @@ def phase(binaries, server, port, base, cell, per_client, cpus, output):
         raise RuntimeError("samples are missing")
     # start, connected, sent, received, entered, left. The time from the connection to the send belongs to the client.
     columns = [array.array("I", column) for column in (
-        (value - result["start_ns"] for value in values[0::6]), (b - a for a, b in zip(values[0::6], values[2::6])),
+        ((value - result["start_ns"]) // 1000 for value in values[0::6]), (b - a for a, b in zip(values[0::6], values[2::6])),
         (b - a for a, b in zip(values[2::6], values[4::6])), (b - a for a, b in zip(values[4::6], values[5::6])),
         (b - a for a, b in zip(values[5::6], values[3::6])))]
     return result, columns
@@ -161,7 +161,7 @@ def growth(log, result, columns):
     for name, pieces in spans.items():
         total = 0
         for index in slow:
-            sent = begin + columns[0][index] + columns[1][index]
+            sent = begin + columns[0][index] * 1000 + columns[1][index]
             entered = sent + columns[2][index]
             total += sum(max(0, min(entered, b) - max(sent, a)) for a, b in pieces)
         share[name] = round(total / len(slow) / 1e6, 3)
@@ -232,9 +232,9 @@ def main():
                 for arm, command in order[::-1] if block % 2 else order:
                     row = {"block": block, "cell": cell, "arm": arm, "arm_command": command}
                     times = measure(row, binaries, directory)
+                    analyse(directory, row, *times)
                     file.write(json.dumps(row) + "\n")
                     file.flush()
-                    analyse(directory, row, *times)
                     rows.append(row)
                     print(row["name"], row["results"]["reburst"]["rps"], row["results"]["reburst"]["p99"], row["refused"] or "", file=sys.stderr, flush=True)
     summary(rows)
