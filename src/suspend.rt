@@ -6,6 +6,8 @@
 use crate::context::ApplicationError;
 use crate::protocol::{self, Response, Version};
 use crate::readiness::{checked, owned};
+#[cfg(test)]
+use crate::readiness::Readiness;
 use std::io;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -99,13 +101,18 @@ impl WaitTimer {
     pub(super) fn remove(&self, index: usize, token: u64) { self.queue.lock().unwrap().remove(index, token); }
 
     /// Take the token of the earliest due wait and set the timer for the one after it.
-    pub(super) fn take(&self) -> io::Result<Option<u64>> {
+    /// True means that this one is due too. The timer then stays as it is, because setting
+    /// it would interrupt this CPU at once, and the caller asks for one more report.
+    /// The timer has either run out by then or is about to: it is never set for later than the first wait.
+    pub(super) fn take(&self) -> io::Result<(Option<u64>, bool)> {
         let mut queue = self.queue.lock().unwrap();
         let now = Instant::try_now()?;
         let due = queue.heap.first().copied().filter(|first| first.at <= now);
         if let Some(due) = due { queue.remove(due.index, due.token); }
-        if let Some(next) = queue.heap.first() { self.arm(next.at, now)?; }
-        Ok(due.map(|due| due.token))
+        let next = queue.heap.first().map(|next| next.at);
+        let more = matches!(next, Some(at) if at <= now);
+        if let Some(at) = next { if !more { self.arm(at, now)?; } }
+        Ok((due.map(|due| due.token), more))
     }
 
     fn arm(&self, at: Instant, now: Instant) -> io::Result<()> {
@@ -245,11 +252,6 @@ impl Active {
 }
 
 #[cfg(test)]
-fn reported(timer: &WaitTimer) -> bool {
-    let mut expirations = [0; 8];
-    linux::read(timer.fd() as u32, &mut expirations) == 8
-}
-
 #[test]
 fn the_wait_queue_matches_a_plain_list_after_any_removal() {
     const SLOTS: usize = 13;
@@ -280,27 +282,34 @@ fn the_wait_queue_matches_a_plain_list_after_any_removal() {
 
 #[test]
 fn one_timer_reports_each_due_wait_once_and_no_removed_or_early_one() {
+    const TOKEN: u64 = 7;
     let timer = WaitTimer::new(4).unwrap();
+    let readiness = Readiness::new().unwrap();
+    readiness.add_timer(timer.fd(), TOKEN).unwrap();
     let start = Instant::now();
     let later = start + Duration::from_secs(60);
     timer.insert(0, 10, later, start).unwrap();
-    assert!(!reported(&timer));
-    assert_eq!(timer.take().unwrap(), None);
+    assert_eq!(readiness.look().unwrap(), None);
+    assert_eq!(timer.take().unwrap(), (None, false));
     // Earlier waits set the timer again, also when they are already due.
     timer.insert(1, 11, start, start).unwrap();
     timer.insert(2, 12, start, start).unwrap();
     timer.insert(3, 13, start, start).unwrap();
     timer.remove(2, 12);
     let mut taken = Vec::new();
-    for _ in 0..2 {
-        while !reported(&timer) { std::thread::sleep(Duration::from_millis(1)); }
-        taken.push(timer.take().unwrap().unwrap());
+    for left in [true, false] {
+        assert_eq!(readiness.wait_for_http1_test(5000).unwrap(), Some(TOKEN));
+        // One report stays one report until somebody asks for the next.
+        assert_eq!(readiness.look().unwrap(), None);
+        let (token, more) = timer.take().unwrap();
+        taken.push(token.unwrap());
+        assert_eq!(more, left);
+        if more { readiness.repeat_timer(timer.fd(), TOKEN).unwrap(); }
     }
     taken.sort();
     assert_eq!(taken, vec![11, 13]);
-    assert_eq!(timer.take().unwrap(), None);
+    assert_eq!(timer.take().unwrap(), (None, false));
     timer.remove(0, 10);
     assert!(timer.queue.lock().unwrap().heap.is_empty());
-    std::thread::sleep(Duration::from_millis(2));
-    assert!(!reported(&timer));
+    assert_eq!(readiness.wait_for_http1_test(2).unwrap(), None);
 }

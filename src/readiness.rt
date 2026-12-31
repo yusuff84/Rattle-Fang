@@ -71,6 +71,13 @@ impl Readiness {
         self.register(fd, READABLE | EVERY_ARRIVAL, token)
     }
 
+    /// Report a timer that has run out and was not set since once more, without setting it.
+    pub(super) fn repeat_timer(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        let event = encode(READABLE | EVERY_ARRIVAL, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }
+
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));

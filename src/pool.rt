@@ -457,12 +457,14 @@ impl<'a> Pool<'a> {
     /// Resume the earliest due wait. Another worker gets the report about the next one.
     fn resume_due(&self, input: &mut Input) -> bool {
         let Some(timer) = &self.wait_timer else { return true; };
-        match timer.take() {
-            // The wait may have ended since. Then the claim refuses its old turn.
-            Ok(Some(token)) => if let Some(lease) = self.claim(token) { self.resume_deferred(lease, input); },
-            Ok(None) => (),
+        let (due, more) = match timer.take() {
+            Ok(taken) => taken,
             Err(error) => return self.fail(error),
-        }
+        };
+        // Before the callback, which may be slow.
+        if more { if let Err(error) = self.readiness.repeat_timer(timer.fd(), WAIT_TIMER) { return self.fail(error); } }
+        // The wait may have ended since. Then the claim refuses its old turn.
+        if let Some(lease) = due.and_then(|token| self.claim(token)) { self.resume_deferred(lease, input); }
         true
     }
 
