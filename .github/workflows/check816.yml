@@ -13,7 +13,7 @@ defaults:
 
 env:
   BASE: f4a8a45a
-  CANDIDATE: 011d804cf4823cc5ad221824e06f5fbe77577650
+  CANDIDATE: fe0a10438ae4103c4ae47d10c59fcb89c01628a3
 
 jobs:
   tests:
