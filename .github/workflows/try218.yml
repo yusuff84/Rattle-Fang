@@ -1,4 +1,4 @@
-name: Second trial of a trace that follows each request of 64 clients
+name: Third trial of a trace that follows each request of 64 clients
 on:
   push:
     branches: [chore/425-sweep]
@@ -48,7 +48,7 @@ jobs:
           install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/same"
           install -m 755 "$RUNNER_TEMP/tools/bin-tools/axum" "$RUNNER_TEMP/bin/axum"
           install -m 755 "$RUNNER_TEMP/tools/bin-tools/client" "$RUNNER_TEMP/bin/client"
-          for name in slow-none slow-all; do install -m 755 "$RUNNER_TEMP/tools/bin-base/base-slow" "$RUNNER_TEMP/bin/$name"; done
+          for name in slow-none slow-all slow-tail; do install -m 755 "$RUNNER_TEMP/tools/bin-base/base-slow" "$RUNNER_TEMP/bin/$name"; done
           sha256sum "$RUNNER_TEMP"/bin/*
           grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket\|hypervisor'
           cat /sys/devices/system/cpu/cpuidle/current_driver /sys/devices/system/clocksource/clocksource0/current_clocksource || true
@@ -56,7 +56,9 @@ jobs:
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/wake218.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out/samples" 1 ${{ matrix.sample }}
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/wake218.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out/samples" 1 ${{ matrix.sample }} |
+            tee "$RUNNER_TEMP/samples.jsonl"
+          mkdir -p "$RUNNER_TEMP/out/raw"; mv "$RUNNER_TEMP/samples.jsonl" "$RUNNER_TEMP/out/raw/"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
