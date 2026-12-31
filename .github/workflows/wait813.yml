@@ -1,7 +1,7 @@
-name: CPU time of handlers that wait, by stage
+name: Futex callers of handlers that wait
 on:
   push:
-    branches: [measure/813]
+    branches: [measure/813-locks]
 permissions:
   contents: read
   actions: read
@@ -9,90 +9,13 @@ defaults:
   run:
     shell: bash
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: 25532a2cffe8ea1bd5aa1fbfb90403fd38b40534
-          persist-credentials: false
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      # The proofs of the pinned standard library. No result of Fang is among them.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rattle-proofs
-          run-id: 52426585879
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/proofs
-      - name: Unpack the proofs of the standard library
-        run: |
-          mkdir -p "$HOME/.cache/rattle-proofs"
-          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
-          rm -r "$RUNNER_TEMP/proofs"
-          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Build the proof-enabled O3 server
-        working-directory: benchmarks
-        run: |
-          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
-          mkdir "$RUNNER_TEMP/bin"; install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/shared"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: bin-shared
-          path: ${{ runner.temp }}/bin/shared
-          if-no-files-found: error
-  test:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: 25532a2cffe8ea1bd5aa1fbfb90403fd38b40534
-          persist-credentials: false
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      # The proofs of the pinned standard library. No result of Fang is among them.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rattle-proofs
-          run-id: 52426585879
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/proofs
-      - name: Unpack the proofs of the standard library
-        run: |
-          mkdir -p "$HOME/.cache/rattle-proofs"
-          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
-          rm -r "$RUNNER_TEMP/proofs"
-          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Run the native tests on four, two and one CPU
-        run: |
-          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --nocache_test_results)
-          failed=0
-          for cpus in 0-3 0,1 0; do
-            status=0
-            bazel test "${options[@]}" --run_under="/usr/bin/taskset -c $cpus" //:protocol_test //tests:exchange_loopback_test > "$RUNNER_TEMP/log" 2>&1 || status=$?
-            echo "== $cpus -> status $status, $(grep -c '^ok ' "$RUNNER_TEMP/log") tests passed"
-            grep -E 'FAILED|panicked|test result|goals that|^error|^warning' "$RUNNER_TEMP/log" | head -40 || true
-            if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
-          done
-          exit "$failed"
   stages:
-    needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
-        runner: [0, 1, 2, 3, 4, 5, 6, 7]
+        runner: [0, 1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -114,9 +37,12 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: bin-shared
+          run-id: 53047902208
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/candidate
       - name: Install perf
         run: |
+          grep -m1 'model name' /proc/cpuinfo; lscpu -e
           sudo apt-get update -q >/dev/null
           sudo apt-get install -qy "linux-tools-$(uname -r)" >/dev/null || sudo apt-get install -qy linux-tools-azure >/dev/null
           sudo sysctl -q kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0 kernel.perf_event_max_sample_rate=20000
@@ -126,9 +52,7 @@ jobs:
           mkdir "$RUNNER_TEMP/bin"
           ls -R "$RUNNER_TEMP/built" "$RUNNER_TEMP/tools"
           install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/fang"
-          install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/same"
           install -m 755 "$RUNNER_TEMP/candidate/shared" "$RUNNER_TEMP/bin/shared"
-          install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/axum"
           install -m 755 "$RUNNER_TEMP/tools/client" "$RUNNER_TEMP/bin/client"
           sha256sum "$RUNNER_TEMP"/bin/*
           sudo ip netns add side; sudo ip -n side link set lo up

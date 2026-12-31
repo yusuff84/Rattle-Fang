@@ -28,9 +28,7 @@ HZ = 1999
 CALLS = ("timerfd_create", "timerfd_settime", "read", "close", "epoll_ctl", "epoll_wait", "epoll_pwait", "epoll_pwait2", "futex",
          "recvfrom", "sendto", "write", "writev", "accept4", "poll", "setsockopt", "fcntl", "shutdown")
 CELLS = {
-    "wait1": ("json", 256, dict(wait_ms=1, batch=16, requests=262144)),
     "wait20": ("json", 1024, dict(wait_ms=20, batch=64, requests=32768, rate=8000)),
-    "none": ("json", 256, dict(wait_ms=0, batch=16, requests=262144)),
 }
 plain_phase, mode = run.request_phase, "plain"
 FRAME = re.compile(r"^\s+[0-9a-f]+ (.+?)(?:\+0x[0-9a-f]+)?(?: \((.*)\))?$")
@@ -72,6 +70,9 @@ def observed_phase(client, port, workload, clients, per_client, batch, logs, pha
     data = logs / "perf.data"
     if mode == "sampled":
         command = ["perf", "record", "-q", "-e", "cpu-clock", "-F", str(HZ), "-g", "-a", "-C", ",".join(map(str, cpus)), "-o", str(data)]
+    elif mode in ("fp", "dwarf"):
+        command = ["perf", "record", "-q", "-e", "syscalls:sys_enter_futex", "-c", "1" if mode == "fp" else "20",
+                   "--call-graph", mode, "-p", str(pid), "-o", str(data)]
     else:
         command = ["perf", "stat", "-x", ",", "-o", str(data), "-p", str(pid), "-e", ",".join(f"syscalls:sys_enter_{call}" for call in CALLS)]
     observer = subprocess.Popen(["sudo", "taskset", "-c", ",".join(map(str, rest[2]["cpus"]["client"])), *command],
@@ -84,7 +85,17 @@ def observed_phase(client, port, workload, clients, per_client, batch, logs, pha
     finally:
         subprocess.run(["sudo", "pkill", "-INT", "-x", "perf"], check=False)
         observer.wait(timeout=60)
-    if mode == "sampled":
+    if mode in ("fp", "dwarf"):
+        text = subprocess.run(["sudo", "perf", "script", "-i", str(data), "-F", "trace,ip,sym"], check=True, capture_output=True, text=True).stdout
+        sites = collections.Counter()
+        for block in text.split("\n\n"):
+            lines = [line.strip() for line in block.strip().split("\n")]
+            operation = re.search(r"op: (0x[0-9a-f]+)", lines[0])
+            frames = [" ".join(line.split()[1:]) for line in lines[1:]]
+            sites[(operation[1] if operation else "?") + " " + ";".join(frames[:9])] += 1
+        (logs / "calls.json").write_text(json.dumps(sites.most_common(60)))
+        print("SITES", mode, sum(sites.values()), *(f"{count} {site}" for site, count in sites.most_common(12)), sep="\n  ", flush=True)
+    elif mode == "sampled":
         text = subprocess.run(["sudo", "perf", "script", "-i", str(data), "-F", "pid,ip,sym,dso"], check=True, capture_output=True, text=True).stdout
         (logs / "sample.txt").write_text(text[:3000])
         (logs / "stacks.json").write_text(json.dumps(fold(text, pid)))
@@ -111,9 +122,7 @@ def main():
     turn = runner % len(arms)
     order = arms[turn:] + arms[:turn]
     # The second plain pass runs in the opposite order, so a slow drift of the machine cancels out.
-    work = [(arm, "plain") for arm in order]
-    work += [(arm, kind) for kind in ("sampled", "counted") for arm in order if arm != "same"]
-    work += [(arm, "plain") for arm in reversed(order)]
+    work = [(arm, kind) for kind in ("plain", "fp", "dwarf") for arm in order]
     with gzip.open(output / "samples.jsonl.gz", "wt") as out:
         for cell, (workload, clients, options) in CELLS.items():
             for number, (arm, mode) in enumerate(work):
