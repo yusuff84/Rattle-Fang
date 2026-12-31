@@ -22,7 +22,7 @@ jobs:
       - id: list
         run: |
           echo "servers=$(jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]' bench187/revisions)" >> "$GITHUB_OUTPUT"
-          echo "tested=$(grep -vE '^(base|stored) ' bench187/revisions | jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]')" >> "$GITHUB_OUTPUT"
+          echo "tested=$(grep -vE '^(base|stored|single) ' bench187/revisions | jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]')" >> "$GITHUB_OUTPUT"
           echo "hosts=$(jq -cn --argjson n "$(cat bench187/hosts)" '[range($n)]')" >> "$GITHUB_OUTPUT"
   server:
     needs: plan
@@ -93,6 +93,7 @@ jobs:
         with: {name: server-tools, path: '${{ runner.temp }}/bin', retention-days: 14}
   instructions:
     needs: [plan, server]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -111,6 +112,7 @@ jobs:
         with: {name: instructions, path: out/instructions.json, retention-days: 90}
   cpu:
     needs: [plan, server, tools]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
