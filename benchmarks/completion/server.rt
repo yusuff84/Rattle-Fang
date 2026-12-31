@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 const JSON: &[u8] = b"{\"message\":\"Hello, World!\"}";
 const EXTRA: usize = 1024;
-const DELAY: Duration = Duration::from_millis(20);
+const DELAY_MS: u64 = 20;
 
 struct Job {
     due: Instant,
@@ -59,7 +59,7 @@ impl Coordinator {
             return Err(ApplicationError::Internal);
         }
         let now = Instant::try_now().map_err(|_| ApplicationError::Internal)?;
-        let due = now.checked_add(DELAY).ok_or(ApplicationError::Internal)?;
+        let due = now.checked_add(Duration::from_millis(DELAY_MS)).ok_or(ApplicationError::Internal)?;
         jobs.queue.push_back(Job { due, sender });
         drop(jobs);
         self.available.notify_one();
@@ -117,7 +117,7 @@ fn main() -> io::Result<()> {
     } else {
         builder.add_pattern_with_context(b"GET", b"/json", move |_, _| {
             if !timer { return Response::json(Status::Ok, JSON.to_vec()).map_err(|_| ApplicationError::Internal); }
-            let mut response = Response::defer_after(DELAY, || Ok(JSON.to_vec()))?;
+            let mut response = Response::defer_after(Duration::from_millis(DELAY_MS), || Ok(JSON.to_vec()))?;
             response.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
             Ok(response)
         }, &[]).unwrap();
