@@ -333,6 +333,7 @@ NATIVE_NAMES = (
     "fang::protocol::attachment_filename_and_body_bounds",
     "fang::protocol::binary_headers::tests::binary_headers_bind_ranges_and_reject_poisoned_drafts",
     "fang::protocol::body_replacement_and_policy_invariants",
+    "fang::protocol::buffered_responses_allocate_their_exact_wire_once",
     "fang::protocol::captures_remain_ranges_in_each_requests_path",
     "fang::protocol::checked_codes_accept_only_registered_unreserved_errors",
     "fang::protocol::chunk_data_byte_updates_body_and_remaining_together",

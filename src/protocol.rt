@@ -40,6 +40,7 @@ const INVALID_QUERY: RequestError = "invalid query";
 const INVALID_FORM: RequestError = "invalid form";
 const INVALID_COOKIE: RequestError = "invalid cookie";
 const INVALID_METADATA: RequestError = "invalid response metadata";
+const CONTENT_LENGTH: &[u8] = b"Content-Length: ";
 const NO_CONTENT: &[u8] = b"204 No Content";
 const RESET_CONTENT: &[u8] = b"205 Reset Content";
 const NOT_MODIFIED: &[u8] = b"304 Not Modified";
@@ -1711,26 +1712,34 @@ pub(super) fn websocket_wrong_version() -> Vec<u8> {
     b"HTTP/1.1 426 Upgrade Required\r\nConnection: close\r\nSec-WebSocket-Version: 13\r\nContent-Length: 0\r\n\r\n".to_vec()
 }
 
-fn head_prefix(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], reuse: bool) -> Vec<u8> {
-    let prefix = match version { Version::V10 => b"HTTP/1.0 ", Version::V11 => b"HTTP/1.1 " };
-    let mut wire = prefix.to_vec();
+fn version_prefix(version: Version) -> &'static [u8] {
+    match version { Version::V10 => b"HTTP/1.0 ", Version::V11 => b"HTTP/1.1 " }
+}
+
+fn connection_line(version: Version, reuse: bool) -> &'static [u8] {
+    if !reuse { b"Connection: close\r\n" }
+    else if matches!(version, Version::V10) { b"Connection: keep-alive\r\n" }
+    else { b"" }
+}
+
+fn write_prefix(wire: &mut Vec<u8>, version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], reuse: bool) {
+    wire.extend_from_slice(version_prefix(version));
     wire.extend_from_slice(reason);
     wire.extend_from_slice(b"\r\n");
-    if !reuse { wire.extend_from_slice(b"Connection: close\r\n"); }
-    else if matches!(version, Version::V10) { wire.extend_from_slice(b"Connection: keep-alive\r\n"); }
+    wire.extend_from_slice(connection_line(version, reuse));
     for (name, value) in headers {
         wire.extend_from_slice(name);
         wire.extend_from_slice(b": ");
         wire.extend_from_slice(value);
         wire.extend_from_slice(b"\r\n");
     }
-    wire
 }
 
 pub(super) fn stream_head(version: Version, response: &Response, is_head: bool, length: Option<usize>) -> Vec<u8> {
-    let mut wire = head_prefix(version, response.reason, &response.headers, false);
+    let mut wire = Vec::new();
+    write_prefix(&mut wire, version, response.reason, &response.headers, false);
     if let Some(size) = length {
-        wire.extend_from_slice(b"Content-Length: ");
+        wire.extend_from_slice(CONTENT_LENGTH);
         wire.extend_from_slice(size.to_string().as_bytes());
         wire.extend_from_slice(b"\r\n");
     } else if !is_head { wire.extend_from_slice(b"Transfer-Encoding: chunked\r\n"); }
@@ -1738,57 +1747,69 @@ pub(super) fn stream_head(version: Version, response: &Response, is_head: bool, 
     wire
 }
 
-fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {
-    if body.len() > MAX_BODY_LIMIT { return None; }
-    let mut wire = head_prefix(version, reason, headers, reuse);
-    // A 205 declares its empty content; 204 and 304 end with the head.
-    let payload = !is_head && reason != NO_CONTENT && reason != NOT_MODIFIED;
-    if payload {
-        wire.extend_from_slice(b"Content-Length: ");
-        wire.extend_from_slice(body.len().to_string().as_bytes());
+/// Allocate a buffered response once, at its exact wire length. `header_bytes` counts each
+/// field with its separator and CRLF. It sizes the buffer and never limits what is written.
+fn assemble(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], header_bytes: usize,
+    length: Option<usize>, body: &[u8], reuse: bool) -> Option<Vec<u8>> {
+    let digits = length.map(|size| size.to_string());
+    let declared = match &digits { Some(text) => CONTENT_LENGTH.len() + text.len() + 2, None => 0 };
+    // The status line and the empty line after the fields each end with CRLF.
+    let framing = version_prefix(version).len() + connection_line(version, reuse).len() + declared + 4;
+    let size = framing.checked_add(reason.len())?.checked_add(header_bytes)?.checked_add(body.len())?;
+    let mut wire = Vec::with_capacity(size);
+    write_prefix(&mut wire, version, reason, headers, reuse);
+    if let Some(text) = &digits {
+        wire.extend_from_slice(CONTENT_LENGTH);
+        wire.extend_from_slice(text.as_bytes());
         wire.extend_from_slice(b"\r\n");
     }
     wire.extend_from_slice(b"\r\n");
-    if payload { wire.extend_from_slice(body); }
+    wire.extend_from_slice(body);
     Some(wire)
+}
+
+fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], header_bytes: usize, body: &[u8],
+    is_head: bool, reuse: bool) -> Option<Vec<u8>> {
+    if body.len() > MAX_BODY_LIMIT { return None; }
+    // A 205 declares its empty content; 204 and 304 end with the head.
+    let payload = !is_head && reason != NO_CONTENT && reason != NOT_MODIFIED;
+    if payload { assemble(version, reason, headers, header_bytes, Some(body.len()), body, reuse) }
+    else { assemble(version, reason, headers, header_bytes, None, b"", reuse) }
 }
 
 pub(super) fn handler_response(version: Version, response: &Response, method: &[u8], reuse: bool) -> Option<Vec<u8>> {
     if response.has_http2_trailers() { return None; }
-    if method == b"HEAD" {
+    let is_head = method == b"HEAD";
+    if is_head {
         if let Some(size) = response.selected_length() {
-            let mut wire = head_prefix(version, response.reason, &response.headers, reuse);
-            wire.extend_from_slice(b"Content-Length: ");
-            wire.extend_from_slice(size.to_string().as_bytes());
-            wire.extend_from_slice(b"\r\n\r\n");
-            return Some(wire);
+            return assemble(version, response.reason, &response.headers, response.header_bytes, Some(size), b"", reuse);
         }
     }
-    serialize(version, response.reason, &response.headers, &response.body, method == b"HEAD", reuse)
+    serialize(version, response.reason, &response.headers, response.header_bytes, &response.body, is_head, reuse)
 }
 
 pub(super) fn response(version: Option<Version>) -> Option<Vec<u8>> {
     match version {
-        Some(version) => serialize(version, b"200 OK", &[], b"OK\n", false, false),
+        Some(version) => serialize(version, b"200 OK", &[], 0, b"OK\n", false, false),
         None => bad_request(false),
     }
 }
 
 pub(super) fn bad_request(is_head: bool) -> Option<Vec<u8>> {
-    serialize(Version::V10, b"400 Bad Request", &[], b"Bad Request\n", is_head, false)
+    serialize(Version::V10, b"400 Bad Request", &[], 0, b"Bad Request\n", is_head, false)
 }
 
 pub(super) fn too_large(is_head: bool) -> Option<Vec<u8>> {
-    serialize(Version::V10, b"413 Content Too Large", &[], b"Content Too Large\n", is_head, false)
+    serialize(Version::V10, b"413 Content Too Large", &[], 0, b"Content Too Large\n", is_head, false)
 }
 
 pub(super) fn unsupported(is_head: bool) -> Option<Vec<u8>> {
-    serialize(Version::V10, b"501 Not Implemented", &[], b"Not Implemented\n", is_head, false)
+    serialize(Version::V10, b"501 Not Implemented", &[], 0, b"Not Implemented\n", is_head, false)
 }
 
 pub(super) fn application_error(version: Version, error: ApplicationError, is_head: bool) -> Option<Vec<u8>> {
     let (reason, body) = error_parts(&error);
-    serialize(version, reason, &[], body, is_head, false)
+    serialize(version, reason, &[], 0, body, is_head, false)
 }
 
 pub(super) fn error_draft(error: &ApplicationError) -> Response {
@@ -3015,11 +3036,77 @@ fn body_replacement_and_policy_invariants() {
 #[test]
 fn response_length_boundary() {
     let body = vec![b'x'; BODY_LIMIT];
-    let wire = serialize(Version::V10, b"200 OK", &[], &body, false, false).unwrap();
+    let wire = serialize(Version::V10, b"200 OK", &[], 0, &body, false, false).unwrap();
     let prefix = b"HTTP/1.0 200 OK\r\nConnection: close\r\nContent-Length: 65536\r\n\r\n";
     assert!(wire.starts_with(prefix));
     assert_eq!(&wire[prefix.len()..], body.as_slice());
-    assert!(serialize(Version::V10, b"200 OK", &[], &vec![0; MAX_BODY_LIMIT + 1], false, false).is_none());
+    assert!(serialize(Version::V10, b"200 OK", &[], 0, &vec![0; MAX_BODY_LIMIT + 1], false, false).is_none());
+}
+
+#[test]
+fn buffered_responses_allocate_their_exact_wire_once() {
+    // Assemble the expected bytes separately from the production writer.
+    fn check(version: Version, response: &Response, method: &[u8], reuse: bool) {
+        let mut expected = match version { Version::V10 => b"HTTP/1.0 ".to_vec(), Version::V11 => b"HTTP/1.1 ".to_vec() };
+        expected.extend_from_slice(response.reason);
+        expected.extend_from_slice(match (version, reuse) {
+            (_, false) => &b"\r\nConnection: close\r\n"[..],
+            (Version::V10, true) => &b"\r\nConnection: keep-alive\r\n"[..],
+            (Version::V11, true) => &b"\r\n"[..],
+        });
+        for (name, value) in &response.headers {
+            for part in [name.as_slice(), &b": "[..], value.as_slice(), &b"\r\n"[..]] { expected.extend_from_slice(part); }
+        }
+        let is_head = method == b"HEAD";
+        let bodiless = response.reason == b"204 No Content" || response.reason == b"304 Not Modified";
+        let length = if is_head { response.selected_length() } else if bodiless { None } else { Some(response.body.len()) };
+        if let Some(size) = length { expected.extend_from_slice(format!("Content-Length: {}\r\n", size).as_bytes()); }
+        expected.extend_from_slice(b"\r\n");
+        if !is_head && !bodiless { expected.extend_from_slice(&response.body); }
+        let wire = handler_response(version, response, method, reuse).unwrap();
+        assert_eq!(wire, expected);
+        // One growth step would leave a capacity other than the length.
+        assert_eq!(wire.capacity(), wire.len());
+    }
+    let mut drafts = Vec::new();
+    for size in [0usize, 9, 10, 13, 99, 100, 1024, 16384, 65535, 65536] {
+        drafts.push(Response::binary(Status::Ok, b"text/plain", vec![b'x'; size]).unwrap());
+    }
+    for status in [Status::NoContent, Status::ResetContent, Status::NotModified] {
+        let mut r = Response::new(status, Vec::new()).unwrap();
+        r.add_header(b"ETag", b"\"a\"").unwrap();
+        drafts.push(r);
+    }
+    let mut dense = Response::text("Hello, World!").unwrap();
+    // A repeated field keeps its order, an empty value its separator, and Vary grows in place.
+    dense.insert(b"Set-Cookie", b"a=1".to_vec());
+    dense.insert(b"Set-Cookie", b"b=2".to_vec());
+    dense.add_header(b"X-Empty", b"").unwrap();
+    dense.vary(b"Origin").unwrap();
+    dense.vary(b"Accept-Encoding").unwrap();
+    while dense.headers.len() < METADATA_LINES {
+        let name = format!("X-Field-{}", dense.headers.len());
+        dense.add_header(name.as_bytes(), &[b'v'; 100]).unwrap();
+    }
+    drafts.push(dense.copy_draft());
+    drafts.push(dense);
+    let mut selected = Response::new(Status::Ok, Vec::new()).unwrap();
+    selected.head_length(MAX_BODY_LIMIT).unwrap();
+    drafts.push(selected);
+    drafts.push(Response::redirect(b"/next").unwrap());
+    drafts.push(Response::method_not_allowed(b"GET, POST".to_vec()));
+    for response in &drafts {
+        for version in [Version::V10, Version::V11] {
+            for method in [&b"GET"[..], &b"HEAD"[..], &b"POST"[..]] {
+                for reuse in [false, true] { check(version, response, method, reuse); }
+            }
+        }
+    }
+    for wire in [bad_request(false), too_large(false), unsupported(true), response(Some(Version::V11)),
+        application_error(Version::V11, ApplicationError::Internal, false)] {
+        let wire = wire.unwrap();
+        assert_eq!(wire.capacity(), wire.len());
+    }
 }
 
 #[test]
