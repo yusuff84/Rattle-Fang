@@ -1,0 +1,87 @@
+// Times of the steps of each echo on one loopback server, for any client and server.
+//
+// Arguments: the server port, the same port in network byte order. The key of a session is its client port in network byte order.
+// A client frame has 70 bytes (64-byte text or binary) or 22 bytes (16-byte ping); every other request is ignored.
+//   sent     the client enters its send
+//   arrived  the server socket becomes readable
+//   taken    the server enters its first receive after that
+//   answered the server enters its send
+//   back     the client socket becomes readable
+//   read     the client enters its first receive after that
+BEGIN { printf("tracing\n"); }
+
+kprobe:tcp_sendmsg {
+  $sk = (struct sock *)arg0;
+  $size = arg2;
+  if ($sk->__sk_common.skc_num == $1) {
+    $k = (uint64)$sk->__sk_common.skc_dport;
+    if (@taken[$k] > @sent[$k] && @answered[$k] < @taken[$k]) { @answered[$k] = nsecs; }
+  } else if ($sk->__sk_common.skc_dport == $2 && ($size == 70 || $size == 22)) {
+    $p = (uint64)$sk->__sk_common.skc_num;
+    $k = ($p >> 8) | (($p & 255) << 8);
+    @sent[$k] = nsecs;
+    @size[$k] = $size;
+  }
+}
+
+kprobe:sock_def_readable {
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    @arrived[(uint64)$sk->__sk_common.skc_dport] = nsecs;
+  } else if ($sk->__sk_common.skc_dport == $2) {
+    $p = (uint64)$sk->__sk_common.skc_num;
+    @back[($p >> 8) | (($p & 255) << 8)] = nsecs;
+  }
+}
+
+kprobe:tcp_recvmsg {
+  $sk = (struct sock *)arg0;
+  if ($sk->__sk_common.skc_num == $1) {
+    $k = (uint64)$sk->__sk_common.skc_dport;
+    if (@arrived[$k] > @sent[$k] && @taken[$k] < @arrived[$k]) { @taken[$k] = nsecs; }
+  } else if ($sk->__sk_common.skc_dport == $2) {
+    $p = (uint64)$sk->__sk_common.skc_num;
+    $k = ($p >> 8) | (($p & 255) << 8);
+    $t0 = @sent[$k];
+    $t4 = @back[$k];
+    if ($t0 != 0 && $t4 > $t0) {
+      $t1 = @arrived[$k];
+      $t2 = @taken[$k];
+      $t3 = @answered[$k];
+      $size = @size[$k];
+      $now = nsecs;
+      @sent[$k] = 0;
+      if ($t1 < $t0 || $t2 < $t1 || $t3 < $t2 || $t4 < $t3) { @unordered[$size] = count(); return; }
+      $total = $now - $t0;
+      $b = 0;
+      if ($total >= 177000) { $b = 1; }
+      if ($total >= 250000) { $b = 2; }
+      if ($total >= 354000) { $b = 3; }
+      if ($total >= 500000) { $b = 4; }
+      if ($total >= 707000) { $b = 5; }
+      if ($total >= 1000000) { $b = 6; }
+      if ($total >= 1414000) { $b = 7; }
+      if ($total >= 2000000) { $b = 8; }
+      if ($total >= 2828000) { $b = 9; }
+      if ($total >= 4000000) { $b = 10; }
+      if ($total >= 5657000) { $b = 11; }
+      if ($total >= 8000000) { $b = 12; }
+      if ($total >= 11314000) { $b = 13; }
+      if ($total >= 16000000) { $b = 14; }
+      if ($total >= 22627000) { $b = 15; }
+      if ($total >= 32000000) { $b = 16; }
+      @n[$size, $b] = count();
+      @deliver[$size, $b] = sum($t1 - $t0);
+      @wait_server[$size, $b] = sum($t2 - $t1);
+      @process[$size, $b] = sum($t3 - $t2);
+      @return[$size, $b] = sum($t4 - $t3);
+      @wait_client[$size, $b] = sum($now - $t4);
+      @total_hist[$size] = hist($total, 4);
+      @server_hist[$size] = hist($t3 - $t1, 4);
+      @wait_server_hist[$size] = hist($t2 - $t1, 4);
+      @wait_client_hist[$size] = hist($now - $t4, 4);
+    }
+  }
+}
+
+END { clear(@sent); clear(@arrived); clear(@taken); clear(@answered); clear(@back); clear(@size); }

@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/clients" "$RUNNER_TEMP/servers"
           cc -std=c11 -D_GNU_SOURCE -O3 -Wall -Wextra -Werror -pthread benchmarks/websocket/capacity/client.c -o "$RUNNER_TEMP/clients/native"
-          python3 -I -m py_compile benchmarks/websocket/capacity/compare.py
+          python3 -I -m py_compile benchmarks/websocket/capacity/compare.py benchmarks/websocket/capacity/shared.py
       - name: Look for servers built from the same sources
         id: servers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -82,7 +82,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        runner: [1, 2, 3, 4, 5, 6, 7, 8]
+        runner: [1]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -94,14 +94,15 @@ jobs:
       - name: Compare the clients and offered rates
         run: |
           chmod +x "$RUNNER_TEMP"/bin/*/*
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
           cp "$RUNNER_TEMP/bin/servers/fang" "$RUNNER_TEMP/bin/servers/same"
           sudo ip netns add websocket-capacity
           sudo ip -n websocket-capacity link set lo up
           sudo --preserve-env bash -c 'ulimit -n 16384; exec "$@"' - \
             nsenter --net=/run/netns/websocket-capacity --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/compare.py \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/shared.py \
             --fang "$RUNNER_TEMP/bin/servers/fang" --same "$RUNNER_TEMP/bin/servers/same" \
-            --axum "$RUNNER_TEMP/bin/servers/axum" --gin "$RUNNER_TEMP/bin/servers/gin" \
+            --axum "$RUNNER_TEMP/bin/servers/axum" \
             --native "$RUNNER_TEMP/bin/clients/native" --client "$RUNNER_TEMP/bin/clients/client" \
             --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
@@ -113,17 +114,3 @@ jobs:
           name: capacity-${{ matrix.runner }}
           path: ${{ runner.temp }}/capacity
           retention-days: 90
-  pool:
-    needs: measure
-    if: always()
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
-        with:
-          pattern: capacity-*
-          path: ${{ runner.temp }}/pool
-      - run: python3 -I benchmarks/websocket/capacity/pool.py "$RUNNER_TEMP"/pool/*/rows.json | tee -a "$GITHUB_STEP_SUMMARY"

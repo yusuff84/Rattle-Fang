@@ -17,7 +17,7 @@ CLOSED = ("text", "binary", "ping")
 EXTRA_NS = 300  # Added client CPU time per reply: it lowers the rate only if the client is the limit.
 
 
-def native(arm, sessions, server_cpus, client_cpus, binaries, output, options):
+def native(arm, sessions, server_cpus, client_cpus, binaries, output, options, phases=None):
     """Run every phase of the native client against one fresh server process."""
     output.mkdir()
     env = {**os.environ, "GOMAXPROCS": str(len(server_cpus)), "TOKIO_WORKER_THREADS": str(len(server_cpus))}
@@ -27,7 +27,7 @@ def native(arm, sessions, server_cpus, client_cpus, binaries, output, options):
                                   stdout=out, stderr=log, stdin=subprocess.PIPE, env=env)
     try:
         port = run.wait_ready(server, stdout)
-        phases = [*CLOSED, f"text+{EXTRA_NS}", *(f"text:{rate}" for rate in options.rates)]
+        phases = phases or [*CLOSED, f"text+{EXTRA_NS}", *(f"text:{rate}" for rate in options.rates)]
         done = subprocess.run(["taskset", "-c", run.affinity_string(client_cpus), str(binaries["native"]), str(port), str(server.pid),
                                str(sessions), str(len(client_cpus)), str(options.warm), str(options.measure), *phases],
                               capture_output=True, text=True, timeout=120)
