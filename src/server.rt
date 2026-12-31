@@ -340,7 +340,10 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     pool.enable_deferred(limits.queue_capacity);
     // Workers beyond the number of CPUs take turns. Without a count nobody does.
     let spare = match thread::available_parallelism() {
-        Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
+        Ok(cpus) => {
+            pool.keep_berths(cpus.get());
+            limits.workers.saturating_sub(cpus.get())
+        }
         Err(_) => 0,
     };
     thread::scope(|scope| {

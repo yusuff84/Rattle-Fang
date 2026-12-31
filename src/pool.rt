@@ -29,6 +29,9 @@ const TURN_MICROS: u64 = 100;
 /// worker, although a busy one could often take it a moment later. With one
 /// watcher, every report on a quiet server would also need a handover.
 const WATCHERS: usize = 2;
+/// With at most this many CPUs, a worker calls one that rests on another CPU if possible. Its own CPU stays busy
+/// with the request, and when most CPUs are busy, Linux does not look for a free one for a woken thread.
+const BERTHS: usize = 3;
 /// Connection indices are at most 2048; this unused index bit tags the wait descriptor.
 const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// Index bit 28 cannot appear in identity::pack (indices below 2048).
@@ -190,6 +193,101 @@ struct Watch {
     retiring: usize,
     /// Reserved or active adaptive workers. Fixed pools do not use this count.
     live: usize,
+    /// Where the workers rest. None if all of them share one berth.
+    berths: Option<Box<Berths>>,
+}
+
+impl Watch {
+    /// Pass the place of the last watcher to a resting worker. Returns the berth where the caller has to wake one.
+    fn call(&mut self) -> Option<usize> {
+        if self.resting <= self.retiring { return None; }
+        self.resting -= 1;
+        self.called += 1;
+        Some(self.berths.as_mut().map_or(0, |berths| berths.call()))
+    }
+
+    /// A worker rests from now on. Returns its berth.
+    fn settle(&mut self) -> usize {
+        self.resting += 1;
+        self.berths.as_mut().map_or(0, |berths| berths.settle())
+    }
+
+    /// Whether a worker in this berth has been called.
+    fn is_called(&self, berth: usize) -> bool {
+        match &self.berths {
+            Some(berths) => berths.called[berth] != 0,
+            None => self.called != 0,
+        }
+    }
+
+    /// It has been called and goes.
+    fn answer(&mut self, berth: usize) {
+        self.called -= 1;
+        if let Some(berths) = &mut self.berths { berths.called[berth] -= 1; }
+    }
+
+    /// It retires instead.
+    fn retire(&mut self, berth: usize) {
+        self.retiring -= 1;
+        self.resting -= 1;
+        self.live -= 1;
+        if let Some(berths) = &mut self.berths { berths.resting[berth] -= 1; }
+    }
+}
+
+/// The resting workers of each CPU.
+struct Berths {
+    /// The CPUs that the process may use. Each has the berth of its place in this list.
+    cpus: Vec<u32>,
+    /// How many workers rest in each berth, without those that were called, and how many of these have not woken yet.
+    resting: [usize; BERTHS],
+    called: [usize; BERTHS],
+}
+
+impl Berths {
+    /// None if all workers share one berth: there is only one CPU, there are too many, or the kernel does not tell
+    /// which ones the process may use.
+    fn new(count: usize) -> Option<Self> {
+        if count < 2 || count > BERTHS { return None; }
+        let mask = readiness::allowed_cpus()?;
+        let mut cpus = Vec::new();
+        for cpu in 0..8 * mask.len() {
+            if (mask[cpu / 8] >> (cpu % 8)) & 1 != 0 { cpus.push(cpu as u32); }
+        }
+        if cpus.len() != count { return None; }
+        Some(Self { cpus, resting: [0; BERTHS], called: [0; BERTHS] })
+    }
+
+    /// The berth of the CPU that runs this thread.
+    fn here(&self) -> usize {
+        let Some(cpu) = readiness::current_cpu() else { return 0 };
+        for berth in 0..self.cpus.len() {
+            if self.cpus[berth] == cpu { return berth; }
+        }
+        0
+    }
+
+    /// Take a resting worker, from another CPU if possible. The caller knows that one rests.
+    fn call(&mut self) -> usize {
+        let here = self.here();
+        let mut berth = here;
+        for step in 1..BERTHS {
+            let other = (here + step) % BERTHS;
+            if self.resting[other] != 0 {
+                berth = other;
+                break;
+            }
+        }
+        self.resting[berth] = self.resting[berth].saturating_sub(1);
+        self.called[berth] += 1;
+        berth
+    }
+
+    fn settle(&mut self) -> usize {
+        let berth = self.here();
+        self.resting[berth] += 1;
+        berth
+    }
 }
 
 struct AdaptiveWorkers {
@@ -201,7 +299,8 @@ struct AdaptiveWorkers {
 pub(super) struct Pool<'a> {
     readiness: Readiness,
     watch: Mutex<Watch>,
-    call: Condvar,
+    /// One for each berth.
+    call: [Condvar; BERTHS],
     /// Held while the listener is released. Then the end of the drain, or None after a failure.
     gate: Mutex<Option<Instant>>,
     /// False once admission ends. Requests share it to report that the server is stopping.
@@ -237,8 +336,8 @@ impl<'a> Pool<'a> {
         }
         Ok(Self {
             readiness: Readiness::new()?,
-            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0 }),
-            call: Condvar::new(),
+            watch: Mutex::new(Watch { watchers: 0, resting: 0, called: 0, retiring: 0, live: 0, berths: None }),
+            call: [Condvar::new(), Condvar::new(), Condvar::new()],
             gate: Mutex::new(None),
             open: Arc::new(AtomicBool::new(true)),
             closed: AtomicBool::new(false),
@@ -256,6 +355,11 @@ impl<'a> Pool<'a> {
             defer_limit: 0,
             extra: None,
         })
+    }
+
+    /// Keep the resting workers of each CPU apart. Call it before starting any worker.
+    pub(super) fn keep_berths(&mut self, cpus: usize) {
+        self.watch.lock().unwrap().berths = Berths::new(cpus).map(Box::new);
     }
 
     /// Select bounded adaptive behavior before starting any worker.
@@ -324,7 +428,7 @@ impl<'a> Pool<'a> {
         let count = count.min(available).min(surplus);
         watch.retiring += count;
         drop(watch);
-        if count != 0 { self.call.notify_all(); }
+        if count != 0 { for call in &self.call { call.notify_all(); } }
     }
 
     /// Reserve at most the extra connection-slot count for upgraded sessions,
@@ -480,17 +584,15 @@ impl<'a> Pool<'a> {
             return true;
         }
         if !may_rest { return false; }
-        watch.resting += 1;
-        while watch.called == 0 && watch.retiring == 0 { watch = self.call.wait(watch).unwrap(); }
-        if watch.called != 0 {
-            watch.called -= 1;
+        let berth = watch.settle();
+        while !watch.is_called(berth) && watch.retiring == 0 { watch = self.call[berth].wait(watch).unwrap(); }
+        if watch.is_called(berth) {
+            watch.answer(berth);
             return true;
         }
         // This worker has not been called and owns no connection. It takes one
         // retirement reservation instead of joining the readiness watch.
-        watch.retiring -= 1;
-        watch.resting -= 1;
-        watch.live -= 1;
+        watch.retire(berth);
         false
     }
 
@@ -498,14 +600,13 @@ impl<'a> Pool<'a> {
     /// waits for a handler. At the end the workers call each other this way.
     fn leave_watch(&self) {
         let mut watch = self.watch.lock().unwrap();
-        if watch.watchers > 1 || watch.resting <= watch.retiring {
+        let berth = if watch.watchers > 1 { None } else { watch.call() };
+        let Some(berth) = berth else {
             watch.watchers -= 1;
             return;
-        }
-        watch.resting -= 1;
-        watch.called += 1;
+        };
         drop(watch);
-        self.call.notify_one();
+        self.call[berth].notify_one();
     }
 
     /// Take a connection from the acceptor. Without a free slot it closes here, unparsed.
@@ -2018,7 +2119,7 @@ fn workers_take_turns_only_while_more_are_busy_than_cpus() {
     let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
     // Eight workers on four CPUs.
     for (watchers, resting, crowded) in [(0, 0, true), (2, 1, true), (2, 2, false), (1, 7, false)] {
-        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0 };
+        *pool.watch.lock().unwrap() = Watch { watchers, resting, called: 0, retiring: 0, live: 0, berths: None };
         assert_eq!(pool.is_crowded(4), crowded);
         // With a CPU for every worker nobody takes turns.
         assert!(!pool.is_crowded(0));
@@ -2031,13 +2132,13 @@ fn adaptive_growth_rechecks_watcher_capacity() {
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(4, Service::Fixed, &config, &stop, 1).unwrap();
     pool.enable_adaptive(2, 4, Some(2));
-    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2 };
+    *pool.watch.lock().unwrap() = Watch { watchers: 2, resting: 0, called: 0, retiring: 0, live: 2, berths: None };
     assert_eq!(pool.reserve_growth(1, 1), 0);
     assert_eq!(pool.reserve_growth(1, 2), 1);
     pool.cancel_worker_reservations(1);
     assert_eq!(pool.reserve_growth(9, 2), 2);
     pool.cancel_worker_reservations(2);
-    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2 };
+    *pool.watch.lock().unwrap() = Watch { watchers: 1, resting: 1, called: 0, retiring: 0, live: 2, berths: None };
     assert_eq!(pool.reserve_growth(2, 1), 0);
 }
 
