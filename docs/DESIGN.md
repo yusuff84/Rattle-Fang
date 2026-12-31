@@ -33,7 +33,7 @@ The baseline single-exchange API uses blocking `std::net` TCP sockets and accept
 
 Field names are HTTP token bytes with no whitespace before the colon and are compared case-insensitively. Field values allow SP, HTAB, and visible ASCII; other controls, DEL, non-ASCII bytes, and obsolete folding are rejected. HTTP/1.1 requires exactly one non-empty `Host`; HTTP/1.0 permits zero or one, but any present Host must be non-empty after trimming surrounding spaces and tabs. Host values must use an ASCII DNS-style name up to 253 bytes with labels of 1–63 letters, digits, or interior hyphens, optionally followed by a decimal port from 0 through 65535. Bracketed IP literals are unsupported. Host values are not resolved or canonicalized.
 
-Without `Content-Length` or `Transfer-Encoding`, the body is empty. Fang accepts one decimal length of 0 through the configured body limit inclusive. Leading zeros and surrounding spaces or tabs are allowed; duplicates, lists, signs, `Expect`, and `Upgrade` are rejected. Only routed HTTP/1.1 exchanges support [chunked request bodies](#chunked-request-bodies).
+Without `Content-Length` or `Transfer-Encoding`, the body is empty. Fang accepts one decimal length of 0 through the configured body limit inclusive. Leading zeros and surrounding spaces or tabs are allowed; duplicates, lists and signs are rejected. Ordinary listeners reject `Expect` and `Upgrade`. See [binary preflight](#nonblocking-binary-streams) for the opt-in exception. Only routed HTTP/1.1 exchanges support [chunked request bodies](#chunked-request-bodies).
 
 - Head lines require CRLF. A leading empty line causes a 400 and closes the connection, including before a subsequent request on a persistent connection. [RFC 9112 §2.2](https://www.rfc-editor.org/rfc/rfc9112#section-2.2) recommends ignoring at least one such line.
 - The request line is at most 2 KiB including CRLF. The entire head is at most 8 KiB, counted from the first request-line byte through the final CRLF of the terminating empty line. The limit includes delimiters and permits at most 32 fields, excluding the terminating empty line.
@@ -101,7 +101,24 @@ The handler borrows a read-only request. `method()` and `target()` expose the or
 
 `peer_addr()` returns the address and port of the connection's peer, as the listener reported them when it accepted the connection. Every request on a persistent connection returns the same value. Behind a reverse proxy it is the proxy's address, not the client's. `X-Forwarded-For`, `Forwarded` and other fields never change it. Requests from `testing::exchange` have no connection, so the result is `None`. `client_ip()` returns the address of the client, for which an application can [trust its proxies](#client-address-and-trusted-proxies).
 
-`header_values(name)` borrows each matching request-owned value in wire order, ignoring ASCII name case and trimming surrounding spaces and tabs. A missing or invalid name returns no values. An empty field returns one empty slice. Commas and interior whitespace remain intact.
+Request header lookups ignore ASCII name case and borrow bytes from the request. HTTP/1 parsing trims surrounding spaces and tabs. HTTP/2 lookups see the mapped initial fields, including normalized Host and Cookie, without pseudo-fields or trailers. A missing or invalid name has no matches. An empty value is still present. Lookups preserve commas and interior whitespace.
+
+- `header(name)` returns the first matching value as `Option<&[u8]>`. Use it when later occurrences can be ignored.
+- `has_header(name)` reports presence, including empty and repeated fields.
+- `unique_header(name)` returns `Ok(None)` for absence, `Ok(Some(value))` for exactly one occurrence and `Err("repeated header")` for two or more, even when the values agree.
+- These three methods scan existing fields without allocating. `header_values(name)` collects every matching slice into a vector in request order.
+
+For a required singleton, handle duplicates and absence separately before interpreting the bytes. The [input example](../tests/consumer/input_example.rt) maps these cases to field errors.
+
+```rust
+let tenant = match request.unique_header(b"X-Tenant") {
+    Ok(Some(value)) => value,
+    Ok(None) => return Err(InputError::new(InputErrorKind::Missing, b"X-Tenant".to_vec())),
+    Err(_) => return Err(InputError::new(InputErrorKind::Duplicate, b"X-Tenant".to_vec())),
+};
+```
+
+Uniqueness says nothing about a field's grammar. For Basic credentials, the optional [fang-auth extractor](../packages/fang-auth/README.md#extract-basic-credentials-before-a-transfer) checks a single Authorization field, decodes into bounded caller storage and lends the result to the application's verifier.
 
 `cookies()` borrows name and value pairs from every `Cookie` field in wire order. It splits each field on `;`, trims spaces and tabs around each pair, and splits at the first `=`. A name must be a nonempty HTTP token and is case-sensitive. A value is raw: it can be empty, contain further `=` bytes, or keep surrounding quotes, and it is never percent-decoded. Because `;` always separates pairs, a quoted value cannot contain it. Repeated names stay in order; a client can send the same name for several paths or domains, so an application that expects one cookie should reject a repeat. No `Cookie` field yields no pairs. An empty field, an empty segment such as a trailing `;`, a pair without `=`, an invalid name, or more than 64 pairs in total yields `"invalid cookie"` with no partial result. Cookies are untrusted client input.
 
@@ -145,25 +162,70 @@ An invalid application tag instead returns `Err("invalid entity tag")` before ev
 
 Handlers opt in explicitly. The application chooses the representation, supplies its tag and controls cache policy and authorization. The query leaves other preconditions, date validators and their precedence to the caller.
 
-The [file route](../packages/fang-files/http/README.md) applies one byte range to a selected immutable GET representation after testing If-None-Match. A present If-Range must match its strong tag. Weak tags, dates and repeated or malformed range fields fall back to the full representation. A satisfiable range uses `Status::PartialContent` with Content-Range and the selected byte count. A valid but unsatisfiable request uses 416 and `bytes */length`. Never transform or compress a different representation after selecting the offsets.
+### Select a single byte range
+
+Call `Request::byte_range(length: u64, strong_etag: &[u8]) -> ByteRange`
+after authorization, representation selection and earlier preconditions.
+Pass the full length and the quoted strong tag for the same immutable
+bytes. For example, the [in-memory handler](../packages/fang-files/http/bench/memory.rt)
+returns 304 immediately when `matches_if_none_match` succeeds. Otherwise
+it selects a window and sets the status and headers itself. The
+[loopback client](../packages/fang-files/http/bench/memory.py) exercises
+the handler without a filesystem or storage package.
+
+| Result | Response for a selected GET representation |
+| --- | --- |
+| `ByteRange::Full` | Send 200 and all bytes. Omit Content-Range. |
+| `ByteRange::Partial { start, bytes }` | Send `Status::PartialContent` (206) and exactly `bytes` bytes starting at `start`. Set `Content-Range: bytes start-last/length` with inclusive `last = start + (bytes - 1)`. |
+| `ByteRange::Unsatisfiable` | Send 416 with `Content-Range: bytes */length`. The example sends an empty body. |
+
+Only GET selects a range. A single `bytes=first-last`, `bytes=first-`
+or `bytes=-suffix` can select a nonempty interval. End positions and
+suffix lengths clip to the representation. A start at or beyond the
+length, a zero suffix or a valid range on an empty object is
+unsatisfiable. The selector checks every digit and caps overflowing
+decimal numbers at `u64::MAX` before comparing the endpoints. If both
+endpoints overflow, the capped start is already outside the object and
+the result is 416. Missing, malformed, reversed, repeated or multiple
+ranges and unknown units select the full representation.
+
+With If-Range, selection requires one exact match to a valid strong
+application tag of at most 256 bytes. A weak tag, date, mismatch,
+malformed tag or repeated condition selects the full representation
+even for an otherwise unsatisfiable range. The [selector](../src/protocol/ranges.rt)
+borrows both fields in one pass without collecting `header_values`.
+Each field value has an 8,192-byte ceiling. Larger values select the
+full representation if admitted by the transport. Requests that skip
+this method incur no range scan.
+
+The [file route](../packages/fang-files/http/src/lib.rt) uses the same
+decision with a retained snapshot. It checks the complete object's
+limit before selection so a failed If-Range can safely fall back to
+200. Do not transform or compress a different representation after
+selecting offsets. Consumers without Fang can still call the
+[standalone selector](../packages/fang-files/src/ranges.rt).
 
 HEAD ignores Range. For an empty buffered 200 or 206 draft, call `Response::head_length(bytes)` once to declare the length of the corresponding GET without reading its payload. The limit is 64 MiB. A rejected call leaves the draft unchanged. `set_body` clears the hint. GET and other methods always use the actual buffered length. Without an explicit hint, ordinary HTTP/1 HEAD omits Content-Length and HTTP/2 keeps its buffered-length behavior. Streaming responses use their separate length option.
 
 ### Multipart form data
 
-`Request::multipart(&limits) -> Result<Vec<MultipartPart>, MultipartError>` copies the parts of a complete `multipart/form-data` body into memory in wire order. It runs after transport framing, so fixed-length and chunked bodies behave alike. It opens no files. The [upload example](../tests/consumer/upload_example.rt) reads one text field and one file.
+`Request::multipart(&limits) -> Result<Vec<MultipartPart>, MultipartError>` copies the parts of a complete `multipart/form-data` body into memory in wire order. `Request::multipart_stream(&limits) -> Result<MultipartStream, MultipartError>` reads the request's content type and copies the boundary and limits. It leaves reading the body to the caller. Both parsers work on decoded body bytes, after HTTP framing. Neither opens files. The [upload example](../tests/consumer/upload_example.rt) handles the same text field and file with both APIs.
 
-Each `MultipartPart` owns its `name`, optional `filename`, optional `content_type` and `data`. A part with a filename is a file, even if the name is empty, as when a browser submits a file input without a selection. Names can repeat. All values are untrusted: a filename is display text that can contain `../`, separators or a drive letter and must never select a path, and Fang does not compare the declared media type with the content.
+Each buffered `MultipartPart` owns its `name`, optional `filename`, optional `content_type` and `data`. A part with a filename is a file even if the filename is empty. Control names can repeat. Treat all values as untrusted. A filename is display text that can contain `../`, separators or a drive letter and must never select a path. Fang does not compare the declared media type with the content.
 
-`MultipartLimits` sets inclusive limits for the number of fields and files, the content bytes of each field and file, and the total content bytes. Defaults are 32 fields of 16,384 bytes, 8 files of 65,536 bytes and 65,536 bytes in total. The server's request body limit applies first and also counts delimiters and part headers, so one default request cannot carry a 65,536-byte file. For larger files, raise [that limit](#body-limits) as well as `file_bytes` and `total_bytes`.
+`MultipartLimits` sets inclusive limits for the number of fields and files, the content bytes of each field and file, and the total content bytes. Defaults are 32 fields of 16,384 bytes, 8 files of 65,536 bytes and 65,536 bytes in total. The [buffered body limit](#body-limits) also counts delimiters and part headers, so one default buffered request cannot carry a 65,536-byte file. On a reader route, set `BodyLimits` for the whole body including that overhead and for elapsed time. Raise `file_bytes` and `total_bytes` separately for larger uploads.
 
 - **Boundary:** The request needs exactly one `Content-Type` field with one `boundary` parameter. Parameters can appear in any order; their names and the media type ignore ASCII case, and whitespace is allowed only around `;`. The value is a token or a quoted string of 1–70 characters from the RFC 2046 boundary set and cannot end with a space. Other well-formed parameters are ignored, with at most 8 in total and no repeated name.
 - **Framing:** The first delimiter starts the body, and only an optional CRLF can follow the closing delimiter. A preamble, an epilogue, whitespace padding, bare LF line endings, and any other bytes after a complete delimiter are errors. Content that only resembles a delimiter is preserved. A closing delimiter without parts yields no parts.
 - **Part headers:** A header block has at most 2,048 bytes and 8 fields, without line folding. It needs one `Content-Disposition: form-data` field with one nonempty `name`; `name` and `filename` are limited to 256 bytes each. Repeated parameters and extended ones such as `filename*` are errors. In quoted values `\"` and `\\` are escapes and any other backslash is literal; percent sequences such as `%22` are not decoded. `Content-Type` can appear once and is returned as sent. `Content-Transfer-Encoding` can appear once and must be `7bit`, `8bit` or `binary`. Other fields are ignored.
 
-`MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. Errors carry no input, and any error discards all parts. A part is checked when its delimiter line is complete, first its headers and then the limits, so a truncated or invalid delimiter is `Malformed` even after content above a limit. The first failing part decides the error. The helper sends no response; the handler chooses the status.
+`MediaType` reports an unusable request type or boundary, `Malformed` reports invalid or truncated framing and metadata, and `Limit` reports an exceeded caller limit or part header bound. These errors carry no input. The first failing part determines the error. Its delimiter must complete before a header or content error takes precedence. An invalid or truncated delimiter therefore gives `Malformed` even after excess content. The streaming parser stops forwarding excess bytes immediately and waits for that delimiter to determine the error. The buffered parser discards all parts on failure. The handler chooses the HTTP status.
 
-Streaming to storage, `multipart/mixed` and nested parts are not supported. Fang checks each part inside the buffered request body and copies its content once, after its limits pass. So the content lengths of all returned parts add up to at most the body size and at most `total_bytes`. This sum is not the memory use of the process: it leaves out the buffered body, names and other metadata, and what the allocator adds.
+Feed only new bytes to `parser.push(block, &mut sink)`. A block can end anywhere, even inside a delimiter or a part header. The synchronous sink receives a `MultipartEvent::Begin { name, filename, content_type, headers }`, zero or more nonempty `Data(bytes)` slices and an `End` for each successful part. The raw `headers` exclude the terminating CRLF pair. All slices are borrowed only during that callback. The [in-memory sink](../tests/consumer/upload_example.rt) copies just the selected file bytes and remembers whether the title had content. The input buffer can be reused after each call.
+
+`End` completes one part. Publish staged output only after reaching body EOF and calling `parser.finish()` successfully. A stricter profile can check `parser.has_final_crlf()` before consuming the parser. A failed push ends delivery with `MultipartStreamError::Input(MultipartError)` or `MultipartStreamError::Sink(E)`. Returning `Err(E)` from the sink stops the call immediately. On a read error, cancellation or parse failure, drop the parser and discard all staged output. The [file adapter](../packages/fang-files/http/README.md#upload-lifecycle) keeps an anonymous file private through those checks.
+
+The streaming parser retains counters, a delimiter of at most 74 bytes and up to 2,052 bytes of header storage including the terminator. It holds no file contents between calls. Temporary parsed metadata, the input block, sink storage and allocator overhead are separate costs. The buffered parser copies accepted contents once, up to `total_bytes` in addition to the request body and metadata. Neither API interprets nested multipart bodies or accepts `multipart/mixed` as the request type.
 
 ### In-memory attachments
 
@@ -235,17 +297,47 @@ The default `Server::bind` policy remains close-after-one for serial and concurr
 
 Each accepted connection holds one of `workers + queue_capacity` slots until its last response. It holds a worker only from the first byte of a request to the end of the response, so connections that wait for a request leave the workers free. One acceptor owns the nonblocking listener. It timestamps each accepted socket and gives it a slot, or closes it immediately when every slot is in use, without parsing or sending a 503. At most one extra socket is being admitted beyond the slots; the kernel listen backlog is separate. A slot becomes free only after the last response is sent, so a client that reconnects at once can be refused while every slot is in use. The pinned [accept implementation](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/net/socket.rt) requests close-on-exec, not nonblocking mode, for accepted sockets.
 
-The workers share one `epoll` instance. At most two of them wait for reports at a time, and the others rest. A worker that takes a report calls a resting one first if no other worker waits, so a report never waits for a handler while a worker rests. A worker that finds two others waiting first takes a report that is ready, and rests only if there is none. While more workers are busy than there are CPUs, a worker whose turn has lasted 100 microseconds, including its wait for a report, lets other threads run before it takes its next report, so the kernel rarely stops it in the middle of a request. A fixed pool with no surplus workers skips both the turn clock and the crowding check. Adaptive pools keep both checks because the worker count can change. A handler that computes for longer than a scheduler time slice can still be stopped. Calls to resting workers follow one another: in a burst, each further report waits until the called worker has woken. Each HTTP socket keeps one edge-triggered registration, which reports new bytes or a close to one worker. Arrivals that come before a worker takes the report can share it, so nothing depends on the number of reports. The worker that takes the connection from its slot owns the socket and answers every request that it has read, then closes the socket or returns it to its slot. A report that comes while a worker owns the connection serves nothing and leaves a mark in the slot. When the connection returns, the worker arms the registration again only if that mark is set, if its last receive filled the buffer, or if the report said that the peer has closed or the socket has failed. Arming reports everything that is still unread, so no request or close is lost. In all other cases a later arrival makes a new report, and the return needs no system call. Upgraded sessions and [owned continuations](ASYNC_HANDLERS.md) use one-shot registrations. A waiting connection has no buffered bytes, except for the unread suffix that a waiting continuation keeps. A report names the slot and its turn; a worker ignores a report whose turn has passed, so a late report cannot reach the next connection of a slot. The pinned [`epoll` contracts](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/os/linux.rt#L2020-L2237) do not relate a report to the token of a registration; Fang relies on Linux for that. Ready requests start in the order in which they become readable, not in the order in which connections were accepted. Requests on one connection never overlap, but different workers can serve them.
+If the server may run on at most three CPUs, for example on a small machine or under `taskset`, and has at least one worker for each of them, the workers of `run_concurrent` and `run_concurrent_with_completion` accept connections themselves. A separate acceptor would have to take turns with them for every new connection. If a CPU is left for it, it takes them sooner than a busy worker. The server reads the CPU affinity of its thread only when it starts; a later change or a container's CPU quota has no effect. A worker first reserves a slot, then accepts and timestamps the socket. It serves the connection at once: its first request has usually arrived too, and has already waited for this turn. Then it goes on with the next new connection, for up to 100 microseconds. After that, the requests that were ready before the next connection come first. Another worker can take the next connection meanwhile, so a slow handler does not hold it up. Later requests on open connections would overtake the connections in the listen queue. While such requests come, a worker therefore looks for waiting connections at the end of its turn of about 100 microseconds, accepts them and puts them in line behind what is already ready. The turn ends earlier if the worker lets other threads run. Where the workers can call each other on demand, a turn begins again when a worker has waited for a report, because nothing was ready then, except perhaps a connection that had found no free slot. If the accepts take longer than 100 microseconds, the rest follows after the next requests. What the acceptor accepts has to wait for a worker again, so it leaves new connections to the workers while they keep up. It looks about every 10 ms, and accepts nothing if all connections that waited at the last look have left the listen queue. Otherwise it accepts as many as are still missing: it gives them slots, and closes them when every slot is in use. If the kernel does not tell how many connections wait, the acceptor accepts all of them every time. While the workers are too busy, or no slot is free, a connection can therefore wait about 20 ms in the listen queue, rarely 30 ms. Rarely, this also happens when one worker has reserved the last free slot but finds no connection, and another worker then finds no slot. A small `listen_backlog` must hold the connections that arrive in that time. While the acceptor looks at the answered connections, a worker also leaves a new connection for which one of them would have to give way; the workers get another report of it right afterwards. The limits, timeouts and the drain stay the same, except for the sockets that the workers can hold for a moment. With [wakeable shutdown](#wakeable-shutdown) or [adaptive workers](#adaptive-worker-pool), only the acceptor accepts, on any number of CPUs.
 
-Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. The flag-based acceptor checks the deadlines of waiting connections about every 10 ms. With wakeable shutdown the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt). A registered socket leaves `epoll` first. Otherwise the kernel, if it is looking at the socket for a worker that waits for reports, would close it only when that worker returns, and the client would wait for the end of the connection meanwhile.
+The workers share one `epoll` instance. At most two of them wait for reports at a time, and the others rest. A worker that takes a report calls a resting one first if no other worker waits, so a report never waits for a handler while a worker rests. [Calls on demand](#calls-on-demand) relax this on a busy server with fast handlers. A worker that finds two others waiting first takes a report that is ready, and rests only if there is none. While more workers are busy than there are CPUs, a worker lets other threads run about every 100 microseconds, including its waits for reports, before it takes its next report, so the kernel rarely stops it in the middle of a request. In current Linux kernels each such break uses up the rest of the thread's time slice, and another busy program on the same CPU gets that time. Where the workers can call each other on demand, they therefore save breaks while there are [many calls to save](#calls-on-demand), and for 100 ms after a break of at least 500 microseconds, because another program has probably caused it. Another long break in this time starts it again. If one comes after it, but before as much time has passed again, they save breaks for twice as long as before, up to 3.2 seconds. A worker that saves breaks takes one only at the end of a turn, and only after it has worked for a seventh of a slice since it last let others run or waited for a report. After more work the other program would get less, but then the slice would often end first. Linux gives longer slices on a system with more CPUs, so such a server reads their number from `/sys/devices/system/cpu/online` when it starts: a worker that saves breaks works for 100 microseconds with one CPU, 200 with two or three, 300 with four to seven and 400 with more. If the server cannot read the number, only the CPUs that it may use count. Otherwise, for example at low load, the workers save no breaks: their frequent breaks let a worker that wakes up get the CPU sooner while another program uses it for a moment. A fixed pool with no surplus workers skips both the turn clock and the crowding check, unless its workers accept or call each other on demand. Adaptive pools keep both checks because the worker count can change. A handler that computes for longer than a scheduler time slice can still be stopped. Calls to resting workers follow one another: in a burst, each further report waits until the called worker has woken. Each HTTP socket keeps one edge-triggered registration, which reports new bytes or a close to one worker. Arrivals that come before a worker takes the report can share it, so nothing depends on the number of reports. The worker that takes the connection from its slot owns the socket and answers every request that it has read, then closes the socket or returns it to its slot. A report that comes while a worker owns the connection serves nothing and leaves a mark in the slot. When the connection returns, the worker arms the registration again only if that mark is set, if its last receive filled the buffer, or if the report said that the peer has closed or the socket has failed. Arming reports everything that is still unread, so no request or close is lost. In all other cases a later arrival makes a new report, and the return needs no system call. A listener that the workers share has an edge-triggered registration too, and a worker arms it again after every accept, before it serves the connection. Upgraded sessions and [owned continuations](ASYNC_HANDLERS.md) use one-shot registrations. A waiting connection has no buffered bytes, except for the unread suffix that a waiting continuation keeps. A report names the slot and its turn; a worker ignores a report whose turn has passed, so a late report cannot reach the next connection of a slot. The pinned [`epoll` contracts](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/std/src/os/linux.rt#L2020-L2237) do not relate a report to the token of a registration; Fang relies on Linux for that. Ready requests start in the order in which they become readable, not in the order in which connections were accepted. Requests on one connection never overlap, but different workers can serve them.
 
-With `run_concurrent`, set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms. Admission racing with either kind of stop can add one more socket. At the transition to draining, the acceptor lets no waiting request start, closes the listener and publishes a monotonic cutoff. Strictly before the cutoff, workers can start first requests and the follow-ups that have already arrived. Connections whose request has not started by then close without waiting for active handlers. A connection that is still silent after accept can therefore delay the return until the cutoff or its idle timeout; one that is silent after a response closes at once. Scheduling may delay disposal. Zero drain time permits no waiting request after the transition. A fatal accept excludes waiting requests before releasing the listener. Accept, `epoll` wait and worker startup failures skip drain, wake started workers, wait for them, and return the error. If the kernel refuses to watch an accepted connection, only that connection closes, without a response.
+Partially received requests, synchronous callbacks and blocked writes still occupy workers. The time from accept to the first byte, including any wait for a worker, counts against the first request's read budget. About every 10 ms the flag-based acceptor checks if the earliest deadline that waiting connections have given has passed, and only then visits the connection slots. A request that came in the meantime moves the deadline of its connection, so a visit can find nothing to close. While a deferred response, an [owned-result completion](ASYNC_HANDLERS.md#owned-result-completion) or a WebSocket session waits, and after a stop, it visits them every time. With wakeable shutdown every check visits them, and the acceptor can arm a timer for a quiet connection’s next deadline. A connection that sends nothing within the idle timeout closes, even while every worker is busy. Each socket closes by dropping its [owned descriptor](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/third_party/rust/std/src/os/fd/owned.rt). A registered socket leaves `epoll` first. Otherwise the kernel, if it is looking at the socket for a worker that waits for reports, would close it only when that worker returns, and the client would wait for the end of the connection meanwhile. A listener that the workers share leaves `epoll` first too, because it would otherwise stay open until then.
+
+With `run_concurrent`, set the one-way stop flag to end admission. The idle acceptor polls about every 10 ms. Admission racing with either kind of stop can add one more socket. Workers that accept check the flag before each accept, so each of them can add one more too. Where the workers accept, connections can still wait in the listen queue then, because no worker was free to accept them. The acceptor first gives them slots, as long as there are free ones. At the transition to draining, the acceptor lets no waiting request start, waits for the accepts in progress, closes the listener and publishes a monotonic cutoff. Strictly before the cutoff, workers can start first requests and the follow-ups that have already arrived. Connections whose request has not started by then close without waiting for active handlers. A connection that is still silent after accept can therefore delay the return until the cutoff or its idle timeout; one that is silent after a response closes at once. Scheduling may delay disposal. Zero drain time permits no waiting request after the transition. A fatal accept excludes waiting requests before releasing the listener. Accept, `epoll` wait and worker startup failures skip drain, wake started workers, wait for them, and return the error. If the kernel refuses to watch an accepted connection, only that connection closes, without a response or, if a worker has accepted it, perhaps after its first one.
 
 The cutoff is **not** a deadline for returning from `run_concurrent`. An exchange already taken by a worker keeps its I/O deadlines, and synchronous callbacks must return before shutdown completes. A panic aborts the process. Fang installs no signal handler and does not change the process signal mask. Applications using Rattle's `Signals::new` must register before the first thread spawn attempt, including any call that starts Fang workers.
 
+#### Calls on demand
+
+If handlers are fast, most calls to resting workers only cost thread switches, because the calling worker would have been back in time. While `run_concurrent` or `run_concurrent_with_completion` is busy on few CPUs, it therefore lets a worker take report after report. If nobody waits for reports, the worker calls a resting one only before work that may take long:
+
+- **It has to wait for the client:** a part of the request is still missing, the request is longer than 1 KiB, or the socket cannot take the whole response at once.
+- **It runs code of the application that may be slow:** a handler that reads its own request body, a stream producer, the continuation of a deferred response and every step of a WebSocket session may always be slow. Any other handler may be slow if it has been slow for this method and path before.
+
+A handler that takes 10 microseconds or more is slow. For each method and path the server counts how many more slow requests it expects. The count starts at one, and every fast request that comes while it is not zero reduces it. While the count of a request is zero, a worker does not always measure its handler, because this takes two more clock readings. It measures every handler in the first 100 ms of calls on demand, and later those after one report in 16 on average, chosen at random. It also measures those after a step that has taken at least 50 microseconds, or as much for each connection that it has accepted in this step, because a handler may have turned slow. It measures none after a report that it finds while enough others wait, but always those of requests that have waited behind a deferred response or an owned-result completion. Each wait for a report takes one more reading too. If such a request is slow, it is a surprise if nobody waits for reports at its end although a worker rests, because other requests may have waited then. They have waited only since a worker last took a report, so only this time counts, and less than 10 microseconds is no surprise. The surprise sets the count to the square of this time in units of 10 microseconds, for example to 10,000 after 1 ms, and to 65,535 at most. The server has 1,024 counts, so a few paths can share one.
+
+Meanwhile one of the resting workers looks after the others, every millisecond on one CPU, every 500 microseconds on two and every 333 microseconds on three:
+
+- **Nobody waits for reports:** if this has been so for 200 microseconds, it is a surprise too, and this worker waits for reports from now on. A request that has begun before and is measured then counts with its whole duration if it is slow.
+- **A worker is late:** another program may use the CPU of the one that waits for reports. If fewer workers have come back for reports in this time than there are CPUs, the resting one takes a report that is ready.
+
+Workers call each other on demand only while all of these conditions hold. Otherwise they call in advance:
+
+- **Few CPUs:** the server may run on at most three. With more CPUs, calls on demand would save little, and requests that arrive together would often wait for one worker although another CPU is free. The server reads its CPU affinity only when it starts.
+- **Many calls to save:** enough reports in the last count of about 10 ms came while a worker acted on another one: at least 20 with two CPUs and 30 with three. A resting worker looks for reports about as often in this time, which needs more CPU time than fewer calls would save. With one CPU it takes 100, because otherwise more requests would wait while another program holds up the only busy worker for a moment. A worker counts a report if it finds it as soon as it comes back, or, in advance, if nobody else waits for reports. If enough others already wait, it does not count the report that it finds. A new connection that it accepts right after another one is like such a report. Calls before slow work do not count, because they are always necessary.
+- **No recent surprise:** the workers call in advance for 100 microseconds after a surprise of 10 microseconds. This time grows with the square of the duration, to one second after 1 ms and to four seconds at most. It is four times as long if calls on demand have not lasted as long as they were off before.
+
+A worker that has found eight reports in a row almost as soon as it came back takes up to 16 from the kernel at once if nobody else waits for reports. This saves most of these system calls under full load. Every worker that comes back, is called or looks after the others takes the oldest of these reports first, so none of them depends on the worker that has taken them from the kernel. Only a worker that asks the kernel at the same moment can start a newer request before them. If a worker takes one of them, leaves at least four and a CPU may be free, it calls a resting worker for them. A CPU may be free if fewer workers have been active since the last look than there are CPUs; a worker that rests again does not count.
+
+A request can thus wait for a handler or a destructor of the application that is unexpectedly slow although a worker rests, usually for less than 2 ms on one CPU and less than 1 ms on two. The operating system can hold up any of the workers, so this is no strict bound. Requests that arrive together also wait for each other's short steps, although another CPU may be free.
+
+Handlers that wait for another request of the same server still get it. So do destructors of the application that run when the acceptor closes an expired connection with a deferred response or a WebSocket session, if the request comes on a connection that the server has already accepted. With fewer workers than CPUs only the acceptor takes new connections, and it cannot do so while it runs a destructor.
+
+Serial and adaptive servers, servers with [wakeable shutdown](#wakeable-shutdown), servers with one worker and servers that cannot find out the number of CPUs do not use calls on demand. When the drain ends, the workers call each other in advance again, so that all of them stop soon.
+
 #### Descriptor limits
 
-A concurrent server can hold `workers + queue_capacity + 1` sockets, plus the listener and two descriptors for worker readiness. With [wakeable shutdown](#wakeable-shutdown), also budget four descriptors per fixed pool and one per shared control. A fixed server can also hold descriptors for [owned waits](ASYNC_HANDLERS.md):
+A concurrent server can hold `workers + queue_capacity + 1` sockets, plus the listener and two descriptors for worker readiness. Where the [workers accept](#bounded-concurrent-server), it can hold one more for each worker: an answered connection that gives way closes only after the new one has arrived. With [wakeable shutdown](#wakeable-shutdown), also budget four descriptors per fixed pool and one per shared control. A fixed server can also hold descriptors for [owned waits](ASYNC_HANDLERS.md):
 
 | Wait | Descriptor | Open until |
 | --- | --- | --- |
@@ -316,8 +408,6 @@ When a persistent connection ends after any completed response write, Fang shuts
 
 A request with a `close` token in `Connection` is the last one that its client sends. After a complete buffered response to it, either server closes the socket at once unless more bytes have already arrived. Closing with unread bytes would reset the connection and could discard the response.
 
-The end of a connection usually shares a segment with the end of its last response, so the client wakes once for both. This applies to complete buffered responses. Fang lets the kernel hold the part of the response that does not fill a segment, and ends the stream at once. It does so even right before it closes the socket, because a close with unread bytes discards what the kernel still holds.
-
 ### Response metadata
 
 Fang emits fields in insertion order. Across all helpers, metadata is limited to 32 lines and 8,192 bytes, counting each `name: value` and CRLF but not the status line or framing. Failed additions leave the response unchanged.
@@ -327,11 +417,15 @@ Fang emits fields in insertion order. Across all helpers, metadata is limited to
 - `Response::redirect(location)` returns an empty 302 with one `Location`, or `None`. `Response::redirect_with(status, location)` applies the same checks and lets the application choose `Redirect::MovedPermanently` (301), `Found` (302), `SeeOther` (303), `TemporaryRedirect` (307) or `PermanentRedirect` (308). A client that follows a 307 or 308 automatically must not change the method or drop the body. For 301 and 302 it may rewrite a `POST` to `GET` and drop the body, or keep them, and it follows a 303 with `GET` or `HEAD`. A redirect carries `Content-Length: 0` and no payload; `HEAD` omits the length. The path must be `/` or start with a single `/` and contain nonempty ASCII unreserved segments (letters, digits, `-._~`); a trailing slash is allowed, but `.` and `..` segments are not. The optional query uses the request-target query grammar and excludes percent-encoded C0 and DEL bytes. No absolute or network-path URLs, fragments, backslashes, or path escapes are accepted. The response does not control how a client follows a redirect or what a destination handler does.
 - `set_cookie(name, value)` emits a separate `Set-Cookie` line for each distinct case-sensitive token name. Values can be empty or contain unquoted RFC cookie-octets: printable ASCII other than space, `"`, comma, semicolon, or backslash. Each cookie has exactly `Path=/; Secure; HttpOnly; SameSite=Lax`. Fang emits the header; the cookie helper does not establish TLS or guarantee that a browser accepts the cookie.
 
-Fixed parser rejections, route misses and dispatch failures carry no application metadata.
+Fixed parser rejections carry no application metadata. A matched [completion route](ASYNC_HANDLERS.md#route-owned-application-fields) can attach protected fields even on a dispatch error.
 
 ### Streaming and server-sent events
 
-`Response::stream(producer)` creates a 200 draft; `Response::sse(producer)` also sets `Content-Type: text/event-stream`. Middleware can finish editing the draft before transmission. Replacing the draft or successfully calling `set_body` discards its producer without calling it. HTTP/1.1 streams always close the connection, including when another request is waiting. By default the finalized head has `Transfer-Encoding: chunked` and no `Content-Length`. On either version, HEAD retains application metadata, omits chunk framing and never calls the producer. Non-HEAD HTTP/1.0 receives a fixed terminal 500 instead.
+`Response::stream(producer)` creates a 200 draft. `Response::sse(producer)` also sets `Content-Type: text/event-stream`. Both constructors and `Response::stream_with` accept `FnOnce(&mut StreamWriter) -> Result<(), RequestError> + Send + Sync + 'static`. Existing `Fn` producers still work. A handler can move a resource directly into the closure and consume it on its only invocation.
+
+The draft owns the producer until dispatch. Middleware can finish editing the draft before transmission. Replacing the draft, successfully calling `set_body`, suppressing the body for HEAD or failing to write the head drops the producer without invoking it. Keep cleanup in the captured owner's destructor so it also runs on these paths. The [process adapter](../packages/fang-process-stream/src/lib.rt) retains its permit through child cleanup. The [file adapter](../packages/fang-files/http/src/lib.rt) moves the selected reader into the GET producer and releases it immediately on HEAD once the length is known.
+
+HTTP/1.1 streams always close the connection, including when another request is waiting. By default the finalized head has `Transfer-Encoding: chunked` and no `Content-Length`. On either version, HEAD retains application metadata, omits chunk framing and never calls the producer. Non-HEAD HTTP/1.0 receives a fixed terminal 500 instead.
 
 `Response::stream_with(status, options, producer)` accepts a payload-bearing `Status`, including the registered codes accepted by `Status::from_code`. Construction rejects 204, 205 and 304 even for an empty stream. No range is selected automatically. For a known size, supply `Some(bytes)` between 0 and 1 TiB inclusive. Fang sends `Content-Length` instead of chunk framing, including on HEAD. Unknown-size HEAD has neither field. Middleware cannot set the framing fields.
 
@@ -346,9 +440,10 @@ fn download() -> Result<Response, RequestError> {
         total_timeout: Some(Duration::from_secs(60)),
         ..StreamOptions::default()
     };
-    Response::stream_with(Status::Ok, options, |writer: &mut StreamWriter| {
-        writer.write(b"ab")?;
-        writer.write(b"cde")
+    let chunks = vec![b"ab".as_slice(), b"cde".as_slice()];
+    Response::stream_with(Status::Ok, options, move |writer: &mut StreamWriter| {
+        for bytes in chunks { writer.write(bytes)?; }
+        Ok(())
     })
 }
 ```
@@ -359,17 +454,62 @@ The total clock starts before the head. Each positive transport write renews onl
 
 The caller-owned `serve_streaming_http1_repeated` driver, used by the optional HTTPS listener, follows this same stream and SSE policy. The two buffered-only drivers never invoke a stream or SSE producer: non-HEAD HTTP/1.0 reaches the native 500 response before transport selection, while HTTP/1.1 stream drafts and HEAD stream drafts on either version receive fixed HTTP/1.0 501 instead. Both buffered-only drivers suppress the payload and `Content-Length` on a recognized HEAD. Ordinary buffered GET and HEAD responses retain their request version in all three drivers.
 
-After writing the complete head and checking the deadline, the exchange worker invokes the producer once with a borrowed `StreamWriter`. `write(bytes)` sends one nonempty unit; an empty write only checks state. `send_data(text)` sends one UTF-8 SSE event per unit. It normalizes CR, LF and CRLF to line breaks, prefixes every line (including empty and trailing lines) with `data: ` and appends a blank line. The configured `response_body_limit` bounds **each** raw write or entire encoded event, excluding HTTP chunk framing. Fang checks the size before sending any bytes of that unit, scans borrowed input and uses fixed-size chunk framing scratch. The sum of units may exceed the cap; producer captures, producer allocations and kernel buffers are outside it.
+After writing the complete head and checking the deadline and cancellation, the exchange worker takes the producer and calls it once with a borrowed `StreamWriter`. It never retries the callback after a partial write, failure, cancellation or timeout. `write(bytes)` sends one nonempty unit. An empty write only checks state. `send_data(text)` sends one UTF-8 SSE event per unit. It normalizes CR, LF and CRLF to line breaks, prefixes every line (including empty and trailing lines) with `data: ` and appends a blank line. The configured `response_body_limit` bounds **each** raw write or entire encoded event, excluding HTTP chunk framing. Fang checks the size before sending any bytes of that unit, scans borrowed input and uses fixed-size chunk framing scratch. The sum of units may exceed the cap. Producer captures, producer allocations and kernel buffers are outside it.
 
 There is no asynchronous queue or compression. Writes block on the socket; `flush()` just checks state and deadline, not packet delivery. The monotonic total budget covers the head, synchronous production, every short write and the final chunk. A producer that does not return cannot be interrupted. After producer success in chunked mode Fang writes `0\r\n\r\n` only if no writer error was latched and budget remains. A size error, expired budget, producer error or failed write closes without attempting another status or a clean terminator. A transport failure can leave a partial chunk. Writes can detect a disconnected peer but not necessarily immediately; a client that closes only its write half can still read the stream. An active stream occupies an existing worker; stopping admission does not interrupt the producer or a blocked write, or establish a hard shutdown deadline.
 
+### Parked event streams
+
+For mostly idle HTTP/1.1 connections use `ReadyEvents::new` inside
+`RouterBuilder::add_pattern_with_binary`. Register GET and HEAD explicitly.
+[The TCP fixture](../src/sse/tests.rt) passes a single `EventSender` to a
+coordinator. [The TLS fixture](../packages/fang-https-openssl/tests/fixture.rt)
+runs on the optional HTTPS readiness driver. Do not retain borrowed request
+data or block during subscription. HEAD sends the media type without opening
+a subscription. A positive Content-Length within the route limit fails with
+400 before any 100 Continue. Larger declared bodies already fail with 413.
+For chunked input, the decoded size is unknown at admission. A valid
+expectation can receive 100. The first decoded payload span fails with 400
+unless the decoder has already rejected the framing or size. None of these
+failures registers a publisher. HTTP/1.0 receives 501 on binary
+routes without Expect. Synchronous `Response::sse` retains its existing policy.
+
+Each listener slot holds one FIFO. Choose 1–256 pending events, 8–16,384
+encoded bytes per event and a product at most 1 MiB. The budget counts
+`data: ` prefixes, line normalization and final LFs. Provision space for
+metadata, the producer's one temporary frame and the transport buffers as
+well. One event can span several HTTP chunks. `send_data` never waits for
+queue capacity or network I/O.
+`Busy` and `Full` leave the event with the caller. Reschedule it through
+bounded application logic or discard it according to the event policy.
+`TooLarge` requires a smaller event. `Closed` is terminal. A notification
+can fail after the FIFO has accepted the event. Fang retries an interrupted
+wake once without enqueueing again. A persistent failure requests
+cancellation, which the owner also checks between polling turns. The
+event may already be on the wire. Neither success nor failure confirms
+peer delivery.
+
+The reader parks between events without reserving a worker. Set both an
+idle write deadline and a total lifetime, each positive and at most one day.
+Both start before the first response head write. Only positive transport
+writes renew the idle deadline. Publishing an event renews neither deadline.
+Choose an idle interval longer than the application heartbeat period.
+Fang never inserts heartbeats or replays events. Dropping the sender asks
+the owner to drain the FIFO and finish. Cancellation, a detected disconnect,
+expiry and shutdown stop further delivery and can leave a partial chunk.
+The owner never starts the terminal zero-size chunk after observing such a failure.
+A TCP FIN alone can leave a parked stream waiting for an event or deadline.
+Sender handles keep a weak reference to the queue and cannot publish to a
+later request.
+
 ### Nonblocking binary streams
 
-Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. It does not report a synchronous dispatch-log event or invoke a custom error renderer for the incremental callbacks.
+Register a dedicated HTTP/1.1 method and pattern with `RouterBuilder::add_pattern_with_binary`. The usual winning route supplies captures. Its global and local pre middleware run before the factory receives the parsed head, an empty body, request values and a `BinarySignal`. A response from a pre callback ends the exchange without calling the factory. Entered contextual post hooks prevent admission. This profile applies the router's security fields, CORS and request ID on a successful reply. Pre-head callback errors follow the route error policy described below. The profile emits no synchronous dispatch-log event.
 
 ```rust
-use fang::{ApplicationError, BinaryProgress, BinaryReply, BinaryStream, BodyLimits,
-    ReadyHttpConfig, Response, RouterBuilder, ServerConfig, run_ready_http1};
+use fang::{ApplicationError, BinaryHeaders, BinaryProgress, BinaryReply, BinaryStream,
+    BodyLimits, ReadyHttpConfig, Response, RouterBuilder, ServerConfig, Status,
+    StreamOptions, run_ready_http1};
 use std::net::TcpListener;
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -391,11 +531,51 @@ impl BinaryStream for Count {
     }
 }
 
+const NOTES: &[u8] = b"Release notes\n";
+
+struct Download { sent: usize }
+
+impl BinaryStream for Download {
+    fn consume(&mut self, _: &[u8]) -> Result<BinaryProgress, ApplicationError> {
+        Err(ApplicationError::BadRequest)
+    }
+
+    fn reply(&mut self) -> Result<BinaryReply, ApplicationError> {
+        let options = StreamOptions { content_length: Some(NOTES.len()), ..StreamOptions::default() };
+        Ok(BinaryReply::Stream(Status::Ok, options))
+    }
+
+    fn headers(&mut self, fields: &mut BinaryHeaders) -> Result<(), ApplicationError> {
+        fields.content_type(b"text/plain; charset=utf-8").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Cache-Control", b"private, no-store").map_err(|_| ApplicationError::Internal)?;
+        fields.add_header(b"Content-Disposition", b"attachment; filename=\"notes.txt\"")
+            .map_err(|_| ApplicationError::Internal)
+    }
+
+    fn produce(&mut self, output: &mut [u8]) -> Result<BinaryProgress, ApplicationError> {
+        let count = output.len().min(NOTES.len() - self.sent);
+        output[..count].copy_from_slice(&NOTES[self.sent..self.sent + count]);
+        self.sent += count;
+        Ok(BinaryProgress::Bytes(count))
+    }
+}
+
 fn serve(listener: &TcpListener, stop: &AtomicBool) -> std::io::Result<()> {
     let mut routes = RouterBuilder::new(&[]);
+    routes.enable_nosniff();
     let body = BodyLimits { bytes: 536870912, time: Duration::from_secs(60) };
     routes.add_pattern_with_binary(b"POST", b"/count", body,
         |_, _, _| Ok(Count { bytes: 0 }), &[]).unwrap();
+    let empty = BodyLimits { bytes: 1, time: Duration::from_secs(1) };
+    for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+        routes.add_pattern_with_binary(method, b"/notes", empty, |request, _, _| {
+            if request.has_header(b"Transfer-Encoding")
+                || request.header(b"Content-Length").map_or(false, |value| value != b"0") {
+                return Err(ApplicationError::BadRequest);
+            }
+            Ok(Download { sent: 0 })
+        }, &[]).unwrap();
+    }
     let router = routes.build().unwrap();
     let limits = ReadyHttpConfig { connections: 16, max_requests: 20,
         handshake_timeout: Duration::from_secs(3), completion: None };
@@ -403,10 +583,24 @@ fn serve(listener: &TcpListener, stop: &AtomicBool) -> std::io::Result<()> {
 }
 ```
 
+The `/notes` example serves the full embedded text with a fixed download name.
+It accepts an absent Content-Length or a single zero and rejects chunked input.
+The route limit must be positive, so the factory enforces the empty-body rule.
+GET returns zero bytes from the final producer call to signal EOF. HEAD keeps
+the same metadata and length without calling `produce`. The router supplies
+nosniff and the transport writes Content-Length. This example omits access
+checks, validators and range selection. For a private, versioned object see
+the [file transfer consumer](../packages/fang-files/ready/consumer/main.rt).
+
 For HTTPS, pass the same router to [`HttpsServer::run_ready`](../packages/fang-https-openssl/README.md#readiness-and-completion). All inline methods must return promptly, including disposal. Use a separate bounded coordinator for work that might block. The ordinary worker APIs never invoke binary handlers.
 
 - `consume` accepts a positive prefix of the borrowed decoded input, at most 16 KiB. A short acceptance preserves the suffix. While a span is pending, the owner reads no further socket bytes. Both fixed and chunked input use `BodyLimits` up to 1 TiB and one day. The server idle budget covers pauses between reads or positive consumption. Invalid framing and oversized bodies end in 400 or 413.
-- After the complete body, `reply` returns a bounded buffered response eligible for reuse, or `BinaryReply::Stream(status, options)` for a terminal `application/octet-stream` response. HEAD suppresses production. The same [status and length rules](#streaming-and-server-sent-events) apply to the stream. An outstanding reply decision still spends the upload budget.
+- `admit` runs before `consume`, including on empty requests. The default accepts immediately. Return `BinaryAdmission::Pending` to wait for a signal without reading more bytes or advancing the saved prefix. A refusal uses `Refuse(Response)`, so a 401 can include a challenge and a 503 can include retry information. The connection closes after a refusal.
+- A single case-insensitive `Expect: 100-continue` on HTTP/1.1 with a positive length or chunked body receives one interim reply after successful admission, including when a prefix arrived with the head. Duplicate or unsupported expectations and unsuitable routes receive a final 417 and close. A known oversized length receives 413 before the factory runs. Chunked excess can be known only after the interim reply. Ordinary listeners retain their 400 behavior.
+- `admit_request` and `reply_request` borrow the request head on their respective polls. Their defaults call `admit` and `reply`. A [Git transfer](../packages/fang-git-http/src/ready.rt) can therefore parse credentials again after staging without retaining the decoded bytes. Offload authorization lookups to an application worker.
+- After the complete body, `reply` returns a buffered response eligible for reuse, or `BinaryReply::Stream(status, options)` for a terminal stream. By default pending decisions spend the original total and idle budgets. Return a positive `work_timeout` of at most one day to give admission and post-upload work separate absolute deadlines. Repeated wakes never renew them. The original socket deadlines still apply to actual payload I/O. A peer can half-close its writing side while awaiting a response. A pending owner detects a reset or full hangup, and a silent half-close can retain the slot until the deadline.
+- The [typed download example](../packages/fang-https-openssl/tests/fixture.rt) implements `headers` on the same stream. Set a media type with `BinaryHeaders::content_type` and use `add_header` for ETag, Content-Range, private caching, disposition and checksums. All fields share the ordinary 32-line, 8,192-byte limit with router policy. Duplicate names, controls, reserved fields and conflicting framing invalidate the draft before transmission. For a typed 206 the single byte window must agree with the exact length and total. Send 416 with `bytes */length` and use buffered replies for authentication challenges. With no supplied fields, streams retain their octet-stream default. HEAD suppresses production. The [status and length rules](#streaming-and-server-sent-events) apply.
+- When a binary callback returns an application error before the response head, Fang runs the selected route's error policy and CORS decoration once and closes after the final response. A rejected header draft gets a fixed 500. Cancellation or an expired deadline discards a late result, including one returned by the error policy. After streaming starts, a failure ends the connection.
 - `produce` writes into one borrowed buffer of at most `min(response_body_limit, 16384)` bytes. `Bytes(0)` declares EOF even after filling an exact known length. Fang requests another unit only after all previous bytes are written. A producer error, an out-of-range count or a deadline ends delivery. No clean terminal chunk follows a failed unknown-length producer.
 - `Pending` from any method parks the connection. Publish state before calling `signal.notify()`. A notification can arrive before parking, and multiple signals can coalesce. Recheck actual availability on every callback. `cancel` requests terminal disposal. `is_cancelled` and `is_closed` let an external producer release resources. After retirement, a retained handle keeps no event descriptor. User code owns all queue and work limits.
 - A dedicated nonblocking listener has 1–64 slots and serves 1–100 sequential requests per socket. Each binary transfer uses its slot's 16 KiB input, one bounded header and at most one output unit plus eight framing bytes, one eventfd and the callback's state. Input payload size does not determine Fang's buffer capacity. Kernel buffers, TLS state and application allocations are additional. Stop and deadlines are checked between turns with a maximum epoll wait of 10 ms. A TCP reset cancels a parked producer. A peer that stops sending can still read output, so a FIN alone does not cancel it.
