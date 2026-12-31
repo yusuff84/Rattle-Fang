@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Optional packages and tools
+
+- The unversioned optional Fang profiler can [count executed work per request](tools/fang-prof/README.md#count-executed-work-per-request). `callgrind_collect.py` runs an owned server under Callgrind, and `callgrind_report.py` reports instructions, calls and code lines for each compiled function or compares two images. See [#818](https://github.com/hvckfy/Rattle-Fang/issues/818).
+
 ## 0.2.1
 
 Release [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
