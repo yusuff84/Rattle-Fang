@@ -4,6 +4,14 @@ use std::vec::Vec;
 use super::{ChunkState, Chunks};
 
 impl Chunks {
+    /// Payload bytes of the current chunk that are still to come.
+    #[total]
+    pub(crate) fn payload_left(&self) -> usize
+        ensures { result ≡ (elim self.now.state as (λ _. ℕ) [ types.protocol-ChunkState.Data n ↦ n | _ ↦ 0 ]) }
+    {
+        if let ChunkState::Data(left) = self.state { left } else { 0 }
+    }
+
     /// Consume only the payload prefix that fits. The following CR still belongs to push.
     #[total]
     pub(crate) fn take_payload(&mut self, available: usize) -> usize

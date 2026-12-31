@@ -275,6 +275,15 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
     held: &mut Reservation, may_read: &F, version: protocol::Version, mut request: Request) -> Option<Progress> {
     let mut chunks = protocol::Chunks::new(config.request_body_limit);
     loop {
+        if input.next == input.end {
+            // The long rest of a chunk needs no stop in the input buffer. The byte after the reservation still goes through grow.
+            let count = chunks.payload_left().min(held.room(request.body.len()));
+            if count >= input.bytes.len() {
+                read_payload(stream, start, config, held, may_read, &mut request.body, count)?;
+                chunks.take_payload(count);
+                continue;
+            }
+        }
         input.ready(stream, start, config, may_read)?;
         while input.next < input.end {
             if !held.grow(request.body.len(), config.request_body_limit) {
@@ -301,6 +310,23 @@ fn read_chunks<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, input:
             }
         }
     }
+}
+
+/// Read exactly `count` payload bytes into the body. They must fit in the chunk and in the reservation.
+#[inline(never)]
+fn read_payload<T: BufferedHttpTransport, F: Fn() -> bool>(stream: &mut T, start: &mut Option<Instant>, config: &ServerConfig,
+    held: &Reservation, may_read: &F, body: &mut Vec<u8>, count: usize) -> Option<()> {
+    let mut offset = body.len();
+    if count > body.capacity() - offset { reserve_chunk_capacity(body, held, count); }
+    // Fill the space once, however many reads follow.
+    body.resize(offset + count, 0);
+    while offset < body.len() {
+        if !may_read() { return None; }
+        let read = stream.read_with_timeout(&mut body[offset..], read_left(start, config)?).ok()?;
+        if read == 0 || read > body.len() - offset { return None; }
+        offset += read;
+    }
+    Some(())
 }
 
 // Keep a short first fill from setting an odd capacity that doubles past the reservation.
