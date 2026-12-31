@@ -980,23 +980,21 @@ impl Router {
         Ok(DispatchOutcome::Response(Outcome::Terminal(response)))
     }
 
-    fn allow(&self, path: &[u8]) -> Vec<u8> {
-        if let Some(index) = &self.index { return index.allow(path); }
-        let mut allow = Vec::new();
-        let mut last: &[u8] = &[];
-        for entry in &self.entries {
-            if last != entry.method.as_slice() && entry.matches(path, None) {
-                if !allow.is_empty() { allow.extend_from_slice(b", "); }
-                last = entry.method.as_slice();
-                allow.extend_from_slice(last);
-            }
-        }
-        allow
-    }
-
     #[inline(never)]
     fn answer_unmatched(&self, request: &Request, response_limit: usize) -> Result<DispatchOutcome, ApplicationError> {
-        let allow = self.allow(request.path());
+        let mut allow = Vec::new();
+        if let Some(index) = &self.index {
+            allow = index.allow(request.path());
+        } else {
+            let mut last: &[u8] = &[];
+            for entry in &self.entries {
+                if last != entry.method.as_slice() && entry.matches(request.path(), None) {
+                    if !allow.is_empty() { allow.extend_from_slice(b", "); }
+                    last = entry.method.as_slice();
+                    allow.extend_from_slice(last);
+                }
+            }
+        }
         let (stock, policy) = if allow.is_empty() {
             (not_found()?, self.policies.not_found)
         } else {

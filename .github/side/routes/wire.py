@@ -45,11 +45,11 @@ def measure(base, index, client, output):
         if repetition % 2: order.reverse()
         for kind, count, rate, requests in plans:
             for arm in order:
-                diagnostic = dict(variant=f"{kind}-{count}", requests=requests // 16 * 16, stagger_ms=0, trace=False,
+                diagnostic = dict(variant=f"{kind}-{count}", requests=requests // 64 * 64, stagger_ms=0, trace=False,
                                   extended_tail=True, cpus=dict(server=[0, 1], client=[2, 3]),
                                   server_options=[f"--routes={count}"] if count > 2 else [])
                 if rate: diagnostic["rate"] = rate
-                row = run.sample(arm, "plaintext", 16, "keep-alive", repetition, binaries, output, env, diagnostic)
+                row = run.sample(arm, "plaintext", 64, "keep-alive", repetition, binaries, output, env, diagnostic)
                 phase = row["measurement"] or {}
                 rows.append(dict(kind=kind, routes=count, arm=arm, repetition=repetition, status=row["status"], reason=row["reason"],
                     rps=phase.get("requests_per_second"), latency=phase.get("latency_ms"), errors=phase.get("errors"),
