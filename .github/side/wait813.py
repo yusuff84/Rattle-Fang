@@ -12,7 +12,12 @@ Rule for a candidate, fixed before its first run, on paired differences within o
 
 Run 53037297311 rejected candidate 1376916e (wait1 -9.24%, wait20 lower on 6 of 8). Setting the shared timer for a wait
 that is already due raised its interrupt inside the call: 5.9 us per request at wait1. The next candidate asks epoll for one
-more report instead. The rule stays the same, on new samples only."""
+more report instead. The rule stays the same, on new samples only.
+
+Run 53042778313 rejected candidate cf2ddc4e: wait1 -44.17% on 8 of 8, but wait20 lower on 5 of 8 and about 15% higher on all
+three Xeon 6975P-C. There the futex calls rose from 0.25 to 0.71 per request: a timer set for the next few microseconds wakes
+a worker that needs the queue lock while the setter still holds it. The next candidate sets the timer for no less than 50 us.
+Peak RSS at wait1 rose by about 0.5 MiB, so each sample now also records the worker threads that ran. Same rule, new samples."""
 import collections, gzip, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -56,7 +61,13 @@ def fold(text, pid):
 
 def observed_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named):
     if phase != "measurement" or mode == "plain":
-        return plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
+        result = plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
+        if phase == "measurement":
+            tasks = [(task / "status").read_text() for task in Path(f"/proc/{rest[1]}/task").iterdir()]
+            waits = sorted(int(re.search(r"^voluntary_ctxt_switches:\s+(\d+)", text, re.M)[1]) for text in tasks)
+            memory = {key: int(kib) for key, kib in re.findall(r"^(Rss\w+|VmHWM|VmStk):\s+(\d+)", tasks[0], re.M)}
+            (logs / "threads.json").write_text(json.dumps(dict(memory_kib=memory, voluntary_switches=waits)))
+        return result
     pid, cpus = rest[1], rest[2]["cpus"]["server"]
     data = logs / "perf.data"
     if mode == "sampled":
@@ -113,7 +124,7 @@ def main():
                         options.update(deferred=True)
                 row = run.sample(arm, workload, clients, "keep-alive", runner + 1, binaries, output, env, options)
                 logs = output / row["logs"]
-                for name in ("stacks", "calls"):
+                for name in ("stacks", "calls", "threads"):
                     if (logs / f"{name}.json").exists():
                         row[name] = json.loads((logs / f"{name}.json").read_text())
                 row.update(cell=cell, observer=mode, runner=runner)
