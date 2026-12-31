@@ -50,7 +50,7 @@ def metadata():
                 cpu_quota_chain=[dict(path="/", cpu_max="max 100000"), dict(path="/runner", cpu_max="400000 100000")],
                 topology={str(cpu): dict(physical_package_id="0", core_id=str(cpu), thread_siblings_list=str(cpu))
                           for cpu in range(4)}, send_q_calibration=calibration(), run_id="17", run_attempt="1",
-                runner="ubuntu-24.04", runner_image="image", uname=dict(release="kernel"), client_version="fang-http-client 1 linux epoll test", bazel_version="bazel",
+                runner="ubuntu-24.04", runner_image="image", uname=dict(release="kernel"), client_version="fang-http-client 2 linux epoll test", bazel_version="bazel",
                 python_version="python", identical_builds=False, binaries=images,
                 harness=dict.fromkeys(tcp.HARNESS, "e" * 64))
 
@@ -498,6 +498,7 @@ class ReplayTests(unittest.TestCase):
     def test_metadata_and_host_configuration_do_not_mix(self):
         meta = metadata()
         tcp.check_metadata(meta)
+        tcp.check_metadata(dict(meta, client_version="fang-http-client 1 linux epoll test"))  # Saved results stay readable.
         for name, corrupt in (
                 ("copy", lambda m: m["binaries"]["base-2"].update(sha256="f" * 64)),
                 ("identity", lambda m: m.update(identical_builds=True)),

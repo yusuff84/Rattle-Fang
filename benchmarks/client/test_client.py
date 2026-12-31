@@ -71,6 +71,23 @@ def run_client(clients, requests, batch, *flags, pause=0):
 
 
 class Scheduler(unittest.TestCase):
+    def test_descriptor_table_is_ready_before_the_first_connection(self):
+        # The last client starts a second after the first, so the table cannot have grown on demand yet.
+        # A small table can be large enough by accident: descriptors of the parent process enlarge it too.
+        clients = 1000
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            server.settimeout(5)
+            port = server.getsockname()[1]
+            with subprocess.Popen([CLIENT, "-port", str(port), "-clients", str(clients), "-stagger", "1s"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as proc:
+                try:
+                    connection, _ = server.accept()
+                    with connection, open(f"/proc/{proc.pid}/status") as status:
+                        size = next(int(line.split()[1]) for line in status if line.startswith("FDSize:"))
+                finally:
+                    proc.kill()
+        self.assertGreaterEqual(size, clients)
+
     def test_trace_and_stagger(self):
         raw, lengths = run_client(3, 5, 4, "-trace", "-stagger", "10ms")
         self.assertEqual(lengths, {(4, True): 3, (1, True): 3})

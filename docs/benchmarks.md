@@ -40,7 +40,7 @@ The two plaintext keep-alive samples at 16 clients illustrate the spread. Fang s
 
 [Run 52942545289, attempt 1](https://github.com/hvckfy/Rattle-Fang/actions/runs/52942545289) used an AMD EPYC 9V45 on Ubuntu 24.04. It repeated the 1- and 16-client cases and added 64, 256 and 1,024 clients. All 160 samples passed with **655,360 measured requests**, zero errors and zero omissions.
 
-Fang had the highest median throughput in all 12 cases at 64 to 1,024 clients. Latency depended on the workload. At 64 keep-alive clients with plaintext, Fang served 2.6% more requests per second than Axum, but its P99 was 47.8% higher. With 1,024 clients and new TCP connections, Fang served 19.9% more plaintext requests per second and had 31.3% lower P99.
+Fang had the highest median throughput in all 12 cases at 64 to 1,024 clients. Latency depended on the workload. At 64 keep-alive clients with plaintext, Fang served 2.6% more requests per second than Axum, but its P99 was 47.8% higher. [The client caused most of that latency](#the-client-delayed-its-own-first-requests), and the gap does not repeat with its next version. With 1,024 clients and new TCP connections, Fang served 19.9% more plaintext requests per second and had 31.3% lower P99.
 
 <!-- figure: extended -->
 
@@ -73,6 +73,33 @@ The client opened 256 connections and sent 16 requests on each. The [timer](http
 | Gin | 2 | 13.645 | 14.768 | 5.326 |
 
 To reproduce the breakdown, read `latency_ns` in each [extended run artifact](https://github.com/hvckfy/Rattle-Fang/actions/runs/52942545289/artifacts/18323085176) sample for plaintext keep-alive at 256 clients. The [client writes values in client order](https://github.com/hvckfy/Rattle-Fang/blob/82df164e85b5ba38fdbbea3dfb8491f161a3c9f0/benchmarks/client/main.c#L487-L508). Take the first of every 16 values starting at index zero, then compute the nearest-rank P99 separately for that group and the rest. The headline includes both groups. The samples do not separate connection setup, server processing and client scheduling.
+
+#### The client delayed its own first requests
+
+Version 1 of the [HTTP/1.1 client](../benchmarks/client/main.c) produced the P99 values above. It started its threads with a table of 64 file descriptors. Linux [enlarges a table that threads share](https://github.com/torvalds/linux/blob/v6.17/fs/file.c#L252-L265) only after an RCU grace period, and every thread that opens a socket meanwhile waits too. The client counted this wait, usually about 5 ms, as latency of the first requests. Version 2 enlarges the table before it starts its threads.
+
+[Run 53039182560](https://github.com/yusuff84/Rattle-Fang/actions/runs/53039182560) compares both versions with the same server binaries: Fang at `106a7ee4`, Axum, Gin and Keratine. Four hosted runners with four shared CPUs took 24 samples per value in random order. Every measured request counts. P99 in ms for 4,096 requests that start at once, version 1 / version 2:
+
+| Payload | Mode | Clients | Fang | Axum | Gin | Keratine |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Plaintext | Keep-alive | 64 | 5.47 / 0.71 | 4.72 / 1.28 | 5.43 / 3.01 | 5.42 / 2.84 |
+| Plaintext | Keep-alive | 256 | 14.29 / 2.86 | 19.45 / 3.69 | 18.11 / 10.51 | 16.69 / 9.53 |
+| Plaintext | Keep-alive | 1,024 | 21.57 / 11.33 | 23.81 / 15.96 | 24.19 / 27.20 | 24.83 / 20.89 |
+| Plaintext | New TCP | 64 | 5.69 / 1.69 | 6.37 / 3.24 | 5.66 / 3.90 | 6.72 / 3.85 |
+| Plaintext | New TCP | 256 | 15.00 / 6.86 | 20.06 / 9.03 | 20.40 / 9.91 | 17.03 / 7.85 |
+| Plaintext | New TCP | 1,024 | 26.15 / 19.72 | 29.59 / 23.25 | 30.14 / 26.83 | 28.46 / 22.34 |
+| Static JSON | Keep-alive | 64 | 4.93 / 0.70 | 4.48 / 1.19 | 4.92 / 3.11 | 6.21 / 2.33 |
+| Static JSON | Keep-alive | 256 | 15.59 / 2.73 | 16.54 / 3.59 | 19.92 / 10.17 | 16.54 / 10.04 |
+| Static JSON | Keep-alive | 1,024 | 21.64 / 10.92 | 24.67 / 15.89 | 26.57 / 27.46 | 23.68 / 20.11 |
+| Static JSON | New TCP | 64 | 5.49 / 1.70 | 5.31 / 2.81 | 5.64 / 3.97 | 5.72 / 3.67 |
+| Static JSON | New TCP | 256 | 16.80 / 6.77 | 19.80 / 8.42 | 21.10 / 9.84 | 17.63 / 8.45 |
+| Static JSON | New TCP | 1,024 | 25.61 / 20.13 | 30.50 / 23.87 | 28.85 / 27.95 | 29.40 / 22.81 |
+
+- **Cause.** With 64 plaintext keep-alive clients, a kernel trace shows a wait of at least 1 ms in all 48 samples of version 1 with Fang and Axum, and in none of version 2.
+- **Fang and Axum.** Version 2 finds no cell among the 48 of this run in which Fang has the higher P99. In 33 cells Fang's is lower. In 15 cells the two copies of Fang differ too much for a conclusion.
+- **Side effects.** All clients now start together. The median latency of Fang and Axum rises by 13% to 22% at 256 keep-alive clients with 4,096 requests, and Gin's P99 by 22% to 30% at 1,024 keep-alive clients with 16,384 requests. In some other cells the median of Axum, Gin or Keratine rises by 5% to 11%. No cell loses more than 5% of its throughput.
+
+Do not pool or compare closed-loop latency of the two versions. `client_version` in the results names the version. In [fixed-rate runs](#fixed-rate-matrix) with reused connections the client connects before the schedule starts. This run does not measure them.
 
 #### Lower client counts on the extended runner
 
@@ -1378,7 +1405,7 @@ The ordinary HTTP matrices run one server at a time. Each sample starts from a f
 ### Client and sample lifecycle
 
 - The [shared runner](../benchmarks/run.py) waits up to 10 seconds for a complete `READY <port>` line on server stdout. The port uses ASCII decimal digits in the range 1–65535. The 128-byte limit includes LF or CRLF. Unrelated diagnostics are skipped. A malformed or oversized `READY ` line, server exit before readiness or timeout fails startup before any load. Partial writes do not restart the deadline. The SSE, request-log and JSON codec runners use the same reader. Historical comparisons keep their pinned harness.
-- [Build and test the C11 generator](../benchmarks/client/build.sh) with `bash benchmarks/client/build.sh /tmp/fang-http-client` on Linux. It uses glibc 2.35 or later and Linux 5.11 or later for `epoll_pwait2`. The build uses `cc -O3` and POSIX threads. The version and compiler are recorded in `client-build-info.log`. One thread per available CPU, up to the number of clients, owns its nonblocking sockets. It uses only CPUs in the inherited affinity mask. The client prebuilds request bytes, validates fixed-length HTTP/1.1 responses with a header limit of 8,192 bytes and allows eight seconds per connection attempt and per exchange.
+- [Build and test the C11 generator](../benchmarks/client/build.sh) with `bash benchmarks/client/build.sh /tmp/fang-http-client` on Linux. It uses glibc 2.35 or later and Linux 5.11 or later for `epoll_pwait2`. The build uses `cc -O3` and POSIX threads. The version and compiler are recorded in `client-build-info.log`. The client enlarges its descriptor table before it starts its threads, so that opening sockets never waits for it. One thread per available CPU, up to the number of clients, owns its nonblocking sockets. It uses only CPUs in the inherited affinity mask. The client prebuilds request bytes, validates fixed-length HTTP/1.1 responses with a header limit of 8,192 bytes and allows eight seconds per connection attempt and per exchange.
 - The [request generator](../benchmarks/client/main.c) runs a fixed number of sequential clients with one socket each and no pipelining, retries, or redirects. New-TCP opens one connection per request and sends `Connection: close`. Keep-alive sends up to 16 sequential requests on each socket and sends `Connection: close` on the last one. Smaller final batches are allowed: at 1024 clients the measured batch is four requests. All servers get the same request sequence and reconnect pattern for a given case. The [fixed-rate matrix](#fixed-rate-matrix) uses its own schedule.
 - Each sample starts a fresh process, waits for its bound port, checks one readiness request, then warms up with at least 1024 total requests and four per client. The measured phase uses 4096 requests split equally among the clients. The harness verifies the HTTP version, status, content type, length, body, expected connection policy, and request/connection counts. Closing the control pipe requests clean shutdown; a timeout or nonzero exit fails the sample.
 - Builds and client tests finish before sampling. The [runner script](../benchmarks/run.py) runs the servers sequentially with the same inherited CPU affinity and orders each ordinary case Fang, Gin, Axum, Keratine, then reverses that order. Server and load generator share the runner. CPU quota, hardware, neighboring workload, and process history can vary across workflow runs. The benchmark has no performance threshold.

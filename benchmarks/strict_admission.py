@@ -299,7 +299,7 @@ def host_record(path, pair, metadata=None):
             r"[0-9a-f]{64}  benchmarks/" + re.escape(family), line)]
         require(len(matches) == 1, "wrong observed strict harness digest")
         harness[family] = matches[0]
-    client = [line for line in lines if re.fullmatch(r"fang-http-client 1 linux epoll \S.*", line)]
+    client = [line for line in lines if re.fullmatch(r"fang-http-client [12] linux epoll \S.*", line)]
     require(len(client) == 1 and lines.count("bazel 9.3.1") == 1, "wrong observed strict toolchain")
     if metadata is not None:
         require(metadata["harness_commit"] == pair["harness"] and
