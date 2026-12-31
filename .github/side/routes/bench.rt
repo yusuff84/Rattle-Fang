@@ -1,0 +1,249 @@
+// In-process route lookup and dispatch measurements for #802. Test-only; never part of a library build.
+use super::*;
+use super::adapter;
+use core::hint::black_box;
+use std::time::Duration;
+
+const COUNTS: [usize; 10] = [2, 4, 8, 12, 16, 24, 32, 50, 200, 1000];
+const BLOCKS: usize = 8;
+const BLOCK_NS: u128 = 1_000_000;
+
+fn pass(request: &Request) -> Result<Option<Response>, RequestError> {
+    black_box(request.path());
+    Ok(None)
+}
+
+fn number(mut value: usize) -> Vec<u8> {
+    let mut digits = Vec::new();
+    loop {
+        digits.insert(0, b'0' + (value % 10) as u8);
+        value /= 10;
+        if value == 0 { return digits; }
+    }
+}
+
+fn join(parts: &[&[u8]]) -> Vec<u8> {
+    let mut path = Vec::new();
+    for part in parts { path.extend_from_slice(part); }
+    path
+}
+
+fn item(geometry: &str, id: usize, tail: &[u8]) -> Vec<u8> {
+    match geometry {
+        "wide" => join(&[b"/item", &number(id), b"/api/v1", tail]),
+        _ => join(&[b"/api/v1/item", &number(id), tail]),
+    }
+}
+
+fn add(builder: &mut RouterBuilder, method: &[u8], pattern: &[u8], id: usize) {
+    builder.add_pattern_with_context(method, pattern, move |_, _| {
+        Response::new(Status::Ok, vec![(id >> 8) as u8, id as u8]).ok_or(ApplicationError::Internal)
+    }, &[]).unwrap();
+}
+
+// "shared" and "wide" hold GET routes only. Item 0 has a literal, a parameter and a wildcard route.
+// "rest" has six routes over five methods for each resource.
+fn table(geometry: &str, case: &str, count: usize, depth: usize, reader: bool) -> RouterBuilder {
+    let mut builder = RouterBuilder::new(&vec![pass as Middleware; depth]);
+    let mut id = 0;
+    if reader {
+        builder.add_pattern_with_reader(b"POST", b"/upload", BodyLimits { bytes: 64, time: Duration::from_secs(1) },
+            |_, _, _| Response::text("read")).unwrap();
+        id += 1;
+    }
+    if geometry == "rest" {
+        let mut resource = 0;
+        while id < count {
+            let list = item(geometry, resource, b"");
+            let one = item(geometry, resource, b"/:id");
+            for (method, path) in [(b"GET".as_slice(), &list), (b"POST", &list), (b"GET", &one), (b"PUT", &one),
+                (b"DELETE", &one), (b"PATCH", &one)] {
+                if id < count { add(&mut builder, method, path, id); id += 1; }
+            }
+            resource += 1;
+        }
+        return builder;
+    }
+    let focus: [&[u8]; 3] = if case == "wild" { [b"/fixed", b"/*tail", b"/:id"] } else { [b"/fixed", b"/:id", b"/*tail"] };
+    for tail in focus {
+        if id < count { add(&mut builder, b"GET", &item(geometry, 0, tail), id); id += 1; }
+    }
+    while id < count { add(&mut builder, b"GET", &item(geometry, id, b"/fixed"), id); id += 1; }
+    builder
+}
+
+fn target(geometry: &str, case: &str, count: usize) -> (&'static [u8], Vec<u8>) {
+    if geometry == "rest" {
+        let last = (count - 1) / 6;
+        return match case {
+            "list" => (b"GET", item(geometry, last, b"")),
+            "param" => (b"GET", item(geometry, 0, b"/4821")),
+            "delete" => (b"DELETE", item(geometry, 0, b"/4821")),
+            "404" => (b"GET", b"/api/v2/other".to_vec()),
+            _ => (b"HEAD", item(geometry, last, b"")),
+        };
+    }
+    match case {
+        "literal" => (b"GET", item(geometry, 0, b"/fixed")),
+        "param" => (b"GET", item(geometry, 0, b"/4821")),
+        "wild" => (b"GET", item(geometry, 0, b"/4821/more")),
+        "last" => (b"GET", item(geometry, count - 1, b"/fixed")),
+        "404" => (b"GET", b"/other/path/here".to_vec()),
+        "near404" => (b"GET", item(geometry, count - 1, b"/fixed/more/x")),
+        _ => (b"DELETE", item(geometry, 0, b"/fixed")),
+    }
+}
+
+fn cases(geometry: &str) -> &'static [&'static str] {
+    if geometry == "rest" { &["list", "param", "delete", "404", "405"] }
+    else { &["literal", "param", "wild", "last", "404", "near404", "405"] }
+}
+
+fn status(response: &Response) -> u64 { response.request_log_status().unwrap() as u64 }
+
+fn once(router: &Router, request: &mut Request, mode: &str) -> u64 {
+    match mode {
+        "winner" => black_box(router).winner(black_box(request)).is_some() as u64,
+        "limits" => black_box(router).body_limits(black_box(request)).is_some() as u64,
+        _ => {
+            let outcome = black_box(router).dispatch(black_box(request), &mut BodyReader::memory(&[]), crate::BODY_LIMIT).unwrap();
+            request.captures = Vec::new();
+            match outcome { Outcome::Normal(response) | Outcome::Terminal(response) => status(&response) }
+        }
+    }
+}
+
+fn block(router: &Router, request: &mut Request, mode: &str, operations: usize, expected: u64) -> u128 {
+    let start = Instant::try_now().unwrap();
+    let mut sum = 0;
+    for _ in 0..operations { sum += black_box(once(router, request, mode)); }
+    let elapsed = Instant::try_now().unwrap().duration_since(start).as_nanos();
+    assert_eq!(sum, expected * operations as u64);
+    elapsed
+}
+
+fn request(method: &[u8], path: &[u8]) -> Request {
+    Request::from_http2_parts(method.to_vec(), path.to_vec(), Vec::new(), Vec::new(), None)
+}
+
+fn cell(geometry: &str, case: &str, count: usize, depth: usize, mode: &str, reader: bool) {
+    let mut arms: Vec<(&str, Router)> = Vec::new();
+    for name in ["scan-a", "scan-b"] {
+        let mut router = table(geometry, case, count, depth, reader).build().unwrap();
+        adapter::scan(&mut router);
+        arms.push((name, router));
+    }
+    let mut router = table(geometry, case, count, depth, reader).build().unwrap();
+    if adapter::index(&mut router) { arms.push(("index", router)); }
+    let (method, path) = target(geometry, case, count);
+    let mut request = request(method, &path);
+    let expected = once(&arms[0].1, &mut request, mode);
+    let mut operations = Vec::new();
+    for (_, router) in &arms {
+        // Warm up and choose the work of a block once, before any recorded sample.
+        let mut work = 64;
+        while block(router, &mut request, mode, work, expected) < BLOCK_NS { work *= 2; }
+        operations.push(work);
+    }
+    let reader = if reader { "reader" } else { "plain" };
+    for turn in 0..BLOCKS {
+        for place in 0..arms.len() {
+            let arm = if turn % 2 == 0 { (turn / 2 + place) % arms.len() } else { (turn / 2 + arms.len() - 1 - place) % arms.len() };
+            let elapsed = block(&arms[arm].1, &mut request, mode, operations[arm], expected);
+            println!("SAMPLE {} {} {} {} {} {} {} {} {} {}", geometry, case, count, depth, mode, reader, arms[arm].0, turn,
+                operations[arm], elapsed);
+        }
+    }
+}
+
+fn selected(section: &[u8]) -> bool { std::env::var_bytes(b"FANG_ROUTE_BENCH") == Some(section) }
+
+#[test]
+fn route_bench_lookup() {
+    if !selected(b"lookup") { return; }
+    for geometry in ["shared", "wide", "rest"] {
+        for &case in cases(geometry) {
+            for count in COUNTS { cell(geometry, case, count, 0, "winner", false); }
+        }
+    }
+}
+
+#[test]
+fn route_bench_dispatch() {
+    if !selected(b"dispatch") { return; }
+    for geometry in ["shared", "rest"] {
+        for &case in cases(geometry) {
+            for count in COUNTS { cell(geometry, case, count, 0, "dispatch", false); }
+        }
+    }
+}
+
+#[test]
+fn route_bench_depth() {
+    if !selected(b"depth") { return; }
+    for count in [2, 50, 200, 1000] {
+        for depth in [0, 4, 16] { cell("shared", "param", count, depth, "dispatch", false); }
+        for mode in ["limits", "dispatch"] { cell("shared", "param", count, 0, mode, true); }
+    }
+}
+
+#[test]
+fn route_bench_setup() {
+    if !selected(b"setup") { return; }
+    for geometry in ["shared", "wide", "rest"] {
+        for count in COUNTS {
+            for turn in 0..9 {
+                let builder = table(geometry, "literal", count, 0, false);
+                let start = Instant::try_now().unwrap();
+                let router = builder.build().unwrap();
+                let build = Instant::try_now().unwrap().duration_since(start).as_nanos();
+                adapter::setup(&router, geometry, count, turn, build);
+            }
+        }
+    }
+}
+
+#[test]
+fn route_bench_work() {
+    if !selected(b"work") { return; }
+    for geometry in ["shared", "wide", "rest"] {
+        for &case in cases(geometry) {
+            for count in COUNTS {
+                let router = table(geometry, case, count, 0, false).build().unwrap();
+                let (method, path) = target(geometry, case, count);
+                // Entries, entries with the method, segments, complete matches, precedence comparisons.
+                let (mut methods, mut segments, mut matches, mut ranks) = (0, 0, 0, 0);
+                let mut winner: Option<usize> = None;
+                for (at, entry) in router.entries.iter().enumerate() {
+                    if entry.method.as_slice() != method { continue; }
+                    methods += 1;
+                    segments += compared(entry, &path);
+                    if !entry.matches(&path, None) { continue; }
+                    matches += 1;
+                    if let Some(best) = winner { ranks += 1; if !outranks(&entry.segments, &router.entries[best].segments) { continue; } }
+                    winner = Some(at);
+                }
+                let mut captures = Vec::new();
+                if let Some(at) = winner { router.entries[at].matches(&path, Some(&mut captures)); }
+                println!("SCAN {} {} {} entries={} methods={} segments={} matches={} ranks={} captures={}", geometry, case, count,
+                    router.entries.len(), methods, segments, matches, ranks, captures.len());
+                adapter::work(&router, geometry, case, count, method, &path, winner);
+            }
+        }
+    }
+}
+
+fn compared(entry: &Entry, path: &[u8]) -> usize {
+    let mut count = 0;
+    let mut parts = path[1..].split(|b| *b == b'/');
+    for segment in &entry.segments {
+        let Some(part) = parts.next() else { return count; };
+        count += 1;
+        match segment {
+            Segment::Literal(value) => if value.as_slice() != part { return count; },
+            Segment::Param(_) => (),
+            Segment::Wild(_) => return count,
+        }
+    }
+    count
+}

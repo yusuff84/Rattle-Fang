@@ -1,0 +1,34 @@
+
+// Appended to the index only in the diagnostic build of #802.
+#[cfg(test)]
+impl Index {
+    pub(super) fn size(&self) -> (usize, usize, usize) {
+        (self.nodes.len(), self.edges.len(), self.nodes.len() * 20 + self.edges.len() * 16 + self.labels.len())
+    }
+
+    // Nodes visited and labels compared by `search`, which this copy follows step by step.
+    pub(super) fn count(&self, method: &[u8], path: &[u8]) -> (usize, usize) {
+        let Ok(root) = self.roots.binary_search_by(|(known, _)| known.as_slice().cmp(&method)) else { return (0, 0); };
+        let mut pending = vec![(self.roots[root].1, 1)];
+        let (mut nodes, mut probes) = (0, 0);
+        while let Some((id, position)) = pending.pop() {
+            if position == FOUND { break; }
+            nodes += 1;
+            let node = &self.nodes[id as usize];
+            let start = position as usize;
+            if start > path.len() {
+                if node.entry != NONE { break; }
+                continue;
+            }
+            let end = segment_end(path, start);
+            if node.wild != NONE && start < path.len() { pending.push((node.wild, FOUND)); }
+            if node.param != NONE && start < end { pending.push((node.param, end as u32 + 1)); }
+            let _ = self.edges[node.first as usize..node.end as usize].binary_search_by(|edge| {
+                probes += 1;
+                self.labels[edge.start as usize..edge.head as usize].cmp(&&path[start..end])
+            });
+            if let Some(next) = self.follow(node, path, start, end) { pending.push(next); }
+        }
+        (nodes, probes)
+    }
+}

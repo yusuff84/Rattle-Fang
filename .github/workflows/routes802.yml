@@ -1,0 +1,78 @@
+name: Route lookup measurements for 802
+on:
+  push:
+    branches: ['bench/802-**']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BASE: f4a8a45a70974bd6ada4189917d6c2d03d83d159
+jobs:
+  test:
+    if: ${{ !contains(github.event.head_commit.message, '[no tests]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Prove Fang and run its tests
+        run: bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test //tests:exchange_loopback_test
+      - name: Run the consumers of routing
+        working-directory: tests/consumer
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
+            //:routing_loopback_test //:group_example_test //:compose_example_test //:compose_serving_test //:request_log_example_test //:cors_example_test
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 harnesses of both revisions
+        run: |
+          git fetch -q https://github.com/hvckfy/Rattle-Fang.git master
+          for role in base index; do
+            tree="$RUNNER_TEMP/$role"
+            if [ $role = base ]; then git worktree add -q --detach "$tree" "$BASE"; else git worktree add -q --detach "$tree" HEAD; fi
+            bash .github/side/routes/prepare.sh "$tree" $role
+            (cd "$tree" && bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:route_bench
+             ls bazel-bin | head -50
+             install -m 755 bazel-bin/route_bench_harness "$RUNNER_TEMP/$role.harness"
+             install -m 644 bazel-bin/fang.tests.test-list "$RUNNER_TEMP/$role.list"
+             bazel shutdown)
+          done
+      - name: Measure
+        run: |
+          out="$RUNNER_TEMP/out"; mkdir "$out"
+          { lscpu; uname -r; sha256sum "$RUNNER_TEMP"/*.harness; git rev-parse HEAD; echo "$BASE"; } | tee "$out/host.txt"
+          time bash .github/side/routes/measure.sh "$RUNNER_TEMP"/{base.harness,base.list,index.harness,index.list} "$out"
+          wc -l "$out"/*.txt
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: routes802-${{ github.run_id }}
+          path: ${{ runner.temp }}/out

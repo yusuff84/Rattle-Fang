@@ -1,0 +1,25 @@
+use super::Router;
+use super::index::Index;
+
+pub(super) fn scan(router: &mut Router) { router.index = None; }
+
+pub(super) fn index(router: &mut Router) -> bool {
+    router.index = Index::build(&router.entries);
+    assert!(router.index.is_some());
+    true
+}
+
+pub(super) fn setup(router: &Router, geometry: &str, count: usize, turn: usize, build: u128) {
+    let start = std::time::Instant::try_now().unwrap();
+    let index = Index::build(&router.entries).unwrap();
+    let alone = std::time::Instant::try_now().unwrap().duration_since(start).as_nanos();
+    let (nodes, edges, bytes) = index.size();
+    println!("SETUP {} {} {} {} {} {} {} {}", geometry, count, turn, build, alone, nodes, edges, bytes);
+}
+
+pub(super) fn work(router: &Router, geometry: &str, case: &str, count: usize, method: &[u8], path: &[u8], winner: Option<usize>) {
+    let index = Index::build(&router.entries).unwrap();
+    assert_eq!(index.find(method, path), winner);
+    let (nodes, probes) = index.count(method, path);
+    println!("INDEX {} {} {} nodes={} probes={}", geometry, case, count, nodes, probes);
+}

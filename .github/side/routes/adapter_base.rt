@@ -1,0 +1,8 @@
+use super::Router;
+
+pub(super) fn scan(_: &mut Router) {}
+pub(super) fn index(_: &mut Router) -> bool { false }
+pub(super) fn setup(_: &Router, geometry: &str, count: usize, turn: usize, build: u128) {
+    println!("SETUP {} {} {} {} 0 0 0 0", geometry, count, turn, build);
+}
+pub(super) fn work(_: &Router, _: &str, _: &str, _: usize, _: &[u8], _: &[u8], _: Option<usize>) {}
