@@ -225,17 +225,40 @@ struct Output {
     bytes: Vec<u8>,
     offset: usize,
     sent: Sent,
+    /// A DATA frame of the same stream that follows in `bytes`. Only an output without a written byte has one.
+    joined: Option<Joined>,
+}
+
+/// It has the stream of the field block before it.
+#[derive(Clone, Copy)]
+struct Joined {
+    /// The position of its frame header in the output.
+    start: usize,
+    length: usize,
+    terminal: bool,
+}
+
+impl Output {
+    fn new(bytes: Vec<u8>, sent: Sent) -> Self { Self { bytes, offset: 0, sent, joined: None } }
 }
 
 fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {
-    // At most a single frame is allocated for a selected write. The
-    // private writer checks canonical fields and rejects oversize output.
-    if payload.len() > frame::DEFAULT_FRAME_LIMIT { return Err(Fatal(INTERNAL)); }
-    let mut bytes = vec![0u8; frame::HEADER_BYTES + payload.len()];
-    let count = frame::encode(kind, flags, id, payload, FrameLimit::initial(), Peer::Server, &mut bytes)
-        .map_err(|_| Fatal(INTERNAL))?;
-    if count != bytes.len() { return Err(Fatal(INTERNAL)); }
+    let mut bytes = Vec::new();
+    append_wire(&mut bytes, kind, flags, id, payload)?;
     Ok(bytes)
+}
+
+fn append_wire(bytes: &mut Vec<u8>, kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<(), Fatal> {
+    // One call allocates for at most a single frame. The private writer
+    // checks canonical fields and rejects oversize output.
+    if payload.len() > frame::DEFAULT_FRAME_LIMIT { return Err(Fatal(INTERNAL)); }
+    let start = bytes.len();
+    let length = frame::HEADER_BYTES + payload.len();
+    bytes.resize(start + length, 0);
+    let count = frame::encode(kind, flags, id, payload, FrameLimit::initial(), Peer::Server, &mut bytes[start..])
+        .map_err(|_| Fatal(INTERNAL))?;
+    if count != length { return Err(Fatal(INTERNAL)); }
+    Ok(())
 }
 
 fn control_wire(control: Control) -> Result<Vec<u8>, Fatal> {
@@ -696,28 +719,44 @@ impl<'a> Session<'a> {
         let kind = if start == 0 { Kind::Headers } else { Kind::Continuation };
         let flags = (if last { END_HEADERS } else { 0 }) | (if start == 0 && terminal { END_STREAM } else { 0 });
         let bytes = wire(kind, flags, id, &fields[start..start + length])?;
-        self.current = Some(Output { bytes, offset: 0, sent: Sent::Header { id, length, last, terminal, trailing } });
+        self.current = Some(Output::new(bytes, Sent::Header { id, length, last, terminal, trailing }));
         Ok(true)
     }
 
+    /// Select a DATA frame if flow control allows one now. It joins the end
+    /// of this stream's field block when that is selected and unwritten.
     fn data_output(&mut self, id: u32) -> Result<bool, Fatal> {
         let Some(index) = self.index(id) else { return Ok(false); };
         let Phase::Reply(reply) = &self.slots[index].phase else { return Ok(false); };
-        if reply.cancelled || !reply.header_done || reply.body_pos == reply.body.len() { return Ok(false); }
+        let joins = matches!(&self.current, Some(Output { offset: 0, sent: Sent::Header { last: true, trailing: false, .. }, .. }));
+        if reply.cancelled || !(reply.header_done || joins) || reply.body_pos == reply.body.len() { return Ok(false); }
         let left = reply.body.len() - reply.body_pos;
         let length = self.state.send_allowance(id, left.min(self.state.max_send_frame()));
         if length == 0 { return Ok(false); }
         let terminal = length == left && reply.trailers.is_none();
         if !self.state.select_data(id, length, terminal) { return Ok(false); }
-        let bytes = wire(Kind::Data, if terminal { END_STREAM } else { 0 }, id, &reply.body[reply.body_pos..reply.body_pos + length])?;
-        self.current = Some(Output { bytes, offset: 0, sent: Sent::Data { id, length, terminal } });
+        let flags = if terminal { END_STREAM } else { 0 };
+        let payload = &reply.body[reply.body_pos..reply.body_pos + length];
+        if let Some(header) = &mut self.current {
+            let start = header.bytes.len();
+            append_wire(&mut header.bytes, Kind::Data, flags, id, payload)?;
+            header.joined = Some(Joined { start, length, terminal });
+        } else {
+            let bytes = wire(Kind::Data, flags, id, payload)?;
+            self.current = Some(Output::new(bytes, Sent::Data { id, length, terminal }));
+        }
         Ok(true)
     }
 
     /// The only write bytes the owner may use. A cursor is never reused
     /// across another selected frame, even when a SETTINGS/reset invalidated
     /// a reservation for the same stream ID. Recheck before first write.
-    pub(super) fn output(&mut self) -> Result<Option<&[u8]>, Fatal> {
+    pub(super) fn output(&mut self) -> Result<Option<&[u8]>, Fatal> { self.output_frames(2) }
+
+    /// Like `output`, with at most this many frames. Two frames are the end
+    /// of a response's field block and its first DATA, for one write. A field
+    /// block never waits for flow control: it goes alone without any credit.
+    pub(super) fn output_frames(&mut self, limit: usize) -> Result<Option<&[u8]>, Fatal> {
         if !self.preface { return Ok(None); }
         if let Some(current) = &self.current {
             if current.offset == 0 {
@@ -735,9 +774,13 @@ impl<'a> Session<'a> {
                 }
             }
         }
+        if let Some(Output { sent: Sent::Header { id, .. }, joined: Some(_), .. }) = &self.current {
+            if limit < 2 || !self.state.can_start_selected(*id) { self.drop_joined(); }
+        }
         if self.current.is_none() {
             if let Some(id) = self.header_lock {
                 if !self.header_output(id)? { return Err(Fatal(INTERNAL)); }
+                if limit >= 2 { self.data_output(id)?; }
             } else {
                 while let Some(control) = self.controls.pop_front() {
                     if matches!(control, Control::Window(id, _) if id != 0 && !self.state.receiving(id)) {
@@ -745,14 +788,18 @@ impl<'a> Session<'a> {
                         continue;
                     }
                     let bytes = control_wire(control)?;
-                    self.current = Some(Output { bytes, offset: 0, sent: Sent::Control(control) });
+                    self.current = Some(Output::new(bytes, Sent::Control(control)));
                     break;
                 }
                 if self.current.is_none() && !self.fatal {
                     for _ in 0..self.slots.len() {
                         let Some(id) = self.choose_reply() else { break; };
                         self.last_served = id;
-                        if self.header_output(id)? || self.data_output(id)? { break; }
+                        if self.header_output(id)? {
+                            if limit >= 2 { self.data_output(id)?; }
+                            break;
+                        }
+                        if self.data_output(id)? { break; }
                     }
                 }
             }
@@ -760,11 +807,20 @@ impl<'a> Session<'a> {
         Ok(self.current.as_ref().map(|current| &current.bytes[current.offset..]))
     }
 
+    /// Send the field block alone. The unwritten DATA is selected again later.
+    fn drop_joined(&mut self) {
+        let Some(current) = &mut self.current else { return; };
+        let Some(joined) = current.joined.take() else { return; };
+        current.bytes.truncate(joined.start);
+        self.state.abandon_unwritten();
+    }
+
     /// Account exactly the bytes accepted by the socket write. A complete
     /// control frame makes its advertised credit visible; a complete DATA
     /// frame advances its source offset. No credit is restored on selection
     /// or on partial write. A WouldBlock must not call this method.
-    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {
+    /// Returns how many frames these bytes completed.
+    pub(super) fn wrote(&mut self, count: usize) -> Result<usize, Fatal> {
         let Some(current) = &mut self.current else { return Err(Fatal(INTERNAL)); };
         if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }
         if current.offset == 0 {
@@ -774,10 +830,29 @@ impl<'a> Session<'a> {
                 _ => (),
             }
         }
+        let mut completed = 0;
+        match (current.joined, current.sent) {
+            (Some(joined), Sent::Header { id, .. }) if count > joined.start => {
+                // The write ends inside or behind DATA, which is the current frame from here on.
+                let header = current.sent;
+                current.sent = Sent::Data { id, length: joined.length, terminal: joined.terminal };
+                current.joined = None;
+                if !self.state.selected_started(id) { return Err(Fatal(INTERNAL)); }
+                self.frame_written(header)?;
+                completed += 1;
+            }
+            _ => self.drop_joined(),
+        }
+        let Some(current) = &mut self.current else { return Err(Fatal(INTERNAL)); };
         current.offset += count;
-        if current.offset != current.bytes.len() { return Ok(()); }
+        if current.offset != current.bytes.len() { return Ok(completed); }
         let Some(current) = self.current.take() else { return Err(Fatal(INTERNAL)); };
-        match current.sent {
+        self.frame_written(current.sent)?;
+        Ok(completed + 1)
+    }
+
+    fn frame_written(&mut self, sent: Sent) -> Result<(), Fatal> {
+        match sent {
             Sent::Control(control) => {
                 if !self.control_budget.release(control.terminal()) { return Err(Fatal(INTERNAL)); }
                 match control {
@@ -899,8 +974,6 @@ impl<'a> Session<'a> {
         self.slots.is_empty() && self.pending.is_none() && self.controls.is_empty() && self.current.is_none()
     }
 
-    pub(super) fn has_current_output(&self) -> bool { self.current.is_some() }
-
     pub(super) fn can_read(&self) -> bool { !self.fatal }
 
     /// Connection errors terminate. The owner may send a bounded GOAWAY only
@@ -937,10 +1010,12 @@ fn client(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// Write exactly one frame, as a socket that has no room for a joined one.
 #[cfg(test)]
 fn take_wire(session: &mut Session<'_>) -> Option<Vec<u8>> {
-    let bytes = session.output().unwrap()?.to_vec();
-    session.wrote(bytes.len()).unwrap();
+    let output = session.output().unwrap()?;
+    let bytes = output[..frame::raw_header(output).unwrap().wire_length()].to_vec();
+    assert_eq!(session.wrote(bytes.len()).unwrap(), 1);
     Some(bytes)
 }
 
@@ -1102,13 +1177,117 @@ fn reset_after_partial_header_finishes_cursor_but_never_sends_body() {
     session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
     let work = session.take_work().unwrap();
     session.complete(work.run(&router())).unwrap();
-    let header = session.output().unwrap().unwrap().to_vec();
-    session.wrote(1).unwrap();
+    let header = session.output_frames(1).unwrap().unwrap().to_vec();
+    assert_eq!(session.wrote(1).unwrap(), 0);
     session.receive(&client(Kind::Reset, 0, 1, &[0,0,0,8]), 0).unwrap();
     assert_eq!(session.output().unwrap().unwrap(), &header[1..]);
     session.wrote(header.len() - 1).unwrap();
     assert!(session.output().unwrap().is_none());
     assert_eq!(budget.left(), STREAM_BYTES);
+}
+
+/// A session whose response on stream one is ready: the field block, then `hello` in one DATA frame.
+#[cfg(test)]
+fn answered(budget: &BodyBudget) -> Session<'_> {
+    let mut session = established(budget);
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 1, &request_block(b"GET", &[])), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    session
+}
+
+#[cfg(test)]
+const HELLO: &[u8] = &[0,0,5,0,1,0,0,0,1,104,101,108,108,111];
+
+#[test]
+fn response_headers_and_data_share_a_write_that_can_stop_anywhere() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let whole = answered(&budget).output().unwrap().unwrap().to_vec();
+    let start = whole.len() - HELLO.len();
+    assert_eq!(parsed_status(&whole[..start]), b"200");
+    assert_eq!(&whole[start..], HELLO);
+    for cut in 1..whole.len() + 1 {
+        let mut session = answered(&budget);
+        assert_eq!(session.output().unwrap().unwrap(), whole.as_slice());
+        // Selected DATA costs nothing until the socket takes its first byte.
+        let completed = session.wrote(cut).unwrap();
+        assert_eq!(completed, if cut == whole.len() { 2 } else if cut >= start { 1 } else { 0 });
+        assert_eq!(session.state.send_available(), if cut > start { 65530 } else { 65535 });
+        let mut rest = Vec::new();
+        while let Some(bytes) = session.output().unwrap() {
+            let count = bytes.len();
+            rest.extend_from_slice(bytes);
+            session.wrote(count).unwrap();
+        }
+        assert_eq!(rest.as_slice(), &whole[cut..]);
+        assert_eq!(session.state.send_available(), 65530);
+        assert_eq!(budget.left(), STREAM_BYTES);
+    }
+}
+
+#[test]
+fn response_headers_never_wait_for_credit_and_share_a_write_with_the_data_it_allows() {
+    let budget = BodyBudget::new(2 * STREAM_BYTES);
+    let mut session = answered(&budget);
+    let whole = session.output().unwrap().unwrap().to_vec();
+    let start = whole.len() - HELLO.len();
+    // The window closes after both frames were selected and before a write.
+    session.receive(&client(Kind::Settings, 0, 0, &[0,4,0,0,0,0]), 0).unwrap();
+    assert_eq!(session.output().unwrap().unwrap(), &whole[..start]);
+    assert_eq!(session.wrote(start).unwrap(), 1);
+    assert_eq!(kind(&take_wire(&mut session).unwrap()), Kind::Settings);
+    assert!(session.output().unwrap().is_none());
+
+    // The next response has credit for two bytes of its body.
+    session.receive(&client(Kind::Headers, END_HEADERS | END_STREAM, 3, &request_block(b"GET", &[])), 0).unwrap();
+    session.receive(&client(Kind::WindowUpdate, 0, 3, &[0,0,0,2]), 0).unwrap();
+    let work = session.take_work().unwrap();
+    session.complete(work.run(&router())).unwrap();
+    let mut expected = whole[..start].to_vec();
+    expected[8] = 3;
+    expected.extend_from_slice(&[0,0,2,0,0,0,0,0,3,104,101]);
+    assert_eq!(session.output().unwrap().unwrap(), expected.as_slice());
+    assert_eq!(session.wrote(expected.len()).unwrap(), 2);
+    assert!(session.output().unwrap().is_none());
+}
+
+#[test]
+fn one_frame_is_selected_when_only_one_is_allowed() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    for selected in [false, true] {
+        let mut session = answered(&budget);
+        if selected { assert!(session.output().unwrap().is_some()); }
+        let header = session.output_frames(1).unwrap().unwrap().to_vec();
+        assert_eq!(parsed_status(&header), b"200");
+        assert_eq!(header.len(), frame::raw_header(&header).unwrap().wire_length());
+        assert_eq!(session.wrote(header.len()).unwrap(), 1);
+        assert_eq!(session.output_frames(1).unwrap().unwrap(), HELLO);
+        assert_eq!(session.wrote(HELLO.len()).unwrap(), 1);
+        assert_eq!(budget.left(), STREAM_BYTES);
+    }
+}
+
+#[test]
+fn reset_never_leaves_selected_data_behind_its_headers() {
+    let budget = BodyBudget::new(STREAM_BYTES);
+    let reset = client(Kind::Reset, 0, 1, &[0,0,0,8]);
+    let whole = answered(&budget).output().unwrap().unwrap().to_vec();
+    let start = whole.len() - HELLO.len();
+    // Nothing written: nothing follows. Inside the field block: only its rest. Inside DATA: the rest of the frame.
+    for (cut, end, credit) in [(0, 0, 65535), (1, start, 65535), (start, start, 65535),
+        (start + 1, whole.len(), 65530), (whole.len() - 1, whole.len(), 65530)] {
+        let mut session = answered(&budget);
+        assert_eq!(session.output().unwrap().unwrap(), whole.as_slice());
+        if cut != 0 { session.wrote(cut).unwrap(); }
+        session.receive(&reset, 0).unwrap();
+        if cut != end {
+            assert_eq!(session.output().unwrap().unwrap(), &whole[cut..end]);
+            assert_eq!(session.wrote(end - cut).unwrap(), 1);
+        }
+        assert!(session.output().unwrap().is_none());
+        assert_eq!(session.state.send_available(), credit);
+        assert_eq!(budget.left(), STREAM_BYTES);
+    }
 }
 
 #[test]
