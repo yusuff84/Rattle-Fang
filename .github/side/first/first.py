@@ -6,7 +6,7 @@ Every request stays in the headline numbers. Requests are only split into groups
   reconnect  the first request of a later connection
   reused     all others
 """
-import argparse, bisect, gzip, json, math, os, random, shutil, statistics, struct, subprocess, sys, time
+import argparse, bisect, ctypes, gzip, json, math, os, random, shutil, statistics, struct, subprocess, sys, time
 from collections import defaultdict
 from pathlib import Path
 
@@ -30,18 +30,37 @@ BATCH = 16
 #   check     until the client has checked it
 STAGES = ("dial", "send", "accept", "register", "claim", "serve", "return", "notice", "check")
 GROUPS = ("initial", "reconnect", "reused")
-# Servers and what is done to the thread that accepts. `first`: it runs before every ordinary thread, so it never waits for a CPU.
-SERVERS = {"fang": "fang", "fang-copy": "fang", "fang-first": "fang", "axum": "axum", "axum-first": "axum", "gin": "gin", "keratine": "keratine"}
-trace_with = None
-accept_first = False
+# Servers and what is done from outside to the thread that accepts, before the measurement starts:
+#   first  it runs before every ordinary thread (SCHED_FIFO), so it never waits for a CPU. This needs privileges.
+#   short  it asks for a slice of 0.1 ms, so its turn comes earlier. Its share of the CPU stays the same, and Linux 6.12 or later allows it to everybody.
+SERVERS = {"fang": "fang", "fang-copy": "fang", "fang-first": "fang", "fang-short": "fang", "axum": "axum", "axum-first": "axum", "axum-short": "axum",
+           "gin": "gin", "keratine": "keratine"}
+SHORT_SLICE_NS = 100_000
+SCHED_SETATTR, SCHED_GETATTR = 314, 315
+trace_with = treatment = None
 plain_phase = run.request_phase
+
+
+def set_slice(thread, slice_ns):
+    """Both servers accept on their main thread, whose id is that of the process."""
+    libc, attributes = ctypes.CDLL(None, use_errno=True), struct.Struct("<IIQiIQQQ")
+    wanted = ctypes.create_string_buffer(attributes.pack(attributes.size, os.SCHED_OTHER, 0, 0, 0, slice_ns, 0, 0))
+    if libc.syscall(SCHED_SETATTR, thread, wanted, 0):
+        raise OSError(ctypes.get_errno(), "sched_setattr")
+    found = ctypes.create_string_buffer(attributes.size)
+    if libc.syscall(SCHED_GETATTR, thread, found, attributes.size, 0):
+        raise OSError(ctypes.get_errno(), "sched_getattr")
+    if attributes.unpack(found.raw)[5] != slice_ns:
+        raise RuntimeError(f"the kernel did not take the slice: {attributes.unpack(found.raw)}")
 
 
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named):
     if phase != "measurement":
         return plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
     server = rest[1]
-    if accept_first:
+    if treatment == "short":
+        set_slice(server, SHORT_SLICE_NS)
+    if treatment == "first":
         # Both servers accept on their main thread, whose id is that of the process. All other threads exist already and keep their class.
         subprocess.run(["sudo", "chrt", "--fifo", "--pid", "1", str(server)], check=True)
         policies = [os.sched_getscheduler(int(task.name)) for task in Path(f"/proc/{server}/task").iterdir()]
@@ -226,17 +245,17 @@ def analyze(raw, steps, counters, batch):
 
 
 def take(arm, cell, repetition, traced, binaries, output, env, keep):
-    global trace_with, accept_first
+    global trace_with, treatment
     workload, mode, clients, requests, stagger = cell
     fresh = output / "server"  # A file that stays keeps the same memory pages for the whole job, and so favors one server.
     shutil.copyfile(binaries[SERVERS[arm]], fresh)
     fresh.chmod(0o755)
-    trace_with, accept_first = binaries["tracer"] if traced else None, arm.endswith("-first")
+    trace_with, treatment = binaries["tracer"] if traced else None, arm.partition("-")[2]
     variant = f"{'traced' if traced else 'plain'}-{requests}-{stagger}"
     started = time.monotonic()
     row = run.sample(arm, workload, clients, mode, repetition, {"client": binaries["client"], arm: fresh}, output, env,
                      dict(variant=variant, requests=requests, stagger_ms=stagger, trace=traced))
-    trace_with, accept_first = None, False
+    trace_with = treatment = None
     fresh.unlink()
     logs, batch = output / row["logs"], row["max_requests_per_connection"]
     result = dict(server=arm, workload=workload, mode=mode, clients=clients, requests=requests, stagger_ms=stagger, repetition=repetition, traced=traced,
@@ -273,7 +292,7 @@ def take(arm, cell, repetition, traced, binaries, output, env, keep):
 PLANS = {
     # arms, cells (workload, mode, clients, requests, stagger in ms), with and without the tracer
     "pilot": [
-        (("fang", "fang-first", "axum", "axum-first"), [("plaintext", "keep-alive", 64, 4096, 0)], (False, True)),
+        (("fang", "fang-first", "fang-short", "axum", "axum-first", "axum-short"), [("plaintext", "keep-alive", 64, 4096, 0)], (False, True)),
         (("fang", "axum"), [("plaintext", "keep-alive", 64, 4096, 50)], (False,)),
     ],
 }
