@@ -15,12 +15,14 @@ jobs:
     outputs:
       servers: ${{ steps.list.outputs.servers }}
       hosts: ${{ steps.list.outputs.hosts }}
+      tested: ${{ steps.list.outputs.tested }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with: {persist-credentials: false}
       - id: list
         run: |
           echo "servers=$(jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]' bench187/revisions)" >> "$GITHUB_OUTPUT"
+          echo "tested=$(grep -v '^base ' bench187/revisions | jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]')" >> "$GITHUB_OUTPUT"
           echo "hosts=$(jq -cn --argjson n "$(cat bench187/hosts)" '[range($n)]')" >> "$GITHUB_OUTPUT"
   server:
     needs: plan
@@ -53,6 +55,28 @@ jobs:
           name: server-${{ matrix.server.name }}
           path: ${{ runner.temp }}/${{ matrix.server.name }}
           retention-days: 14
+  test:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ${{ fromJSON(needs.plan.outputs.tested) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ matrix.server.revision }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - run: |
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            --test_output=errors //:protocol_test //tests:exchange_loopback_test
   tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
