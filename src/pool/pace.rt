@@ -45,6 +45,11 @@ const COUNT_NANOS: u64 = 10_000_000;
 /// cannot take the next one. If the workers call in advance, another one wakes up for it and often gets the CPU at
 /// once.
 const MANY_ON_ONE_CPU: u32 = 100;
+/// On demand, one worker takes report after report, and reports wait for it although a CPU is free. If it is busy
+/// for more than this share of the time, another one does the same, and so on up to the number of CPUs. One of
+/// them stops when the others would be busy for less than the second share.
+const FULL_PERCENT: u64 = 115;
+const SPARE_PERCENT: u64 = 100;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -192,6 +197,12 @@ pub(super) struct Pace {
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
     overlaps: u32,
+    /// For how long the workers were busy since the last count, all together.
+    busy: u64,
+    /// How many of them may wait for reports while they call on demand. The others rest.
+    regulars: usize,
+    /// Diagnosis: counts by the number of these workers and by how busy they were, in steps of 5%, on demand and in advance.
+    seen: [u32; 192],
     /// When the next count is due.
     next_count: u64,
     /// When calls on demand begin or have begun. While few reports come during a step, they never do.
@@ -212,6 +223,16 @@ pub(super) struct Pace {
     active: usize,
 }
 
+impl Drop for Pace {
+    fn drop(&mut self) {
+        let mut index = 0;
+        while index < 192 {
+            if self.seen[index] != 0 { println!("busy {} {} {} {}", index / 96, index / 32 % 3 + 1, index % 32 * 5, self.seen[index]); }
+            index += 1;
+        }
+    }
+}
+
 impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
@@ -219,8 +240,8 @@ impl Pace {
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0,
-            taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
+            overlaps: 0, busy: 0, regulars: 1, seen: [0; 192], next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -282,7 +303,18 @@ impl Pace {
         if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
+        self.share_work((now - self.next_count).saturating_add(COUNT_NANOS));
         self.next_count = now.saturating_add(COUNT_NANOS);
+    }
+
+    /// Choose how many workers may wait for reports from now on. The last count was so long ago.
+    fn share_work(&mut self, time: u64) {
+        let (busy, workers) = (mem::take(&mut self.busy), self.regulars as u64);
+        let kind = if self.on_demand_from != u64::MAX && self.next_count >= self.on_demand_from { 0 } else { 96 };
+        self.seen[kind + 32 * (self.regulars - 1) + (busy.saturating_mul(20) / time.max(1)).min(31) as usize] += 1;
+        let share = |percent: u64, workers: u64| (time / 100 * percent).saturating_mul(workers);
+        if busy > share(FULL_PERCENT, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
+        else if busy < share(SPARE_PERCENT, workers - 1) { self.regulars -= 1; }
     }
 
     /// Count a worker that needs a CPU, once in each round.
@@ -296,6 +328,7 @@ impl Pace {
     fn come_back(&mut self, worker: &mut OnDemand) {
         if worker.only_looks { return; }
         self.activate(worker);
+        self.busy = self.busy.saturating_add(mem::take(&mut worker.worked));
         // In advance, each of these connections would have woken another worker.
         self.overlaps = self.overlaps.saturating_add(worker.more);
         worker.more = 0;
@@ -317,7 +350,7 @@ impl Pace {
     fn places(&mut self, worker: &OnDemand) -> usize {
         let is_wanted = mem::take(&mut self.is_wanted);
         if worker.only_looks { return if is_wanted { 1 } else { 0 }; }
-        if self.is_on_demand(worker.now) { 1 } else { WATCHERS }
+        if self.is_on_demand(worker.now) { self.regulars } else { WATCHERS }
     }
 
     /// A worker rests, while `watchers` wait for reports.
@@ -453,6 +486,8 @@ pub(super) struct OnDemand {
     began: u64,
     /// When it was done with the one before, or with this one after its step.
     done: u64,
+    /// How long its last step took, until the pool has counted it.
+    worked: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
     /// When it last let others run or had no need to, because they were not too many. This stands still while it
@@ -479,8 +514,8 @@ pub(super) struct OnDemand {
 impl OnDemand {
     fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
-            epoch, now: 0, began: 0, done: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos, streak: 0,
-            more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
+            epoch, now: 0, began: 0, done: 0, worked: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos,
+            streak: 0, more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
 
@@ -552,6 +587,7 @@ impl Worker for OnDemand {
     fn only_looks(&self) -> bool { self.only_looks }
     fn begin(&mut self) {
         self.began = self.now;
+        self.worked = 0;
         if self.began.saturating_sub(self.done) >= PAUSE_NANOS { self.resumed = self.began; }
         self.only_looks = false;
     }
@@ -584,7 +620,8 @@ impl Worker for OnDemand {
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
-        self.was_long = self.done.saturating_sub(self.began) >= LONG_NANOS * (1 + u64::from(self.more));
+        self.worked = self.done.saturating_sub(self.began);
+        self.was_long = self.worked >= LONG_NANOS * (1 + u64::from(self.more));
         // If it finds the next report while enough others wait, a slow handler delays nobody.
         self.is_timed = false;
     }
@@ -1063,6 +1100,48 @@ fn a_worker_that_has_been_called_counts_as_soon_as_it_takes_a_report() {
     assert_eq!(takes(&mut pace, &mut other, now), Need::Nothing);
     comes_back(&mut pace, &mut one, after(now, 10));
     assert_eq!(takes(&mut pace, &mut one, after(now, 10)), Need::Nothing);
+}
+
+/// Let several workers be busy until the next count, which comes so many microseconds late. The first number is
+/// their share of the time without that, in percent of one CPU. Returns how many workers may wait for reports then.
+#[cfg(test)]
+fn waiters_after(pace: &mut Pace, percent: u64, late: u64) -> usize {
+    let end = pace.next_count;
+    let start = end - COUNT_NANOS;
+    // Each of them is busy for a part of the time at most.
+    for part in 0..4 {
+        let mut one = worker();
+        // The time before its start does not count.
+        one.finish(Some(later(one.epoch, start / 1_000)));
+        one.begin();
+        comes_back(pace, &mut one, start);
+        takes(pace, &mut one, start);
+        one.finish(Some(later(one.epoch, start / 1_000 + 100 * percent.saturating_sub(100 * part).min(100))));
+        let done = one.now;
+        // It counts once, also if the worker rests and looks for reports later.
+        for _ in 0..2 { comes_back(pace, &mut one, done); }
+        rests(pace, &mut one, start, 1);
+        looks(pace, &mut one, start, false);
+        comes_back(pace, &mut one, start);
+    }
+    // The workers go on calling on demand.
+    pace.lack(0);
+    let mut last = worker();
+    takes(pace, &mut last, after(end, late));
+    comes_back(pace, &mut last, after(end, late))
+}
+
+#[test]
+fn as_many_workers_go_on_as_the_load_needs() {
+    for cpus in 1..=3 {
+        let mut pace = busy(cpus, START);
+        // How busy the workers are, how late the count comes, and how many of them go on if there are enough CPUs.
+        for (percent, late, count) in [(115, 0, 1), (116, 0, 2), (100, 0, 2), (99, 0, 1), (116, 200, 1),
+            (100, 0, 2), (230, 0, 2), (231, 0, 3), (300, 0, 3), (200, 0, 3), (199, 0, 2), (0, 0, 1), (0, 0, 1)] {
+            let found = waiters_after(&mut pace, percent, late);
+            assert_eq!((cpus, percent, late, found), (cpus, percent, late, cpus.min(count)));
+        }
+    }
 }
 
 #[test]
