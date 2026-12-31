@@ -76,3 +76,45 @@ jobs:
         with:
           name: routes802-${{ github.run_id }}
           path: ${{ runner.temp }}/out
+  wire:
+    if: ${{ contains(github.event.head_commit.message, '[wire]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false, fetch-depth: 0}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 servers of both revisions
+        run: |
+          git fetch -q https://github.com/hvckfy/Rattle-Fang.git master
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/client"
+          for role in base index; do
+            tree="$RUNNER_TEMP/$role"
+            if [ $role = base ]; then git worktree add -q --detach "$tree" "$BASE"; else git worktree add -q --detach "$tree" HEAD; fi
+            python3 .github/side/routes/wire.py server benchmarks/fang_server.rt "$tree/benchmarks/fang_server.rt"
+            (cd "$tree/benchmarks" && bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+             install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/$role.server"; bazel shutdown)
+          done
+      - name: Measure
+        run: |
+          python3 .github/side/routes/wire.py measure "$RUNNER_TEMP/base.server" "$RUNNER_TEMP/index.server" "$RUNNER_TEMP/client" "$RUNNER_TEMP/out"
+      - if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/keep"
+          { lscpu; uname -r; sha256sum "$RUNNER_TEMP"/*.server; git rev-parse HEAD; echo "$BASE"; } > "$RUNNER_TEMP/keep/host.txt"
+          cp "$RUNNER_TEMP/out/wire.json" "$RUNNER_TEMP/keep/"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: routes802-wire-${{ github.run_id }}
+          path: ${{ runner.temp }}/keep
