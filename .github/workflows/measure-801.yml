@@ -89,7 +89,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        host: [1]
+        host: [1, 2]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -102,6 +102,8 @@ jobs:
       - run: |
           tar -xf servers.tar
           ulimit -Sn 8192
+          # New connections stay in the tracking table for two minutes. Without this it fills up and drops packets.
+          sudo sysctl -w net.netfilter.nf_conntrack_max=1048576 net.netfilter.nf_conntrack_tcp_timeout_time_wait=5 | tee gap-sysctl.txt
           mkdir gap
           { cat servers/digests.txt; uname -a; lscpu; } > gap/host.txt
           python3 diag801/gap.py --first fang=servers/fang --second keratine=servers/keratine --client servers/client \

@@ -138,6 +138,16 @@ def lackey(binary, loader, output):
     lows = [r[0] for r in regions]
     size = starts[-1] + 65536
 
+    library = re.compile(r"^(heap|alloc|core|std|_|global)")
+    root = re.compile(r"::(serve|read_and_advance)$")
+
+    def owner(stack, name):
+        """The innermost function outside the libraries, or None if the thread is not serving a request."""
+        chain = [name] + [frame[0] for frame in reversed(stack)]
+        if not any(root.search(one) for one in chain):
+            return None
+        return next((one for one in chain if not library.match(one)), name)
+
     def function(address):
         return names[bisect.bisect_right(starts, address) - 1]
 
@@ -150,6 +160,8 @@ def lackey(binary, loader, output):
             instructions, stores, loads = collections.Counter(), collections.Counter(), collections.Counter()
             calls, entered = collections.Counter(), []
             current, at, last = "?", 0, None
+            stage, known = None, None
+            work = collections.Counter()
             for line in text.splitlines():
                 if len(line) < 4 or line[:2] == "==":
                     continue
@@ -183,6 +195,11 @@ def lackey(binary, loader, output):
                             entered.append([name] + [frame[0] for frame in reversed(stack[-9:])])
                     current = function(at)
                     instructions[current] += 1
+                    if known != (current, len(stack), id(stack), last):
+                        stage = owner(stack, current)
+                        known = (current, len(stack), id(stack), last)
+                    if stage:
+                        work[stage] += 1
                     last = kind.get(at)
                     if last in ("call", "syscall"):
                         expected = after.get(at)
@@ -195,10 +212,10 @@ def lackey(binary, loader, output):
                     own = bisect.bisect_right(lows, sp) - 1
                     place = "stack" if index == own else "image" if region and os.path.basename(region[4]) == binary.name else "heap"
                     if what in ("S", "M"):
-                        stores[(current, place)] += length
+                        stores[(stage, current, place)] += length
                     if what in ("L", "M"):
-                        loads[(current, place)] += length
-            row = dict(window, instructions=dict(instructions), calls=dict(calls), entered=entered,
+                        loads[(stage, current, place)] += length
+            row = dict(window, instructions=dict(instructions), work=dict(work), calls=dict(calls), entered=entered,
                        stores=[[*key, value] for key, value in stores.items()], loads=[[*key, value] for key, value in loads.items()])
             row["log_bytes"] = row.pop("end") - row.pop("start")
             results.append(row)
@@ -262,6 +279,26 @@ def arguments(binary, output):
     return windows
 
 
+def scenario_calls(binary, output):
+    """System calls of each scenario, without those of idle threads that wait for a connection."""
+    log = output / "scenarios.strace"
+    server = subprocess.Popen(["strace", "-f", "-s", "0", "-o", str(log), str(binary)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        port = int(server.stdout.readline().split()[1])
+        time.sleep(1)
+        windows = drive(port, lambda: log.stat().st_size)
+    finally:
+        server.stdin.close()
+        server.wait(timeout=30)
+    text = log.read_bytes()
+    for window in windows:
+        part = text[window.pop("start"):window.pop("end")].decode(errors="replace")
+        window["calls"] = collections.Counter(re.findall(r"(?m)^\d+ +(\w+)\(", part))
+        window["received"] = [int(n) for n in re.findall(r"(?m)(?:recvfrom|read)\b.*= (\d+)$", part)]
+    log.unlink()
+    return windows
+
+
 def syscalls(binary, output):
     """System calls of one kept connection that sends 50 requests, each after the response before it."""
     log = output / "strace.log"
@@ -298,7 +335,8 @@ def main():
     work = options.output / options.name
     work.mkdir(parents=True, exist_ok=True)
     result = {}
-    for part, action in (("syscalls", lambda: syscalls(options.binary, work)), ("arguments", lambda: arguments(options.binary, work)),
+    for part, action in (("syscalls", lambda: syscalls(options.binary, work)), ("scenarios", lambda: scenario_calls(options.binary, work)),
+                         ("arguments", lambda: arguments(options.binary, work)),
                          ("trace", lambda: lackey(options.binary, options.loader, work))):
         begin = time.monotonic()
         try:

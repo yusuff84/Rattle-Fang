@@ -16,7 +16,7 @@ METRICS = ("requests_per_second", "p50_ms", "p95_ms", "p99_ms", "p99.9_ms", "ser
 def windows(clients, mode):
     """Windows per sample and requests per client in each."""
     if clients == 1:
-        return 8, PER_CLIENT
+        return (4 if mode == "new-tcp" else 8), PER_CLIENT
     return (4, 16384 // clients) if mode == "new-tcp" else (4, 32768 // clients)
 
 
@@ -77,7 +77,7 @@ def sample(binary, client, workload, mode, clients, log):
     at = lambda p: times[math.ceil(n * p / 100) - 1] / 1e6
     return {"requests": n, "windows": rates, "requests_per_second": n * 1e9 / elapsed, "p50_ms": at(50), "p95_ms": at(95),
             "p99_ms": at(99), "p99.9_ms": at(99.9), "server_cpu_us": cpu / 1e3 / n, "client_cpu_us": own * 1e6 / n,
-            "switches": switches / n, "rss_mib": rss}
+            "switches": switches / n, "rss_mib": rss, "tracked": run.connection_tracking()}
 
 
 def estimate(logs):
@@ -149,7 +149,14 @@ def main():
             order = [arms[index] for index in controlled.SQUARE[(repetition - 1) % 4]]
             for workload, mode, count in cells:
                 for arm in order:
-                    row = sample(options.output / arm, options.client, workload, mode, count, options.output / "server.log")
+                    try:
+                        row = sample(options.output / arm, options.client, workload, mode, count, options.output / "server.log")
+                    except (RuntimeError, ValueError, OSError, subprocess.TimeoutExpired) as error:
+                        # The first failure ends the run. A repeated sample would hide it.
+                        print(f"::error::{arm} {workload} {mode} {count}, repetition {repetition}: {error}", flush=True)
+                        print(json.dumps(dict(arm=arm, workload=workload, mode=mode, clients=count, repetition=repetition,
+                                              error=str(error), tracked=run.connection_tracking())), file=stream, flush=True)
+                        sys.exit(1)
                     row.update(arm=arm, workload=workload, mode=mode, clients=count, repetition=repetition, at=time.monotonic() - begin)
                     rows.append(row)
                     print(json.dumps(row), file=stream, flush=True)
