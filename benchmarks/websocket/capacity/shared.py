@@ -16,6 +16,8 @@ import run  # noqa: E402
 ARMS = ("fang", "same", "axum")
 STEPS = ("deliver", "wait_server", "process", "return", "wait_client")
 FRAMES = {"70": "text and binary", "22": "ping"}
+# The same servers at nice 10. The scheduler then prefers the client, so a gap that comes from waiting for a CPU in the client must shrink.
+BEHIND = {"fang behind": "fang", "axum behind": "axum"}
 TRACER = Path(__file__).resolve().parent / "traced.sh"
 
 
@@ -69,7 +71,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fang", "same", "axum", "native", "client", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--repetitions", type=int, default=2)
+    parser.add_argument("--repetitions", type=int, default=3)
     parser.add_argument("--warm", type=int, default=300)
     parser.add_argument("--measure", type=int, default=1500)
     parser.add_argument("--rates", type=int, nargs="*", default=[80000, 120000, 160000])
@@ -81,12 +83,18 @@ def main():
     ticks = os.sysconf("SC_CLK_TCK")
     backlog = min(4096, int(Path("/proc/sys/net/core/somaxconn").read_text()))
     options.output.mkdir(parents=True)
+    hashes = {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in binaries.items()}
+    for behind, arm in BEHIND.items():
+        script = options.output.resolve() / (behind.replace(" ", "-") + ".sh")
+        script.write_text(f"#!/bin/sh\nexec nice -n 10 '{binaries[arm]}'\n")
+        script.chmod(0o755)
+        binaries[behind] = script
     metadata = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "cpu_model": next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                           if line.startswith("model name")),
         "kernel": os.uname().release, "bpftrace": subprocess.check_output(["bpftrace", "--version"], text=True).strip(),
-        "binaries_sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in binaries.items()},
+        "binaries_sha256": hashes,
         "warm_ms": options.warm, "measure_ms": options.measure, "rates": options.rates, "repetitions": options.repetitions,
     }
     rows, traces, failures = [], [], []
@@ -119,9 +127,10 @@ def main():
                 order = order[::-1]
             closed = list(compare.CLOSED)
             schedule = [(client, arm, False) for client in ("native", "go") for arm in order]
-            schedule += [(client, arm, True) for client in ("native", "go") for arm in order if arm != "same"]
+            schedule += [("go", arm, False) for arm in list(BEHIND)[::1 if repetition % 2 == 0 else -1]]
+            schedule += [(client, arm, True) for client in ("native", "go") for arm in order]
             for client, arm, traced in schedule:
-                name = f"{client}{'-traced' if traced else ''}-{sessions}-{repetition}-{arm}"
+                name = f"{client}{'-traced' if traced else ''}-{sessions}-{repetition}-{arm.replace(' ', '-')}"
                 os.environ["TRACED_CLIENT"] = str(binaries["native" if client == "native" else "client"])
                 os.environ["TRACE_FILE"] = str((options.output / f"{name}.stages.json").resolve())
                 try:

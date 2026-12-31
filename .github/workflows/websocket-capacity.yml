@@ -24,7 +24,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/clients" "$RUNNER_TEMP/servers"
           cc -std=c11 -D_GNU_SOURCE -O3 -Wall -Wextra -Werror -pthread benchmarks/websocket/capacity/client.c -o "$RUNNER_TEMP/clients/native"
-          python3 -I -m py_compile benchmarks/websocket/capacity/compare.py benchmarks/websocket/capacity/shared.py
+          python3 -I -m py_compile benchmarks/websocket/capacity/*.py
       - name: Look for servers built from the same sources
         id: servers
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
@@ -114,3 +114,17 @@ jobs:
           name: capacity-${{ matrix.runner }}
           path: ${{ runner.temp }}/capacity
           retention-days: 90
+  pool:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: capacity-*
+          path: ${{ runner.temp }}/pool
+      - run: python3 -I benchmarks/websocket/capacity/pool_shared.py "$RUNNER_TEMP"/pool | tee -a "$GITHUB_STEP_SUMMARY"
