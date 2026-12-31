@@ -457,21 +457,6 @@ pub(super) fn count_waiting(listener: &TcpListener) -> Option<usize> {
     Some(u32::from_le_bytes([info[24], info[25], info[26], info[27]]) as usize)
 }
 
-/// The CPU that runs this thread. None if the kernel does not tell.
-pub(super) fn current_cpu() -> Option<u32> {
-    let mut cpu = [0; 4];
-    let mut node = [0; 4];
-    checked(linux::getcpu(&mut cpu, &mut node)).ok()?;
-    Some(u32::from_le_bytes(cpu))
-}
-
-/// The CPUs that this thread may use, one bit for each. None if the kernel does not tell.
-pub(super) fn allowed_cpus() -> Option<[u8; 128]> {
-    let mut mask = [0; 128];
-    checked(linux::sched_getaffinity(0, 128, &mut mask)).ok()?;
-    Some(mask)
-}
-
 /// Whether bytes, a close or an error is waiting to be received.
 pub(super) fn is_readable(stream: &TcpStream) -> bool {
     match peek(stream) {
