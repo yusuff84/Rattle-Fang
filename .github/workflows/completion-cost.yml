@@ -1,0 +1,63 @@
+name: Fang completion cost
+
+on:
+  push:
+    branches: ['measure/814-*']
+
+permissions:
+  contents: read
+
+jobs:
+  cost:
+    name: Completion cost
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Test the harness and take the settings
+        run: |
+          python3 -I benchmarks/completion/test_measure.py
+          mkdir -p "$RUNNER_TEMP/cost"
+          lscpu | grep -E 'Model name|Thread|Core'
+          uname -r
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the client and the proof-enabled O3 server
+        run: |
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/cost/client" > "$RUNNER_TEMP/cost/client-build.log" 2>&1 ||
+            { cat "$RUNNER_TEMP/cost/client-build.log"; exit 1; }
+          cd benchmarks/completion
+          test "$(cat .bazelversion)" = "$(cat ../../.bazelversion)"
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
+            --sandbox_default_allow_network=false //:completion_server
+          install -m 755 bazel-bin/completion_server "$RUNNER_TEMP/cost/server"
+          sha256sum "$RUNNER_TEMP/cost/server" "$RUNNER_TEMP/cost/client"
+      - name: Install strace
+        run: sudo apt-get install -y -q strace > /dev/null && strace --version | head -1
+      - name: Measure in an isolated loopback namespace
+        run: |
+          repetitions=$(cat benchmarks/completion/repetitions)
+          sudo ip netns add cost
+          sudo ip -n cost link set lo up
+          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+            nsenter --net=/run/netns/cost --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/completion/measure.py \
+              --server "$RUNNER_TEMP/cost/server" --client "$RUNNER_TEMP/cost/client" \
+              --output "$RUNNER_TEMP/cost" --repetitions "$repetitions"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: completion-cost-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cost/report.json
+            ${{ runner.temp }}/cost/strace-*.txt
+          retention-days: 30

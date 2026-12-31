@@ -1,0 +1,151 @@
+#![dialect(Rust)]
+
+// One executable for every way to answer /json, so that a comparison of routes has one code layout.
+// /plaintext always answers at once.
+use fang::{ApplicationError, CompletionConfig, CompletionSender, ConcurrentConfig, Response,
+    RouterBuilder, Server, ServerConfig, Status};
+use std::collections::VecDeque;
+use std::io::{self, Read};
+use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const JSON: &[u8] = b"{\"message\":\"Hello, World!\"}";
+const EXTRA: usize = 1024;
+const DELAY: Duration = Duration::from_millis(20);
+
+struct Job {
+    due: Instant,
+    sender: CompletionSender,
+}
+
+struct Jobs {
+    queue: VecDeque<Job>,
+    closed: bool,
+}
+
+/// One application thread that publishes each result when its delay ends.
+struct Coordinator {
+    jobs: Mutex<Jobs>,
+    available: Condvar,
+    failed: AtomicBool,
+}
+
+fn publish(mut sender: CompletionSender) -> Result<(), ApplicationError> {
+    if !sender.set_status(Status::Ok) { return Err(ApplicationError::Internal); }
+    sender.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
+    if !sender.append(JSON) { return Err(ApplicationError::Internal); }
+    match sender.publish() {
+        Ok(true) => Ok(()),
+        _ => Err(ApplicationError::Internal),
+    }
+}
+
+impl Coordinator {
+    fn new() -> Self {
+        Self {
+            jobs: Mutex::new(Jobs { queue: VecDeque::new(), closed: false }),
+            available: Condvar::new(),
+            failed: AtomicBool::new(false),
+        }
+    }
+
+    // Every job has the same delay, so the order of arrival is the order of the due times.
+    fn submit(&self, sender: CompletionSender) -> Result<(), ApplicationError> {
+        let mut jobs = self.jobs.lock().map_err(|_| ApplicationError::Internal)?;
+        if jobs.closed || jobs.queue.len() >= EXTRA - 1 {
+            self.failed.store(true, Ordering::Release);
+            return Err(ApplicationError::Internal);
+        }
+        let now = Instant::try_now().map_err(|_| ApplicationError::Internal)?;
+        let due = now.checked_add(DELAY).ok_or(ApplicationError::Internal)?;
+        jobs.queue.push_back(Job { due, sender });
+        drop(jobs);
+        self.available.notify_one();
+        Ok(())
+    }
+
+    fn close(&self) {
+        let mut jobs = self.jobs.lock().unwrap();
+        jobs.closed = true;
+        // The supervisor closes stdin only after every client has exited.
+        if !jobs.queue.is_empty() { self.failed.store(true, Ordering::Release); }
+        drop(jobs);
+        self.available.notify_all();
+    }
+
+    fn next(&self) -> Option<Job> {
+        let mut jobs = self.jobs.lock().unwrap();
+        loop {
+            if jobs.closed { return None; }
+            if let Some(job) = jobs.queue.pop_front() { return Some(job); }
+            jobs = self.available.wait(jobs).unwrap();
+        }
+    }
+
+    fn serve(&self) {
+        while let Some(job) = self.next() {
+            thread::sleep(job.due.saturating_duration_since(Instant::now()));
+            if publish(job.sender).is_err() { self.failed.store(true, Ordering::Release); }
+        }
+    }
+}
+
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let (Some(route), None) = (args.next_bytes(), args.next_bytes()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    // The first word names the listener, the second one the route.
+    let (completions, timer, owned, waits) = if route == b"plain-ordinary" { (false, false, false, false) }
+        else if route == b"completion-ordinary" { (true, false, false, false) }
+        else if route == b"completion-ready" { (true, false, true, false) }
+        else if route == b"plain-timer" { (false, true, false, true) }
+        else if route == b"completion-timer" { (true, true, false, true) }
+        else if route == b"completion-owned" { (true, false, true, true) }
+        else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let coordinator = Arc::new(Coordinator::new());
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_context(b"GET", b"/plaintext", |_, _| Response::text("Hello, World!"), &[]).unwrap();
+    if owned {
+        let submitted = coordinator.clone();
+        builder.add_pattern_with_completion(b"GET", b"/json", JSON.len(), move |_, _, sender| {
+            if waits { submitted.submit(sender) } else { publish(sender) }
+        }, &[]).unwrap();
+    } else {
+        builder.add_pattern_with_context(b"GET", b"/json", move |_, _| {
+            if !timer { return Response::json(Status::Ok, JSON.to_vec()).map_err(|_| ApplicationError::Internal); }
+            let mut response = Response::defer_after(DELAY, || Ok(JSON.to_vec()))?;
+            response.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
+            Ok(response)
+        }, &[]).unwrap();
+    }
+    let router = builder.build().unwrap();
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
+    thread::scope(|scope| -> io::Result<()> {
+        // measure.py finds the coordinator by its place: it is the first thread after the main one.
+        let worker = if owned && waits { Some(scope.spawn(|| coordinator.serve())) } else { None };
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            coordinator.close();
+            result
+        });
+        println!("READY {}", port);
+        let served = if completions {
+            server.run_concurrent_with_completion(&router, &stop, limits, CompletionConfig {
+                extra_count: EXTRA, initialized_bytes: EXTRA * (16512 + 2 * JSON.len()),
+            })
+        } else { server.run_concurrent(&router, &stop, limits) };
+        control.join().unwrap()?;
+        if let Some(worker) = worker { worker.join().unwrap(); }
+        served?;
+        if coordinator.failed.load(Ordering::Acquire) { return Err(io::ErrorKind::InvalidData.into()); }
+        Ok(())
+    })
+}
