@@ -301,6 +301,7 @@ NATIVE_NAMES = (
     "fang::pool::extra_tests::a_connection_can_suspend_or_upgrade_before_it_has_waited",
     "fang::pool::extra_tests::a_connection_can_wait_for_the_first_time_after_its_first_request",
     "fang::pool::extra_tests::a_connection_gets_the_slot_that_a_worker_gives_back",
+    "fang::pool::extra_tests::a_connection_loses_its_registration_before_its_socket_closes",
     "fang::pool::extra_tests::a_connection_that_parks_during_a_sweep_keeps_its_time",
     "fang::pool::extra_tests::a_listener_loses_its_registration_before_it_closes",
     "fang::pool::extra_tests::a_report_without_a_connection_changes_nothing",
