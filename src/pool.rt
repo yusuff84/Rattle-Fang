@@ -597,7 +597,11 @@ impl<'a> Pool<'a> {
         if !self.may_start() { return self.finish(lease); }
         input.next = 0;
         input.end = match readiness::receive(&lease.connection.stream, &mut input.bytes) {
-            Ok(0) => return self.release(lease),
+            Ok(0) => {
+                // Every look at an ended stream reports it, so no worker keeps waiting with this socket: see `release`.
+                lease.connection.registered = false;
+                return self.release(lease);
+            }
             Ok(count) => {
                 // A full buffer may leave bytes behind. So may an end that came with the last bytes.
                 lease.connection.drained = count < input.bytes.len() && !lease.connection.ended;
