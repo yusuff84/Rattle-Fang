@@ -103,6 +103,8 @@ jobs:
         run: |
           gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
           python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/hot-path"
+      - name: Negative controls on the real profiles
+        run: python3 -I tools/hot-path/control.py "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/hot-path"
       - name: Fetch the latest result of master
         if: github.event_name != 'push'
         env:
