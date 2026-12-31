@@ -640,15 +640,15 @@ class LatencyTests(unittest.TestCase):
                     self.assertEqual((snapshot["value"], snapshot["status"]), (None, "unavailable"))
                     self.assertNotIn("threads", snapshot)
 
-    def test_context_switches_compare_only_the_same_threads(self):
+    def test_context_switches_need_every_earlier_thread(self):
         first = [(42, 1, 5, 7), (43, 2, 100, 20)]
         for name, last, delta, reason in (
                 ("stable", [(42, 1, 6, 7), (43, 2, 103, 22)], 6, None),
                 ("idle", first, 0, None),
                 # The totals are 132 and 25, which gave -107 switches.
-                ("ended", [(42, 1, 15, 10)], None, "0 started and 1 ended"),
-                ("started", [*first, (44, 3, 1, 0)], None, "1 started and 0 ended"),
-                ("reused ID", [(42, 1, 5, 7), (43, 9, 500, 20)], None, "1 started and 1 ended"),
+                ("ended", [(42, 1, 15, 10)], None, "ended between the snapshots: 1"),
+                ("started", [*first, (44, 3, 4, 1)], 5, None),
+                ("reused ID", [(42, 1, 5, 7), (43, 9, 500, 20)], None, "ended between the snapshots: 1"),
                 # The total grows here.
                 ("rollback", [(42, 1, 50, 7), (43, 2, 99, 20)], None, "decreased")):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
@@ -666,8 +666,8 @@ class LatencyTests(unittest.TestCase):
             self.assertIsNone(result["value"])
             self.assertIn("gone", result["reason"])
 
-    def test_a_changed_thread_roster_gives_no_switches_per_request(self):
-        for delta, expected in ((observed(3000), 3.0), (observed(0), 0.0), (unavailable("the server threads changed"), None)):
+    def test_an_ended_thread_gives_no_switches_per_request(self):
+        for delta, expected in ((observed(3000), 3.0), (observed(0), 0.0), (unavailable("ended between the snapshots: 1"), None)):
             row = latency_row("fang", 1)
             row["measurement"]["server_context_switches"]["delta"] = delta
             with self.subTest(delta=delta):

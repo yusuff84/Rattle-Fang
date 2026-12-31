@@ -131,17 +131,18 @@ def context_switches(pid, proc=Path("/proc")):
 def context_switch_delta(before, after):
     """Return the switches between two snapshots, or the reason why they do not compare.
 
-    The counts of a thread disappear with it, so a total over other threads can be too low or even negative.
+    The counts of a thread disappear when it ends, so the difference can be too low or even negative. A thread that
+    started after the first snapshot is no problem: it counts from zero.
     """
     for side, snapshot in (("before", before), ("after", after)):
         if snapshot["value"] is None:
             return unavailable(f"{side} the load: {snapshot['reason']}")
     first, last = ({(thread, started): counts for thread, started, *counts in snapshot["threads"]}
                    for snapshot in (before, after))
-    if first.keys() != last.keys():
-        return unavailable(f"the server threads changed: {len(last.keys() - first.keys())} started and "
-                           f"{len(first.keys() - last.keys())} ended")
-    differences = [new - old for thread in first for old, new in zip(first[thread], last[thread], strict=True)]
+    if ended := first.keys() - last.keys():
+        return unavailable(f"server threads that ended between the snapshots: {len(ended)}")
+    differences = [new - old for thread, counts in last.items()
+                   for old, new in zip(first.get(thread, (0, 0)), counts, strict=True)]
     if min(differences) < 0:
         return unavailable("a context switch counter decreased")
     return observed(sum(differences))
