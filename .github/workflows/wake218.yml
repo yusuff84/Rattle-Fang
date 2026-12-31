@@ -53,7 +53,7 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu | grep -i 'thread\|core\|socket\|hypervisor'
           cat /sys/devices/system/cpu/cpuidle/current_driver /sys/devices/system/clocksource/clocksource0/current_clocksource || true
           grep . /sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list /sys/devices/system/cpu/cpu*/topology/thread_siblings_list
-          sudo sh -c 'cat /sys/kernel/debug/sched/features; grep . /sys/kernel/debug/sched/domains/cpu0/*/name /sys/kernel/debug/sched/domains/cpu0/*/imbalance_pct'
+          sudo sh -c 'cat /sys/kernel/debug/sched/features; ls -R /sys/kernel/debug/sched/domains/cpu0 | head -40; grep -r . /sys/kernel/debug/sched/domains/cpu0' || true
           sudo ip netns add side
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
