@@ -25,8 +25,8 @@ ARMS = ("base-1", "head-1", "base-2", "head-2")
 # starts with, and the next cell uses the same row. The first sample of a cell therefore always follows
 # its own build, on another cell: four of the twelve ordered pairs of arms, never the other eight.
 SQUARE = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
-CELLS = tuple((workload, clients) for workload in ("plaintext", "json", "body1k", "body16k", "body64k", "dense") for clients in (16, 256))
-REPETITIONS = 16
+CELLS = (("body16k", 256), ("json", 256), ("dense", 256))
+REPETITIONS = 64
 REQUESTS = run.LATENCY_REQUESTS
 METRICS = {
     "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req",
@@ -40,7 +40,7 @@ PRIMARY = {"requests_per_second": 1, "server_cpu_us_per_request": -1}
 LOSS = 1.0
 CONTRASTS = {"head_base": "A/B: head against base", "base_copies": "A/A: base copies", "head_copies": "A/A: head copies"}
 # Two-sided 95% quantiles of Student's t, by degrees of freedom: up to ten runs, and sixteen repetitions.
-T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 15: 2.131}
+T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 15: 2.131, 63: 1.998}
 RUN_LIMIT = 10
 SCHEMA = 1
 SHARES = ("server_cpu_share", "client_cpu_share")
