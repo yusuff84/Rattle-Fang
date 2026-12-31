@@ -54,7 +54,8 @@ INJECTIONS = {
          "CONTEXT_PRE", "0"),
     ],
     "src/protocol.rt": [
-        ("fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], body: &[u8], is_head: bool, reuse: bool) -> Option<Vec<u8>> {",
+        ("fn serialize(version: Version, reason: &[u8], headers: &[(Vec<u8>, Vec<u8>)], header_bytes: usize, body: &[u8],\n"
+         "    is_head: bool, reuse: bool) -> Option<Vec<u8>> {",
          "SERIALIZE", "body.len()"),
     ],
     "src/readiness.rt": [
@@ -1111,10 +1112,14 @@ LOGICAL_COUNTERS = {
          "        request.body.resize(length.min(BODY_LIMIT), 0);\n"
          "        let after = request.body.len();\n"
          "        crate::profile_meter::LOGICAL_BODY_INITIAL_RESIZE.record(before, after, after.saturating_sub(before));"),
-        ("    if payload { wire.extend_from_slice(body); }\n    Some(wire)",
+        ("    if payload { assemble(version, reason, headers, header_bytes, Some(body.len()), body, reuse) }\n"
+         "    else { assemble(version, reason, headers, header_bytes, None, b\"\", reuse) }",
+         "    let assembled = if payload { assemble(version, reason, headers, header_bytes, Some(body.len()), body, reuse) }\n"
+         "    else { assemble(version, reason, headers, header_bytes, None, b\"\", reuse) };\n"
+         "    let wire = assembled?;\n"
          "    if payload {\n"
-         "        let before = wire.len();\n"
-         "        wire.extend_from_slice(body);\n"
+         "        // The body is the last thing appended, so the wire was this much shorter before it.\n"
+         "        let before = wire.len().saturating_sub(body.len());\n"
          "        crate::profile_meter::LOGICAL_SERIALIZED_BODY_COPY.record(before, wire.len(), body.len());\n"
          "    }\n"
          "    crate::profile_meter::LOGICAL_SERIALIZED_OUTPUT.record(0, wire.len(), wire.len());\n    Some(wire)"),

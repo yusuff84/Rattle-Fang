@@ -81,7 +81,7 @@ class ProfileTests(unittest.TestCase):
         self.assertLess(hold.index("self.bytes = bytes"), hold.index("LOGICAL_UNBUDGETED_GROW.record"))
         self.assertLess(release.index("*left += self.bytes"), release.index("LOGICAL_BUDGET_RELEASE.record"))
         append = prepare_core.LOGICAL_COUNTERS["src/protocol.rt"][1][1]
-        self.assertLess(append.index("wire.extend_from_slice(body)"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
+        self.assertLess(append.index("let wire = assembled?;"), append.index("LOGICAL_SERIALIZED_BODY_COPY.record"))
         self.assertLess(append.index("LOGICAL_SERIALIZED_BODY_COPY.record"), append.index("LOGICAL_SERIALIZED_OUTPUT.record"))
         for operation in ("request.body.extend_from_bytes(", "chunks.push("):
             anchor, = [new for old, new in prepare_core.LOGICAL_COUNTERS["src/lib.rt"] if operation in old]
