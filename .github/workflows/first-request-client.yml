@@ -1,0 +1,43 @@
+name: Client fix of the first request
+on:
+  push:
+    branches: [check/799-client]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - run: bash benchmarks/client/build.sh "$RUNNER_TEMP/client"
+      - run: python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+        if: ${{ !cancelled() }}
+      - run: python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py'
+        if: ${{ !cancelled() }}
+      - run: python3 -I -m unittest discover -s benchmarks -p 'test_strict_*.py'
+        if: ${{ !cancelled() }}
+      - run: python3 -I benchmarks/test_apart.py
+        if: ${{ !cancelled() }}
+      - run: python3 scripts/check-docs.py
+        if: ${{ !cancelled() }}
+      - name: Inherited descriptors
+        if: ${{ !cancelled() }}
+        run: |
+          show='import os,subprocess; print(sorted(map(int, os.listdir("/proc/self/fd")))); print(subprocess.check_output(["grep", "FDSize", "/proc/self/status"], text=True))'
+          python3 -c "$show"
+          echo "with inherited descriptors closed:"
+          python3 -c 'import os,sys; os.closerange(3, 65536); os.execvp("python3", ["python3", "-c", sys.argv[1]])' "$show"
+      - name: The new test fails without the fix
+        if: ${{ !cancelled() }}
+        run: |
+          sed -i 's/F_DUPFD_CLOEXEC, (int)needed - 1/F_DUPFD_CLOEXEC, 0/' benchmarks/client/main.c
+          if git diff --quiet; then exit 1; fi
+          if bash benchmarks/client/build.sh "$RUNNER_TEMP/mutant" > log 2>&1; then echo "not found"; exit 1; fi
+          cat log; grep -q 'FAIL: test_descriptor_table_is_ready_before_the_first_connection' log
+          grep -q 'FAILED (failures=1)' log
