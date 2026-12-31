@@ -577,8 +577,8 @@ H2_SESSION = {
         "                    let id = match control { Control::Window(id, _) | Control::Reset(id, _) => id, _ => 0 };\n"
         "                    let _context = self.profile_context(id);\n"
         "                    let bytes = control_wire(control)?;",
-    "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let Some(current) = &mut self.current":
-        "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n"
+    "    pub(super) fn wrote(&mut self, count: usize) -> Result<usize, Fatal> {\n        let Some(current) = &mut self.current":
+        "    pub(super) fn wrote(&mut self, count: usize) -> Result<usize, Fatal> {\n"
         "        let id = match self.current.as_ref().map(|current| current.sent) {\n"
         "            Some(Sent::Header { id, .. }) | Some(Sent::Data { id, .. }) => id,\n"
         "            Some(Sent::Control(Control::Window(id, _))) | Some(Sent::Control(Control::Reset(id, _))) => id,\n"
@@ -630,8 +630,8 @@ H2_SESSION = {
     "impl<'a> Drop for Session<'a> {\n    fn drop(&mut self) {":
         "impl<'a> Drop for Session<'a> {\n    fn drop(&mut self) {\n"
         "        drop(self.profile_lifetime.take());",
-    "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {":
-        "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {\n"
+    "fn append_wire(bytes: &mut Vec<u8>, kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<(), Fatal> {":
+        "fn append_wire(bytes: &mut Vec<u8>, kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<(), Fatal> {\n"
         "    let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WIRE_ENCODE, payload.len());",
 }
 
