@@ -26,3 +26,12 @@ rattle_binary(
     # A comparison of two builds must not hide one that only a weaker build could finish.
     fallback = False,
 )
+
+rattle_binary(
+    name = "check600_server",
+    root = "check600_server.rt",
+    srcs = ["check600_server.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+    fallback = False,
+)

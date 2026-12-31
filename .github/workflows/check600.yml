@@ -1,0 +1,64 @@
+name: Count the system calls of HTTP/2 responses
+on:
+  push:
+    branches: ['check/600-calls']
+permissions:
+  contents: read
+jobs:
+  calls:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/rattle-proofs
+          key: check600-${{ github.sha }}
+          restore-keys: check600-
+      - name: Build each revision
+        run: |
+          echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+          mkdir -p "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out"
+          tree="$RUNNER_TEMP/revision"
+          git worktree add --detach "$tree" HEAD
+          while read -r name revision; do
+            git fetch --no-tags --depth=1 origin "$revision" || git fetch --no-tags --depth=1 https://github.com/hvckfy/Rattle-Fang "$revision"
+            git -C "$tree" checkout -q --detach "$revision"
+            (
+              cd benchmarks
+              bazel=(bazel --batch "--output_base=$RUNNER_TEMP/bazel/$name")
+              overrides=("--override_module=rattle=$RATTLE_WORKSPACE" "--override_module=fang=$tree")
+              "${bazel[@]}" mod show_repo "${overrides[@]}" @fang | grep -F "\"$tree\""
+              "${bazel[@]}" build "${overrides[@]}" --sandbox_default_allow_network=false //:check600_server //:h2_server
+              test ! -e bazel-bin/check600_server.verdict.axioms
+              install -m 755 bazel-bin/check600_server "$RUNNER_TEMP/bin/$name"
+              install -m 755 bazel-bin/h2_server "$RUNNER_TEMP/bin/$name-h2"
+            )
+          done < check600/revisions.txt
+          sha256sum "$RUNNER_TEMP"/bin/* | tee "$RUNNER_TEMP/out/sha256.txt"
+      - name: Install the tracers
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace bpftrace
+      - name: Count
+        run: |
+          set -o pipefail
+          python3 -I check600/calls.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" $(cut -d' ' -f1 check600/revisions.txt) | tee "$RUNNER_TEMP/out/calls.txt"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: calls
+          path: ${{ runner.temp }}/out/
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: servers
+          path: ${{ runner.temp }}/bin/
