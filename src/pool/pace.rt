@@ -17,7 +17,7 @@
 //! rest reads the clock itself: `Condvar::wait_timeout` ends the process if it cannot.
 
 use super::{Crew, Pool, Watch, TURN_MICROS};
-use crate::readiness::{Readiness, MANY_REPORTS};
+use crate::readiness::{self, Readiness, MANY_REPORTS};
 #[cfg(test)]
 use crate::readiness::Wake;
 use std::fs;
@@ -35,6 +35,10 @@ pub(super) const WATCHERS: usize = 2;
 /// With more CPUs the workers always call in advance. Calls on demand would save little there, and
 /// requests that arrive together would wait for one worker although another CPU is free.
 const MAX_CPUS: usize = 3;
+/// Resting workers that have last run on the same CPU share a berth. Linux starts a woken thread on that CPU if it
+/// is free. While its CPUs are busy, it does not look for another one, so the thread can wait although one is free.
+/// A worker therefore calls one that rests on another CPU than its own.
+pub(super) const BERTHS: usize = MAX_CPUS;
 /// On demand a resting worker looks for reports once in this time for each CPU. The worker that waits for
 /// them can be late, because the kernel lets another program run on its CPU.
 const LOOK_NANOS: u64 = 1_000_000;
@@ -45,6 +49,11 @@ const COUNT_NANOS: u64 = 10_000_000;
 /// cannot take the next one. If the workers call in advance, another one wakes up for it and often gets the CPU at
 /// once.
 const MANY_ON_ONE_CPU: u32 = 100;
+/// While the workers call on demand, one of them takes report after report. If it is busy for more than this share
+/// of the time, another one joins it, and so on up to the number of CPUs. They stay until fewer of them would be
+/// busy for less than the second share. Otherwise reports would wait for one worker although a CPU is free.
+const FULL_PERCENT: u64 = 85;
+const SPARE_PERCENT: u64 = 70;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -192,6 +201,10 @@ pub(super) struct Pace {
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
     overlaps: u32,
+    /// For how long the workers were busy since the last count, all together.
+    busy: u64,
+    /// How many of them take report after report while they call on demand.
+    regulars: usize,
     /// When the next count is due.
     next_count: u64,
     /// When calls on demand begin or have begun. While few reports come during a step, they never do.
@@ -212,6 +225,68 @@ pub(super) struct Pace {
     active: usize,
 }
 
+/// Where the workers rest.
+pub(super) struct Berths {
+    /// The CPUs that the process may use. Each has the berth of its place in this list.
+    cpus: Vec<u32>,
+    /// How many workers rest in each berth, without those that were called, and how many of these have not woken yet.
+    resting: [usize; BERTHS],
+    called: [usize; BERTHS],
+}
+
+impl Berths {
+    /// None if all workers share one berth, because the process may use only one CPU or the kernel does not tell
+    /// which ones.
+    pub(super) fn new(count: usize) -> Option<Self> {
+        if count < 2 || count > BERTHS { return None; }
+        let mask = readiness::allowed_cpus()?;
+        let mut cpus = Vec::new();
+        for cpu in 0..8 * mask.len() {
+            if (mask[cpu / 8] >> (cpu % 8)) & 1 != 0 { cpus.push(cpu as u32); }
+        }
+        if cpus.len() != count { return None; }
+        Some(Self { cpus, resting: [0; BERTHS], called: [0; BERTHS] })
+    }
+
+    /// The berth of the CPU that runs this thread.
+    fn here(&self) -> usize {
+        let Some(cpu) = readiness::current_cpu() else { return 0 };
+        for berth in 0..self.cpus.len() {
+            if self.cpus[berth] == cpu { return berth; }
+        }
+        0
+    }
+
+    /// A berth with a resting worker, on another CPU if possible.
+    pub(super) fn beside(&self) -> usize {
+        let here = self.here();
+        for step in 1..BERTHS {
+            let berth = (here + step) % BERTHS;
+            if self.resting[berth] != 0 { return berth; }
+        }
+        here
+    }
+
+    pub(super) fn call(&mut self) -> usize {
+        let berth = self.beside();
+        self.resting[berth] = self.resting[berth].saturating_sub(1);
+        self.called[berth] += 1;
+        berth
+    }
+
+    pub(super) fn settle(&mut self) -> usize {
+        let berth = self.here();
+        self.resting[berth] += 1;
+        berth
+    }
+
+    pub(super) fn is_called(&self, berth: usize) -> bool { self.called[berth] != 0 }
+
+    pub(super) fn get_up(&mut self, berth: usize) { self.resting[berth] = self.resting[berth].saturating_sub(1); }
+
+    pub(super) fn answer(&mut self, berth: usize) { self.called[berth] -= 1; }
+}
+
 impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
@@ -219,8 +294,8 @@ impl Pace {
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0,
-            taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
+            overlaps: 0, busy: 0, regulars: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -282,7 +357,17 @@ impl Pace {
         if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
+        self.share_work((now - self.next_count).saturating_add(COUNT_NANOS));
         self.next_count = now.saturating_add(COUNT_NANOS);
+    }
+
+    /// Choose how many workers take report after report, after they were busy in this time.
+    fn share_work(&mut self, time: u64) {
+        let busy = mem::take(&mut self.busy);
+        let workers = self.regulars as u64;
+        let time = time / 100;
+        if busy > (time * FULL_PERCENT).saturating_mul(workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
+        else if busy < (time * SPARE_PERCENT).saturating_mul(workers - 1) { self.regulars -= 1; }
     }
 
     /// Count a worker that needs a CPU, once in each round.
@@ -296,6 +381,7 @@ impl Pace {
     fn come_back(&mut self, worker: &mut OnDemand) {
         if worker.only_looks { return; }
         self.activate(worker);
+        self.busy = self.busy.saturating_add(mem::take(&mut worker.worked));
         // In advance, each of these connections would have woken another worker.
         self.overlaps = self.overlaps.saturating_add(worker.more);
         worker.more = 0;
@@ -317,7 +403,7 @@ impl Pace {
     fn places(&mut self, worker: &OnDemand) -> usize {
         let is_wanted = mem::take(&mut self.is_wanted);
         if worker.only_looks { return if is_wanted { 1 } else { 0 }; }
-        if self.is_on_demand(worker.now) { 1 } else { WATCHERS }
+        if self.is_on_demand(worker.now) { self.regulars } else { WATCHERS }
     }
 
     /// A worker rests, while `watchers` wait for reports.
@@ -388,8 +474,8 @@ pub(super) trait Worker {
     /// The worker has been called to wait for reports. Returns one that has left the kernel.
     fn answer(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64>;
     /// The worker takes a report. If another one has to wait for the next, call it. Returns whether to wake a
-    /// resting worker.
-    fn take(&mut self, watch: &mut Watch) -> bool;
+    /// resting worker, and in which berth.
+    fn take(&mut self, watch: &mut Watch) -> Option<usize>;
     /// Whether the worker rests and only looks for a report that is ready.
     fn only_looks(&self) -> bool;
     /// A step begins.
@@ -425,7 +511,7 @@ impl Worker for InAdvance {
         -> io::Result<Option<u64>> { Ok(None) }
     fn places(&mut self, _pace: &mut Option<Box<Pace>>) -> usize { WATCHERS }
     fn answer(&mut self, _pace: &mut Option<Box<Pace>>) -> Option<u64> { None }
-    fn take(&mut self, watch: &mut Watch) -> bool { watch.watchers == 0 && watch.call() }
+    fn take(&mut self, watch: &mut Watch) -> Option<usize> { if watch.watchers == 0 { watch.call() } else { None } }
     fn only_looks(&self) -> bool { false }
     fn begin(&mut self) {}
     fn crew<'a, 'b>(&self, _pool: &'a Pool<'b>) -> Option<Crew<'a, 'b>> { None }
@@ -453,6 +539,8 @@ pub(super) struct OnDemand {
     began: u64,
     /// When it was done with the one before, or with this one after its step.
     done: u64,
+    /// How long its last step took, until the pool has counted it.
+    worked: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
     /// When it last let others run or had no need to, because they were not too many. This stands still while it
@@ -479,8 +567,8 @@ pub(super) struct OnDemand {
 impl OnDemand {
     fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
-            epoch, now: 0, began: 0, done: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos, streak: 0,
-            more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
+            epoch, now: 0, began: 0, done: 0, worked: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos,
+            streak: 0, more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
 
@@ -536,22 +624,23 @@ impl Worker for OnDemand {
         self.wake();
         Some(report)
     }
-    fn take(&mut self, watch: &mut Watch) -> bool {
+    fn take(&mut self, watch: &mut Watch) -> Option<usize> {
         let (watchers, resting) = (watch.watchers, watch.resting);
         let need = match &mut watch.pace {
             Some(pace) => pace.take(self, watchers, resting),
             None => in_advance(watchers),
         };
         match need {
-            Need::Nothing => false,
+            Need::Nothing => None,
             Need::Watcher => watch.call(),
             // It does not wait for reports, so it has no place in the watch.
-            Need::Patrol => true,
+            Need::Patrol => Some(watch.beside()),
         }
     }
     fn only_looks(&self) -> bool { self.only_looks }
     fn begin(&mut self) {
         self.began = self.now;
+        self.worked = 0;
         if self.began.saturating_sub(self.done) >= PAUSE_NANOS { self.resumed = self.began; }
         self.only_looks = false;
     }
@@ -584,6 +673,7 @@ impl Worker for OnDemand {
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
+        self.worked = self.done.saturating_sub(self.began);
         self.was_long = self.done.saturating_sub(self.began) >= LONG_NANOS * (1 + u64::from(self.more));
         // If it finds the next report while enough others wait, a slow handler delays nobody.
         self.is_timed = false;
@@ -850,8 +940,10 @@ fn workers_without_a_pace_call_in_advance() {
         assert_eq!(worker.places(&mut None), WATCHERS);
         assert!(worker.look(&mut None, false));
         for (watchers, is_called, rest) in [(0, true, Rest::Not), (1, false, Rest::UntilCall)] {
-            let mut watch = Watch { watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None };
-            assert_eq!((watchers, worker.take(&mut watch)), (watchers, is_called));
+            let mut watch = Watch {
+                watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None, berths: None,
+            };
+            assert_eq!((watchers, worker.take(&mut watch).is_some()), (watchers, is_called));
             // Either way one worker waits then.
             assert_eq!((watch.watchers, watch.called == 1, watch.resting == 0), (1, is_called, is_called));
             assert_eq!((watchers, worker.rest(&mut None, watchers)), (watchers, rest));
