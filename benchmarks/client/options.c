@@ -14,6 +14,12 @@ struct inputs {
     const char *workload, *path, *request_file, *response_file;
 };
 
+// Field lines after Host, without Connection, for the measurement of request heads.
+static char *extra_fields;
+static size_t extra_length;
+
+static char *fixture(const char *path, size_t *length);
+
 static bool number(const char *text, int *out) {
     if (!*text) return false;
     int n = 0;
@@ -93,7 +99,10 @@ static bool flags(struct config *cfg, int argc, char **argv, struct inputs *in) 
         else if (!strcmp(name, "profile-path")) in->path = value;
         else if (!strcmp(name, "profile-request")) in->request_file = value;
         else if (!strcmp(name, "profile-response")) in->response_file = value;
-        else if (!strcmp(name, "stagger")) {
+        else if (!strcmp(name, "fields")) {
+            free(extra_fields);
+            if (!(extra_fields = fixture(value, &extra_length))) return false;
+        } else if (!strcmp(name, "stagger")) {
             if (!duration(value, &cfg->stagger_ns)) return false;
         } else {
             int n;
@@ -144,9 +153,10 @@ static bool prepare(struct config *cfg, int route, const char *path, const char 
         if (n < 0 || (size_t)n >= sizeof(post)) return false;
     }
     for (int close = 0; close < 2; close++) {
-        char head[256];
-        int n = snprintf(head, sizeof(head), "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%s%s\r\n",
-                         body ? "POST" : "GET", path, cfg->port, post, close ? "Connection: close\r\n" : "");
+        char head[8192];
+        int n = snprintf(head, sizeof(head), "%s %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\n%.*s%s%s\r\n",
+                         body ? "POST" : "GET", path, cfg->port, (int)extra_length, extra_fields ? extra_fields : "", post,
+                         close ? "Connection: close\r\n" : "Connection: keep-alive\r\n");
         if (n < 0 || (size_t)n >= sizeof(head)) return false;
         char *data = malloc(n + size);
         if (!data) return false;

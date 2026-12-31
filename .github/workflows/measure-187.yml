@@ -1,0 +1,108 @@
+name: Measure request heads
+on:
+  push:
+    branches: [measure/187-head]
+    paths: ['bench187/**', '.github/workflows/measure-187.yml', 'benchmarks/client/**']
+permissions:
+  contents: read
+concurrency:
+  group: measure-187
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      servers: ${{ steps.list.outputs.servers }}
+      hosts: ${{ steps.list.outputs.hosts }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - id: list
+        run: |
+          echo "servers=$(jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]' bench187/revisions)" >> "$GITHUB_OUTPUT"
+          echo "hosts=$(jq -cn --argjson n "$(cat bench187/hosts)" '[range($n)]')" >> "$GITHUB_OUTPUT"
+  server:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ${{ fromJSON(needs.plan.outputs.servers) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ matrix.server.revision }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = "${{ matrix.server.revision }}"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the proof-enabled O3 server
+        working-directory: benchmarks
+        run: |
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/${{ matrix.server.name }}"
+          sha256sum "$RUNNER_TEMP/${{ matrix.server.name }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: server-${{ matrix.server.name }}
+          path: ${{ runner.temp }}/${{ matrix.server.name }}
+          retention-days: 14
+  tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with: {go-version-file: benchmarks/gin/go.mod, cache: false}
+      - run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd benchmarks/client && cc -std=c11 -D_GNU_SOURCE -O3 -Wall -Wextra -Werror -pthread main.c http.c options.c -o "$RUNNER_TEMP/bin/client")
+          (cd benchmarks/gin && go build -mod=readonly -trimpath -o "$RUNNER_TEMP/bin/gin" .)
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: server-tools, path: '${{ runner.temp }}/bin', retention-days: 14}
+  instructions:
+    needs: [plan, server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: {pattern: 'server-*', path: bin, merge-multiple: true}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          chmod +x bin/*
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          set -o pipefail
+          python3 bench187/instructions.py "$RUNNER_TEMP/loader" out $(awk 'NF {print $1 "=bin/" $1}' bench187/revisions) | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: {name: instructions, path: out/instructions.json, retention-days: 90}
+  cpu:
+    needs: [plan, server, tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        host: ${{ fromJSON(needs.plan.outputs.hosts) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: {pattern: 'server-*', path: bin, merge-multiple: true}
+      - run: |
+          chmod +x bin/*
+          set -o pipefail
+          # The same file twice shows the noise between two arms.
+          python3 bench187/cpu.py bin out 12 base=base same=base $(awk 'NF && $1 != "base" {print $1 "=" $1}' bench187/revisions) gin=gin | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: {name: 'cpu-${{ matrix.host }}', path: out/cpu.json, retention-days: 90}
