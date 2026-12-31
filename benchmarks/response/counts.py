@@ -9,7 +9,7 @@ SHAPES = {"plaintext": b"Hello, World!", "json": b'{"message":"Hello, World!"}',
           "body64k": b"x" * 65536, "dense": b"x" * 13}
 hot.WORKLOADS = SHAPES
 LOW, HIGH = 300, 1300
-ALLOCATOR = re.compile(r"alloc|resize|::grow|set_capacity|reserve|add_slots|give_back|memcpy|copy_from", re.I)
+ALLOCATOR = re.compile(r"alloc|relocate|resize|::grow|set_capacity|reserve|add_slots|give_back|memcpy|copy_from", re.I)
 
 
 def one(job):
