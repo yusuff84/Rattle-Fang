@@ -7,7 +7,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import first
-from first import ACCEPTED, LISTEN, LISTENING, QUEUED, STEP, us
+from first import ACCEPTED, GRACE, LISTEN, LISTENING, QUEUED, STEP, us
 
 PORT, PER_THREAD = 40000, 250
 ARMS = {"fang-4096": ("fang", []), "fang-128": ("fang", ["--backlog=128"]), "gin": ("gin", [])}
@@ -25,9 +25,18 @@ def send_queue():
     return int(line[2])
 
 
+def await_free_port():
+    """A closed connection of the server before can hold the only port for a moment."""
+    deadline = time.monotonic() + 10
+    while subprocess.run(["ss", "-Hant", f"sport = :{PORT}"], capture_output=True, text=True, check=True).stdout.strip():
+        if time.monotonic() > deadline: raise RuntimeError("the port stays in use")
+        time.sleep(0.01)
+
+
 def start(arm, early, binaries, output):
     name, options = ARMS[arm]
     steps = output / "steps.bin"
+    await_free_port()
     # The server stops before its first instruction, so that the tracer knows its process.
     server = subprocess.Popen(["sh", "-c", 'kill -STOP $$; exec "$@"', "-", str(binaries / name), *options],
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -49,6 +58,7 @@ def start(arm, early, binaries, output):
     raw = json.loads(client.communicate(timeout=30)[0])
     after = counters()
     backlog = send_queue()
+    tasks = os.listdir(f"/proc/{server.pid}/task")
     tracer.stdin.close()
     lost = json.loads(tracer.stdout.read())["lost"]
     tracer.wait()
@@ -59,6 +69,8 @@ def start(arm, early, binaries, output):
     ends = [at for at, _, _, _, _, _, kind in events if kind == LISTENING]
     queued = [at for at, _, _, _, _, _, kind in events if kind == QUEUED]
     accepted = [at for at, _, _, _, _, _, kind in events if kind == ACCEPTED]
+    # Grace periods that a server thread waited for, as start after the first listen and length. The probe grows its own table beforehand.
+    graces = [(us(at - a - ends[0]), us(a), thread == server.pid) for at, thread, a, _, _, _, kind in events if kind == GRACE and str(thread) in tasks]
     depth = highest = 0
     for _, change in sorted([(at, 1) for at in queued] + [(at, -1) for at in accepted]):
         depth += change
@@ -72,7 +84,7 @@ def start(arm, early, binaries, output):
         groups[name].append((answered or 0) - began)
     return dict(server=arm, early=early, exit=code, lost=lost, errors=[thread["error"] for thread in raw["threads"] if thread["error"]],
                 refused=[thread["refused"] for thread in raw["threads"]], backlogs=[a for _, a in calls], final_backlog=backlog,
-                window_us=us(window_end - opened), first_accept_us=us(accepted[0] - opened), announced_us=us(announced - opened),
+                graces=graces, window_us=us(window_end - opened), first_accept_us=us(accepted[0] - opened), announced_us=us(announced - opened),
                 handshakes_in_window=sum(opened <= at <= window_end for at in queued), handshakes=len(queued), highest_queue=highest,
                 pending=sum(attempt[4] for attempt in attempts), unanswered=sum(not attempt[3] for attempt in attempts),
                 counters={name: after[name] - before[name] for name in COUNTERS}, wait={name: wait(part) for name, part in groups.items()})
@@ -82,6 +94,7 @@ def main():
     binaries, output, repetitions, runner = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve() / "ready", int(sys.argv[3]), int(sys.argv[4])
     output.mkdir(parents=True)
     subprocess.run(["sudo", "sysctl", "-q", "-w", f"net.ipv4.ip_local_port_range={PORT} {PORT}"], check=True)
+    subprocess.run(["sudo", "sysctl", "-q", "-w", "net.ipv4.tcp_max_tw_buckets=0"], check=True)  # Nothing waits in TIME_WAIT.
     failed = 0
     for repetition in range(1, repetitions + 1):
         order = [(arm, early) for arm in ARMS for early in (True, False)]

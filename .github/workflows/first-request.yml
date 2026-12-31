@@ -14,8 +14,8 @@ defaults:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    name: main (${{ matrix.sample }})
-    timeout-minutes: 75
+    name: readiness (${{ matrix.sample }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -74,8 +74,6 @@ jobs:
             sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
               nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
           }
-          inside .github/side/first/first.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 6 ${{ matrix.sample }} > "$RUNNER_TEMP/out/samples.jsonl" ||
-            { tail -c 3000 "$RUNNER_TEMP/out/samples.jsonl"; exit 1; }
           inside .github/side/first/ready.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 10 ${{ matrix.sample }} > "$RUNNER_TEMP/out/ready.jsonl" ||
             { tail -c 3000 "$RUNNER_TEMP/out/ready.jsonl"; exit 1; }
           rm -rf "$RUNNER_TEMP/out/samples"
