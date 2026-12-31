@@ -1,0 +1,15 @@
+{
+  "blocks": 4,
+  "arms": {
+    "fixed-1024": ["plain", "1024"],
+    "adaptive": ["plain", "adaptive"],
+    "adaptive-copy": ["plain-copy", "adaptive"],
+    "adaptive-traced": ["traced", "adaptive"]
+  },
+  "cells": [
+    {"placement": "shared", "wait_ms": 20, "clients": 1024, "per_client": 64},
+    {"placement": "split", "wait_ms": 20, "clients": 1024, "per_client": 64},
+    {"placement": "shared", "wait_ms": 100, "clients": 1024, "per_client": 16},
+    {"placement": "shared", "wait_ms": 1, "clients": 1024, "per_client": 16}
+  ]
+}

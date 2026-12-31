@@ -26,3 +26,12 @@ rattle_binary(
     # A comparison of two builds must not hide one that only a weaker build could finish.
     fallback = False,
 )
+
+# Reports the times of its handler, so that a load generator on the same host can separate queueing from the wait (#815).
+rattle_binary(
+    name = "reburst_server",
+    root = "reburst/reburst_server.rt",
+    srcs = ["reburst/reburst_server.rt"],
+    deps = ["@fang//:fang", "@rattle//library/std"],
+    o3 = True,
+)

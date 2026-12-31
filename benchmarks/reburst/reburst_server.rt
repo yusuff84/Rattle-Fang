@@ -1,0 +1,68 @@
+#![dialect(Rust)]
+
+use fang::{AdaptiveConfig, App, ConcurrentConfig, Response, Server, ServerConfig};
+use std::io::{self, Read};
+use std::os::linux;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+const CLOCK_MONOTONIC: u32 = 1;
+
+/// The load generator reads the same clock, so both sides share one time line.
+fn monotonic_nanos() -> u64 {
+    let mut bytes = [0u8; 16];
+    assert!(linux::clock_gettime(CLOCK_MONOTONIC, &mut bytes) == 0);
+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
+    u64::from_le_bytes([a, b, c, d, e, f, g, h]) * 1_000_000_000 + u32::from_le_bytes([i, j, k, l]) as u64
+}
+
+fn number(text: &[u8]) -> Option<usize> {
+    let mut value = 0usize;
+    if text.is_empty() || text.len() > 4 { return None; }
+    for digit in text {
+        if *digit < b'0' || *digit > b'9' { return None; }
+        value = value * 10 + (*digit - b'0') as usize;
+    }
+    Some(value)
+}
+
+/// Usage: reburst_server WORKERS|adaptive WAIT_MS
+fn main() -> io::Result<()> {
+    let mut args = std::env::args();
+    let _ = args.next_bytes();
+    let (Some(mode), Some(wait)) = (args.next_bytes(), args.next_bytes()) else { return Err(io::ErrorKind::InvalidInput.into()); };
+    let adaptive = mode == b"adaptive";
+    let workers = if adaptive { 64 } else { number(&mode).ok_or(io::ErrorKind::InvalidInput)? };
+    let wait_ms = number(&wait).ok_or(io::ErrorKind::InvalidInput)? as u64;
+    let mut app = App::new();
+    app.get(b"/wait", move |_, _| {
+        let entered = monotonic_nanos();
+        if wait_ms != 0 { thread::sleep(Duration::from_millis(wait_ms)); }
+        let left = monotonic_nanos();
+        let body = format!("{:020} {:020}", entered, left);
+        Response::text(&body)
+    })?;
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    let port = server.local_addr()?.port();
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = if adaptive {
+            server.run_adaptive(&router, &stop, AdaptiveConfig {
+                minimum_workers: 64, maximum_workers: 1024, queue_capacity: 1024,
+                quiet_for: Duration::from_secs(1), drain_timeout: Duration::ZERO,
+            })
+        } else {
+            server.run_concurrent(&router, &stop, ConcurrentConfig { workers, queue_capacity: 1024, drain_timeout: Duration::ZERO })
+        };
+        control.join().unwrap()?;
+        served
+    })
+}
