@@ -29,6 +29,7 @@ IDLE, OTHERS = 0, 1  # In place of a thread id.
 WAITS, STOP_NS = ("coming", "late", "nobody", "stopped", "busy"), 50_000
 # The parts of a request on the wire, in order. Their sum is the time from the send of the client to the end of its check.
 STAGES = ("send", "claim", "serve", "return", "read", "check")
+FEATURES = Path("/sys/kernel/debug/sched/features")
 tracer = None  # The path of the tracer while a sample is traced.
 plain_phase = run.request_phase
 
@@ -55,7 +56,7 @@ def traced_phase(client, port, workload, clients, per_client, batch, logs, phase
 def match(raw, records, begin, rate):
     """Give each request of the client its record. A connection is a port and a run of up to 64 requests. Its port is the one whose sends and reads
     come closest to those that the client reports, over the first 16 requests of the run. Each request then takes the record of this port at its own time,
-    so a lost record shifts nothing."""
+    so a lost record shifts nothing. No record serves two requests."""
     count = len(raw["latency_ns"])
     per_client = count // CLIENTS
     late, blocked, dial = raw["late_ns"], raw["blocked_ns"], raw["dial_ns"]
@@ -64,7 +65,7 @@ def match(raw, records, begin, rate):
     for record in records:
         lines.setdefault(record[PORT], []).append(record)
     times = {port: [record[SENT] for record in line] for port, line in lines.items()}
-    found, gaps, unknown = [None] * count, [], 0
+    found, gaps, unknown, used = [None] * count, [], 0, set()
 
     def distance(port, probes):
         line, sends, apart = lines[port], times[port], []
@@ -97,7 +98,8 @@ def match(raw, records, begin, rate):
                 place = bisect.bisect_left(sends, expected[number] - 1000)
                 # The next request of this connection waits for the response to this one.
                 limit = min(expected[number] + 1_000_000, expected[number + 1] - 1000 if number + 1 < end else expected[number] + 1_000_000)
-                if place < len(sends) and sends[place] <= limit:
+                if place < len(sends) and sends[place] <= limit and (best[1], place) not in used:
+                    used.add((best[1], place))
                     found[client * per_client + number] = line[place]
                     gaps.append(sends[place] - expected[number])
     return found, gaps, unknown
@@ -300,7 +302,7 @@ def store(logs, folder, name):
             file.write((logs / part).read_bytes())
 
 
-def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=False):
+def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=None):
     global tracer
     fresh = output / "server"  # A file that stays keeps the same memory pages for the whole job, and so gives one server a small advantage.
     shutil.copyfile(binaries[arm], fresh)
@@ -327,12 +329,20 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=
                 result["trace"] = analyze(raw, json.loads((logs / "tracer.json").read_text()), list(RECORD.iter_unpack((logs / "requests.bin").read_bytes())),
                                           list(STEP.iter_unpack((logs / "steps.bin").read_bytes())), diagnostic["rate"], diagnostic["cpus"]["server"])
                 if keep:
-                    store(logs, output.parent / "raw", f"{cell}-{repetition}-{arm}")
+                    store(logs, output.parent / "raw", keep)
     shutil.rmtree(logs, ignore_errors=True)
     if logs.exists():  # The tracer runs as root, so its file belongs to root.
         subprocess.run(["sudo", "rm", "-r", str(logs)], check=True)
     result["seconds"] = round(time.monotonic() - started, 2)
     return result
+
+
+def set_search(always):
+    """Linux looks for a free CPU for a woken thread only while the CPUs that share a cache are not too busy (SIS_UTIL). Without this limit it always looks."""
+    subprocess.run(["sudo", "sh", "-c", f"echo {'NO_' if always else ''}SIS_UTIL > {FEATURES}"], check=True)
+    now = subprocess.run(["sudo", "cat", str(FEATURES)], capture_output=True, text=True, check=True).stdout.split()
+    if ("NO_SIS_UTIL" in now) != always or ("SIS_UTIL" in now) == always:
+        raise RuntimeError("the kernel did not take the setting")
 
 
 def balanced(names, row):
@@ -368,15 +378,19 @@ def main():
                 return 1
             found[arm].append(row["rps"])
     capacity, failed = min(statistics.median(values) for values in found.values()), 0
-    treatments = [(arm, traced) for arm in ARMS for traced in (False, True)]
+    # The one factor that changes: whether Linux always looks for a free CPU for a woken thread.
+    treatments = [(arm, always, traced) for arm, always in (*((arm, False) for arm in ARMS), ("fang", True), ("axum", True)) for traced in (False, True)]
     for repetition in range(1, repetitions + 1):
         for number, cell in enumerate(cells):
             share, polls = int(cell[:-1]), cell[-1] == "s"
-            for arm, traced in balanced(treatments, runner * repetitions + repetition + number):
-                row = take(arm, cell, repetition, options(f"{'traced' if traced else 'plain'}-{cell}", polls, offered_share=share, rate=int(capacity * share / 100)),
-                           binaries, output, env, traced, keep=repetition == 1 and arm != "same")
+            for arm, always, traced in balanced(treatments, runner * repetitions + repetition + number):
+                set_search(always)
+                kind = f"{'traced' if traced else 'plain'}-{'always' if always else 'usual'}-{cell}"
+                row = take(arm, cell, repetition, options(kind, polls, offered_share=share, rate=int(capacity * share / 100)),
+                           binaries, output, env, traced, keep=f"{cell}-{repetition}-{arm}{'-always' if always else ''}" if repetition == 1 and arm != "same" else None)
                 failed += row["status"] != "passed"
-                print(json.dumps(dict(kind="sample", **row)), flush=True)
+                print(json.dumps(dict(kind="sample", search="always" if always else "usual", **row)), flush=True)
+            set_search(False)
         # The controls of benchmarks/apart.py: a server that takes 10 µs longer for each request, or 200 µs longer for one in 50. The tracer has to
         # find this time between the read and the response.
         for arm in list(apart.CONTROLS)[::1 if repetition % 2 else -1]:
