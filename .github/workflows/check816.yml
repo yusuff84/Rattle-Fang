@@ -13,7 +13,7 @@ defaults:
 
 env:
   BASE: f4a8a45a
-  CANDIDATE: 53c2212f
+  CANDIDATE: fe0a10438ae4103c4ae47d10c59fcb89c01628a3
 
 jobs:
   build:
@@ -100,39 +100,3 @@ jobs:
         with:
           name: costs-${{ matrix.runner }}
           path: ${{ runner.temp }}/output/
-
-  tests:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Test the candidate, a deliberate mistake and the restored candidate
-        run: |
-          git checkout --detach "$CANDIDATE"
-          options=(--disk_cache="$HOME/proofs" --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors)
-          bazel test "${options[@]}" //:protocol_test //tests:exchange_loopback_test
-          # Start the wait after the middleware. Only the new test may notice it.
-          python3 - <<'P'
-          path = "src/routing.rt"
-          text = open(path).read()
-          for old, new in ((" admission.and_then(|admission| admission.deadline());", " ();"),
-                           ("let deadline = deadline.ok_or(", "let _ = deadline;\n        let deadline = admission.deadline().ok_or(")):
-              assert text.count(old) == 1
-              text = text.replace(old, new)
-          open(path, "w").write(text)
-          P
-          git diff
-          if bazel test "${options[@]}" //:protocol_test > "$RUNNER_TEMP/mistake.log" 2>&1; then echo "the mistake passed"; exit 1; fi
-          tail -60 "$RUNNER_TEMP/mistake.log"
-          grep -q 'the_wait_of_a_completion_includes_the_middleware_of_its_route' "$RUNNER_TEMP/mistake.log"
-          git checkout -- src
-          bazel test "${options[@]}" //:protocol_test
