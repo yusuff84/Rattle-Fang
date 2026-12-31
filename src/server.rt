@@ -1592,8 +1592,7 @@ fn the_wait_of_a_completion_includes_the_middleware_of_its_route() {
         panic!("the wait is over before the handler")
     }, &[ContextLayer { pre: Some(delay), post: None }]).unwrap();
     // The same delay does not end a request that waits for nothing.
-    builder.add_pattern_with_context(b"GET", b"/plain", |_, _| Response::text("ok"),
-        &[ContextLayer { pre: Some(delay), post: None }]).unwrap();
+    builder.add_pattern_with_context(b"GET", b"/plain", |_, _| Response::text("ok"), &[delay]).unwrap();
     let router = builder.build().unwrap();
     for config in [
         ServerConfig { read_timeout: LIMIT, ..ServerConfig::default() },
