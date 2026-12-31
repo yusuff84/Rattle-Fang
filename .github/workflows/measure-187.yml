@@ -22,7 +22,7 @@ jobs:
       - id: list
         run: |
           echo "servers=$(jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]' bench187/revisions)" >> "$GITHUB_OUTPUT"
-          echo "tested=$(grep -v '^base ' bench187/revisions | jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]')" >> "$GITHUB_OUTPUT"
+          echo "tested=$(grep -vE '^(base|stored) ' bench187/revisions | jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]')" >> "$GITHUB_OUTPUT"
           echo "hosts=$(jq -cn --argjson n "$(cat bench187/hosts)" '[range($n)]')" >> "$GITHUB_OUTPUT"
   server:
     needs: plan
