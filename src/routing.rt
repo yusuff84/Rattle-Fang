@@ -337,6 +337,8 @@ impl Entry {
     fn run_completion(&self, router: &Router, request: &Request, body: &mut BodyReader,
         admission: Option<&CompletionAdmission<'_>>, handler: &CompletionHandler, cap: usize, policy: &CompletionFields)
         -> Result<CompletionRun, ErrorClass> {
+        // The wait includes the time that the middleware takes.
+        let deadline = admission.and_then(|admission| admission.deadline());
         let mut values = RequestValues::new();
         let mut posts = Vec::new();
         let early = match enter(&router.global, request, &mut values, &mut posts)? {
@@ -356,7 +358,8 @@ impl Entry {
             return Err(ErrorClass::Typed(ApplicationError::ServiceUnavailable));
         }
         let admission = admission.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
-        let (sender, owner) = admission.grant(cap, |fields| {
+        let deadline = deadline.ok_or(ErrorClass::Typed(ApplicationError::ServiceUnavailable))?;
+        let (sender, owner) = admission.grant(deadline, cap, |fields| {
             fields.challenge = policy.challenge;
             policy.apply(fields)?;
             router.completion_fields(request, fields)

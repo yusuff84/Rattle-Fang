@@ -410,7 +410,7 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
         let deadline = handler_deadline(config).ok()?;
         request.set_signal(protocol::Signal::new(Some(stream.as_raw_fd()), open.cloned(), deadline));
         if let Some(admission) = &mut completion {
-            admission.set_deadline(deadline, config.read_timeout)?;
+            admission.limit_to(deadline);
         }
     }
     let mut body = request_reader(StreamTransport::Tcp(stream), input, &head, limits, config, &mut decision)?;

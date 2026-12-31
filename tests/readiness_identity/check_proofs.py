@@ -446,6 +446,7 @@ NATIVE_NAMES = (
     "fang::server::spurious_poll_wake_backs_off_before_polling_again",
     "fang::server::stop_ends_a_shortage",
     "fang::server::teardown_serializes_listener_release_and_queued_dispatch",
+    "fang::server::the_wait_of_a_completion_includes_the_middleware_of_its_route",
     "fang::server::waits_share_one_count_and_hold_one_descriptor_each",
     "fang::server::websocket_upgrade_parks_sessions_and_preserves_http_capacity",
     "fang::sse::tests::a_reconnect_resumes_after_the_last_event_id",

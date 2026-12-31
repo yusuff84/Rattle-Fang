@@ -1569,6 +1569,65 @@ fn completion_timeout_holds_real_charge_until_external_owner_drops() {
 }
 
 #[test]
+fn the_wait_of_a_completion_includes_the_middleware_of_its_route() {
+    use crate::{ApplicationError, CompletionSender, ContextLayer, Request, RequestValues, Response, RouterBuilder, Status};
+    use std::io::{Read, Write};
+
+    const LIMIT: Duration = Duration::from_millis(300);
+
+    fn delay(_: &Request, _: &mut RequestValues) -> Result<Option<Response>, ApplicationError> {
+        thread::sleep(LIMIT + Duration::from_millis(100));
+        Ok(None)
+    }
+
+    fn answer(_: &Request, _: &mut RequestValues, mut sender: CompletionSender) -> Result<(), ApplicationError> {
+        assert!(sender.set_status(Status::NoContent));
+        assert!(sender.publish().unwrap());
+        Ok(())
+    }
+
+    let mut builder = RouterBuilder::new(&[]);
+    builder.add_pattern_with_completion(b"GET", b"/prompt", 0, answer, &[]).unwrap();
+    builder.add_pattern_with_completion(b"GET", b"/late", 0, |_: &Request, _: &mut RequestValues, _| {
+        panic!("the wait is over before the handler")
+    }, &[ContextLayer { pre: Some(delay), post: None }]).unwrap();
+    // The same delay does not end a request that waits for nothing.
+    builder.add_pattern_with_context(b"GET", b"/plain", |_, _| Response::text("ok"),
+        &[ContextLayer { pre: Some(delay), post: None }]).unwrap();
+    let router = builder.build().unwrap();
+    for config in [
+        ServerConfig { read_timeout: LIMIT, ..ServerConfig::default() },
+        ServerConfig { handler_timeout: Some(LIMIT), ..ServerConfig::default() },
+    ] {
+        let server = Server::bind("127.0.0.1:0", config).unwrap();
+        let address = server.local_addr().unwrap();
+        let stop = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let guard = StopOnDrop(&stop);
+            let router_ref = &router;
+            let stop_ref = &stop;
+            let running = scope.spawn(move || server.run_concurrent_with_completion(router_ref, stop_ref,
+                ConcurrentConfig { workers: 1, queue_capacity: 1, drain_timeout: Duration::ZERO },
+                CompletionConfig { extra_count: 1, initialized_bytes: 16512 }));
+            for (request, status) in [
+                (b"GET /prompt HTTP/1.0\r\n\r\n".as_slice(), b"HTTP/1.0 204".as_slice()),
+                (b"GET /late HTTP/1.0\r\n\r\n".as_slice(), b"HTTP/1.0 503".as_slice()),
+                (b"GET /plain HTTP/1.0\r\n\r\n".as_slice(), b"HTTP/1.0 200".as_slice()),
+            ] {
+                let mut client = TcpStream::connect(address).unwrap();
+                client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                client.write_all(request).unwrap();
+                let mut wire = Vec::new();
+                client.read_to_end(&mut wire).unwrap();
+                assert!(wire.starts_with(status));
+            }
+            drop(guard);
+            running.join().unwrap().unwrap();
+        });
+    }
+}
+
+#[test]
 fn a_completion_route_that_never_fits_stops_startup() {
     use crate::RouterBuilder;
 

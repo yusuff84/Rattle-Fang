@@ -55,28 +55,33 @@ pub(super) struct CompletionAdmission<'a> {
     extra: &'a ExtraBudget,
     open: &'a AtomicBool,
     stop: &'a AtomicBool,
-    deadline: Option<Instant>,
+    config: &'a ServerConfig,
+    handler_end: Option<Instant>,
 }
 
 impl CompletionAdmission<'_> {
-    pub(super) fn set_deadline(&mut self, handler: Option<Instant>, limit: Duration) -> Option<()> {
-        let local = Instant::try_now().ok()?.checked_add(limit)?;
-        self.deadline = Some(handler.map_or(local, |handler| if handler < local { handler } else { local }));
-        Some(())
+    /// End the wait no later than the deadline of the handler, if it has one.
+    pub(super) fn limit_to(&mut self, handler_end: Option<Instant>) { self.handler_end = handler_end; }
+
+    /// The deadline of a wait whose route starts now. Only a completion route asks for it, before its middleware,
+    /// so that no other request on this listener reads the clock.
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        let local = Instant::try_now().ok()?.checked_add(self.config.read_timeout)?;
+        Some(self.handler_end.map_or(local, |handler| if handler < local { handler } else { local }))
     }
 
-    fn alive(&self) -> bool {
+    fn alive(&self, deadline: Instant) -> bool {
         self.open.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
-            && matches!((Instant::try_now(), self.deadline), (Ok(now), Some(end)) if now < end)
+            && matches!(Instant::try_now(), Ok(now) if now < deadline)
     }
 
     // Only the real matched route calls this after its entered pre-chain.
     // The policy emitter is internal; no application callback runs under
     // either issuer or mailbox lock. Reserve BEFORE policy bytes or wake.
-    pub(super) fn grant<F: FnOnce(&mut CompletionFields) -> Result<(), ApplicationError>>(&self, body_cap: usize, fields: F)
+    pub(super) fn grant<F: FnOnce(&mut CompletionFields) -> Result<(), ApplicationError>>(&self, deadline: Instant,
+        body_cap: usize, fields: F)
         -> Result<(completion::CompletionSender, completion::Admitted), ApplicationError> {
-        if !self.alive() { return Err(ApplicationError::ServiceUnavailable); }
-        let deadline = self.deadline.ok_or(ApplicationError::ServiceUnavailable)?;
+        if !self.alive(deadline) { return Err(ApplicationError::ServiceUnavailable); }
         let charge = self.extra.reserve_completion(body_cap, self.open, self.stop)
             .ok_or(ApplicationError::ServiceUnavailable)?;
         let nonce = charge.nonce();
@@ -86,7 +91,7 @@ impl CompletionAdmission<'_> {
             drop(charge);
             return Err(error);
         }
-        if !self.alive() {
+        if !self.alive(deadline) {
             drop(policy);
             drop(charge);
             return Err(ApplicationError::ServiceUnavailable);
@@ -355,7 +360,7 @@ impl<'a> Pool<'a> {
             || identity::pack(lease.index, identity::advance(lease.turn), true).is_none() {
             return None;
         }
-        Some(CompletionAdmission { extra, open: &*self.open, stop: self.stop, deadline: None })
+        Some(CompletionAdmission { extra, open: &*self.open, stop: self.stop, config: self.config, handler_end: None })
     }
 
     fn enable_extra(&mut self, limit: usize) {

@@ -154,14 +154,14 @@ impl<T: ReadyHttpTransport> Connection<T> {
     fn dispatch(&mut self, owner: &Owner, mut decision: Progress) -> io::Result<Wait> {
         if owner.stopped() || self.expired(Instant::try_now()?) { return Ok(Wait::Done); }
         let mut grant = owner.budget.as_ref().map(|extra| CompletionAdmission {
-            extra, open: &owner.open, stop: owner.stop, deadline: None,
+            extra, open: &owner.open, stop: owner.stop, config: owner.config, handler_end: None,
         });
         let is_head = if let Progress::Complete(_, request) = &mut decision {
             request.set_peer(Some(self.peer));
             let end = crate::handler_deadline(owner.config)?;
             request.set_signal(Signal::new(Some(self.io.socket().as_raw_fd()), None, end));
             if let Some(admission) = &mut grant {
-                admission.set_deadline(end, owner.config.read_timeout).ok_or(io::ErrorKind::Other)?;
+                admission.limit_to(end);
             }
             request.method() == b"HEAD"
         } else { false };

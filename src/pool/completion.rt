@@ -477,9 +477,9 @@ mod tests {
             pool.admit(stream, None, Instant::now());
             let first = pool.readiness.wait_for_http1_test(1000).unwrap().unwrap();
             let lease = pool.claim(first).unwrap();
-            let mut admission = pool.completion_admission(&lease).unwrap();
-            admission.set_deadline(None, Duration::from_secs(5)).unwrap();
-            let (mut sender, owner) = admission.grant(1, |_| Ok(())).unwrap();
+            let admission = pool.completion_admission(&lease).unwrap();
+            let deadline = admission.deadline().unwrap();
+            let (mut sender, owner) = admission.grant(deadline, 1, |_| Ok(())).unwrap();
             let source = owner.receiver.fd();
             let turn = identity::advance(lease.turn);
             let source_token = identity::pack(0, turn, true).unwrap();

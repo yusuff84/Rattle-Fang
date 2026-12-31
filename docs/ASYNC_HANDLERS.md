@@ -263,7 +263,8 @@ dispatch log and no reuse before the final response. The actual consumed
 result retains the charge through the wire's disposal. The dispatch log uses
 Deferred with no invented status, not a notification of final wire delivery.
 
-The pending deadline starts at dispatch and is the earlier of read_timeout
+The pending deadline starts when the route is dispatched, before its middleware.
+Other requests on this listener read no clock for it. It is the earlier of read_timeout
 and the configured handler_timeout, if present. Stop, expiration or an observed
 terminal socket event invalidates delivery; a read-half close alone does not.
 A producer can inspect `is_cancelled()`, but this is not interruption of a
