@@ -1,8 +1,9 @@
 """Compare several Fang servers and Axum at equal rates of new connections, with one request each and the common client of master.
 
 The placements, loads and checks are those of the fixed-rate matrix in benchmarks/run.py. Here each request asks the server to close its
-connection, only Fang and Axum set the rate, Fang has a second copy, and 16 clients are added. Arguments: directory with the binaries, output directory, placement,
-repetitions, number of this runner."""
+connection, only Fang and Axum set the rate, Fang has a second copy, and 16 clients and a load of 25% are added. Every server also runs
+without a rate. Arguments: directory with the binaries, output directory, placement, repetitions, number of this runner, and `spin` if
+the client must not sleep, as in benchmarks/apart.py."""
 import json, os, shutil, statistics, sys
 from pathlib import Path
 
@@ -10,7 +11,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
 import apart
 import run
 
-ARMS = ("fixed", "same", "safe", "axum")  # `same` is a copy of `fixed`.
+ARMS = ("fixed", "same", "first", "both", "whole", "axum")  # `same` is a copy of `fixed`.
+SHARES = (25, *run.RATE_SHARES)
+SPIN = "spin" in sys.argv[6:]
 CALIBRATED = ("fixed", "axum")  # The slower of the two sets the rate of a cell.
 CLIENTS = (16, *run.RATE_CLIENTS)
 snapshots = []
@@ -49,7 +52,9 @@ def balanced(names, row):
 
 def options(places, placement, variant, clients, **rest):
     # The client accepts at most 4,096 requests for each of its connections in flight.
-    return dict(run.rate_options(places, placement, variant, **rest), batch=1, requests=min(run.RATE_REQUESTS, clients * apart.MAX_REQUESTS_PER_CLIENT))
+    # At the lowest load a full sample would take twice as long.
+    requests = run.RATE_REQUESTS // (2 if rest.get("offered_share") == SHARES[0] else 1)
+    return dict(run.rate_options(places, placement, variant, **rest), batch=1, spin=SPIN, requests=min(requests, clients * apart.MAX_REQUESTS_PER_CLIENT))
 
 
 def take(arm, clients, repetition, diagnostic, binaries, output, env):
@@ -72,6 +77,7 @@ def take(arm, clients, repetition, diagnostic, binaries, output, env):
             shares = {cpu: [round((after[cpu][k] - before[cpu][k]) / max(after[cpu][2] - before[cpu][2], 1), 4) for k in (0, 1)] for cpu in after}
             result.update(busy={side: [shares[cpu][0] for cpu in diagnostic["cpus"][side]] for side in ("server", "client")},
                           stolen=max(value[1] for value in shares.values()))
+        result["loop_us"] = {name: round(1000 * value, 3) for name, value in measurement["latency_ms"].items()}
         if "rate" in diagnostic:
             raw = json.loads((output / row["logs"] / "measurement.json").read_bytes())
             times = apart.request_times(raw, clients, diagnostic["rate"])
@@ -94,19 +100,20 @@ def main():
     binaries = {name: bin_dir / name for name in (*ARMS, "client")}
     places = run.placements(sorted(os.sched_getaffinity(0)))
     env = dict(os.environ)
-    print(json.dumps(dict(kind="places", placement=placement, places=places[placement],
+    print(json.dumps(dict(kind="places", placement=placement, spin=SPIN, places=places[placement],
                           binaries={name: value["sha256"] for name, value in run.binary_identity(binaries).items()})), flush=True)
     found = {}
-    for repetition in range(1, run.RATE_CALIBRATIONS + 1):
-        for clients in CLIENTS:
-            for arm in CALIBRATED if repetition % 2 else CALIBRATED[::-1]:
+    for repetition in range(1, repetitions + 1):
+        for number, clients in enumerate(CLIENTS):
+            for arm in balanced(ARMS, runner * repetitions + repetition + number):
                 row = take(arm, clients, repetition, options(places, placement, "calibration", clients), binaries, output, env)
                 print(json.dumps(dict(kind="calibration", **row)), flush=True)
                 if row["status"] != "passed":
                     return 1
-                found.setdefault(clients, {}).setdefault(arm, []).append(row["rps"])
+                if arm in CALIBRATED:
+                    found.setdefault(clients, {}).setdefault(arm, []).append(row["rps"])
     capacities = {clients: min(statistics.median(values) for values in by_arm.values()) for clients, by_arm in found.items()}
-    cells, failed = [(clients, share) for clients in CLIENTS for share in run.RATE_SHARES], 0
+    cells, failed = [(clients, share) for clients in CLIENTS for share in SHARES], 0
     for repetition in range(repetitions):
         for number, (clients, share) in enumerate(cells):
             for arm in balanced(ARMS, runner * repetitions + repetition + number):

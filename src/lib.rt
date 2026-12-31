@@ -371,15 +371,19 @@ fn exchange_message<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, in
     peer: Option<SocketAddr>, start: Instant, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G) -> Option<Next> {
     exchange_message_mode(stream, input, peer, Some(start), service, config, budget, followup, below_cap,
-        may_continue, may_dispatch, false, false, None, None)
+        may_continue, may_dispatch, false, false, None, None, None)
 }
 
+/// If other workers have to know that this one may not come back soon, tell them.
+fn cover(crew: Option<&pool::Crew<'_, '_>>) { if let Some(crew) = crew { crew.cover(); } }
+
 /// `start` is when the read budget of a first request began. A follow-up has none yet.
+/// `crew` hears from the worker before it does something that may take long.
 fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStream, input: &mut Input,
     peer: Option<SocketAddr>, mut start: Option<Instant>, service: &Service, config: &ServerConfig,
     budget: Option<&BodyBudget>, followup: bool, below_cap: bool, may_continue: &F, may_dispatch: &G,
     allow_upgrade: bool, allow_deferred: bool, open: Option<&Arc<AtomicBool>>,
-    mut completion: Option<pool::CompletionAdmission<'_>>) -> Option<Next> {
+    mut completion: Option<pool::CompletionAdmission<'_>>, crew: Option<&pool::Crew<'_, '_>>) -> Option<Next> {
     if followup {
         if !may_continue() { return None; }
         if input.next == input.end {
@@ -392,14 +396,15 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     }
     let websocket = allow_upgrade && matches!(service, Service::Compiled(router) if router.websocket_enabled());
     let (head, mut decision) = read_head(stream, input, &mut start, !matches!(service, Service::Fixed), config,
-        || may_dispatch(), websocket)?;
+        || { cover(crew); may_dispatch() }, websocket)?;
     let limits = match (&decision, service) {
         (Progress::Complete(_, request), Service::Compiled(router)) if head.has_body() => router.body_limits(request),
         _ => None,
     };
     let mut held = Reservation::new(budget);
     if limits.is_none() {
-        decision = read_body(stream, input, &mut start, config, &mut held, || may_dispatch(), &head, decision)?;
+        decision = read_body(stream, input, &mut start, config, &mut held, || { cover(crew); may_dispatch() },
+            &head, decision)?;
     }
     // Without a wait the request cannot be late.
     if let Some(start) = start { remaining(start, config.read_timeout, config.idle_timeout)?; }
@@ -412,25 +417,52 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
             admission.set_deadline(deadline, config.read_timeout)?;
         }
     }
+    // The route reads the body, so it waits for the client itself.
+    if limits.is_some() { cover(crew); }
     let mut body = request_reader(StreamTransport::Tcp(stream), input, &head, limits, config, &mut decision)?;
-    let wire = response_wire_mode(decision, service, config.response_body_limit, &mut body,
-        || below_cap && may_continue(), completion.as_ref())?;
+    let response_limit = config.response_body_limit;
+    let may_reuse = || below_cap && may_continue();
+    let wire = match crew {
+        Some(crew) if limits.is_none() => timed_wire(crew, decision, service, response_limit, &mut body, may_reuse,
+            completion.as_ref())?,
+        _ => response_wire_mode(decision, service, response_limit, &mut body, may_reuse, completion.as_ref())?,
+    };
     drop(body);
     // The request is gone, so a client that reads slowly holds none of the budget.
     drop(held);
     match wire {
         Wire::Buffered(wire, next) => {
             let has_rest = input.next != input.end;
-            if !matches!(next, Next::Request) { return send_last(stream, &wire, next, has_rest, config); }
-            let reuse = send_response(stream, &wire, true, config)?;
+            if !matches!(next, Next::Request) { return send_last(stream, &wire, next, has_rest, config, crew); }
+            let reuse = send_response(stream, &wire, true, config, crew)?;
             Some(if reuse { Next::Request } else { Next::StagedClose })
         }
-        Wire::Stream(head, is_head, producer) => send_stream(stream, &head, is_head, producer, config),
+        Wire::Stream(head, is_head, producer) => {
+            // The producer belongs to the application.
+            cover(crew);
+            send_stream(stream, &head, is_head, producer, config)
+        }
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
         Wire::Completion(reply) => Some(Next::Completion(reply)),
         Wire::Deferred(reply) if allow_deferred => Some(Next::Deferred(reply)),
         Wire::Deferred(reply) => refuse_deferred(stream, &*reply, config),
     }
+}
+
+// Tell the crew when the handler runs. Not inlined, so that this code and its frame stay off the path of a request
+// without a crew.
+#[inline(never)]
+fn timed_wire<F: Fn() -> bool>(crew: &pool::Crew<'_, '_>, decision: Progress, service: &Service,
+    response_limit: usize, body: &mut BodyReader, may_reuse: F, completion: Option<&pool::CompletionAdmission<'_>>)
+    -> Option<Wire> {
+    let run = match &decision {
+        Progress::Complete(_, request) => crew.begin(request.method(), request.path()),
+        _ => None,
+    };
+    let wire = response_wire_mode(decision, service, response_limit, body, may_reuse, completion);
+    // The crew has to know this even if there is no response.
+    if let Some(run) = run { crew.end(run); }
+    wire
 }
 
 // Once dispatch starts, the route's own deadlines apply. Empty bodies are
@@ -631,26 +663,32 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
 /// segment. So the caller ends the stream at once.
 // Not inlined, so that it stays out of the exchange loop of an ordinary request.
 #[inline(never)]
-fn send_last(stream: &mut TcpStream, wire: &[u8], next: Next, has_rest: bool, config: &ServerConfig) -> Option<Next> {
+fn send_last(stream: &mut TcpStream, wire: &[u8], next: Next, has_rest: bool, config: &ServerConfig,
+    crew: Option<&pool::Crew<'_, '_>>) -> Option<Next> {
     let sent = match readiness::send_last(stream, wire) {
         Ok(count) => count,
         Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
         Err(_) => return None,
     };
-    if sent != wire.len() {
-        let start = Instant::try_now().ok()?;
-        write_rest(stream, wire, sent, false, || remaining(start, config.write_timeout, config.write_timeout))?;
-    }
+    if sent != wire.len() { send_rest(stream, wire, sent, false, config, crew)?; }
     // Closing with unread bytes would reset the response.
     let may_close = matches!(next, Next::Close) && !has_rest && !readiness::is_readable(stream);
     Some(if may_close { Next::Close } else { Next::StagedClose })
 }
 
 /// Send a response whose write budget starts now. The result is that of `write_response`.
-fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig) -> Option<bool> {
+fn send_response(stream: &mut TcpStream, wire: &[u8], reuse: bool, config: &ServerConfig,
+    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {
     // A response usually fits the send buffer. Without a wait it cannot be late, so it needs no clock.
     let sent = send_now(stream, wire)?;
     if sent == wire.len() { return Some(reuse); }
+    send_rest(stream, wire, sent, reuse, config, crew)
+}
+
+/// The rest of a response fits only after the client has read some of it.
+fn send_rest(stream: &mut TcpStream, wire: &[u8], sent: usize, reuse: bool, config: &ServerConfig,
+    crew: Option<&pool::Crew<'_, '_>>) -> Option<bool> {
+    cover(crew);
     let start = Instant::try_now().ok()?;
     write_rest(stream, wire, sent, reuse, || remaining(start, config.write_timeout, config.write_timeout))
 }
@@ -751,15 +789,16 @@ fn only_a_response_that_waits_spends_its_write_budget() {
     client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     let (mut stream, _) = listener.accept().unwrap();
     let hurried = ServerConfig { write_timeout: Duration::from_nanos(1), ..ServerConfig::default() };
-    assert_eq!(send_response(&mut stream, b"x", true, &hurried), Some(true));
-    assert_eq!(send_response(&mut stream, b"y", false, &hurried), Some(false));
+    assert_eq!(send_response(&mut stream, b"x", true, &hurried, None), Some(true));
+    assert_eq!(send_response(&mut stream, b"y", false, &hurried, None), Some(false));
     let mut received = [0; 2];
     client.read_exact(&mut received).unwrap();
     assert_eq!(&received, b"xy");
     // Both socket buffers together hold less than this while nobody reads.
     let patient = ServerConfig { write_timeout: Duration::from_millis(50), ..ServerConfig::default() };
     let start = Instant::now();
-    assert_eq!(send_response(&mut stream, &vec![b'z'; 16 * 1024 * 1024], true, &patient), None);
+    let large = vec![b'z'; 16 * 1024 * 1024];
+    assert_eq!(send_response(&mut stream, &large, true, &patient, None), None);
     assert!(start.elapsed() >= Duration::from_millis(50));
 }
 
@@ -774,7 +813,7 @@ fn only_a_followup_that_waits_spends_its_read_budget() {
         let mut input = Input { bytes: [0; 1024], next: 0, end: bytes.len(), seen: None };
         input.bytes[..bytes.len()].copy_from_slice(bytes);
         let next = exchange_message_mode(&mut stream, &mut input, None, start, &Service::Exact(&[], &[]), &config, None,
-            false, true, &|| true, &|| true, false, false, None, None);
+            false, true, &|| true, &|| true, false, false, None, None, None);
         next.is_some()
     };
     let instant = Duration::from_nanos(1);

@@ -1,4 +1,4 @@
-name: The last response and the end of a connection in one segment, with a safe order
+name: New connections with both parts, at equal rates and without a rate
 on:
   push:
     branches: [chore/425-sweep]
@@ -11,7 +11,7 @@ defaults:
 jobs:
   test:
     runs-on: ubuntu-24.04
-    name: test (${{ matrix.cpus }})
+    name: test (whole, ${{ matrix.cpus }})
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          git checkout --detach c3d63758021c58a2f26cb4456764216d6c544a54
+          git checkout --detach 514d02634c48433ca6e1190b898c63df0ab9c02c
           git log -1 --format='%H %s'; uname -r
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -48,7 +48,7 @@ jobs:
         run: |
           options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --nocache_test_results)
           failed=0
-          for repetition in 1 2 3; do
+          for repetition in 1 2; do
             status=0
             bazel test "${options[@]}" --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}' //:protocol_test //tests:exchange_loopback_test > "$RUNNER_TEMP/log" 2>&1 || status=$?
             echo "== ${{ matrix.cpus }} -> status $status, $(grep -c '^ok ' "$RUNNER_TEMP/log") tests passed"
@@ -56,59 +56,6 @@ jobs:
             if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
           done
           exit "$failed"
-  consumer:
-    runs-on: ubuntu-24.04
-    name: consumer (${{ matrix.cpus }})
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        cpus: ['0-3', '0']
-    env:
-      REVISION: c3d63758021c58a2f26cb4456764216d6c544a54
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - run: |
-          git checkout --detach "$REVISION"
-          git log -1 --format='%H %s'
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      # The proofs of the pinned standard library, made like those of proof-cache.yml. No result of Fang is among them.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: rattle-proofs
-          run-id: 52426585879
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/proofs
-      - name: Unpack the proofs of the standard library
-        shell: bash
-        run: |
-          mkdir -p "$HOME/.cache/rattle-proofs"
-          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
-          rm -r "$RUNNER_TEMP/proofs"; du -sh "$HOME/.cache/rattle-proofs"
-      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Run the consumer servers on every CPU and on one
-        run: |
-          cd tests/consumer
-          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors --nocache_test_results)
-          tests=(//:standalone_server_test //:interruption_example_test //:routing_loopback_test //:compose_serving_test //:context_loopback_test //:app_loopback_test
-            //:large_body_example_test //:body_reader_example_test //:in_process_test //:upload_example_test //:sse_example_test //:rest_example_test //:request_log_example_test)
-          for repetition in 1 2; do bazel test "${options[@]}" --run_under='/usr/bin/taskset -c ${{ matrix.cpus }}' "${tests[@]}"; done
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:app_example //:app_concurrent_example //:body_budget_fixture //:sigterm_example
-          prefix='taskset -c ${{ matrix.cpus }}'
-          for repetition in 1 2; do
-            echo "== ${prefix:-every CPU}"
-            timeout 20s $prefix python3 -I check-app-example.py
-            timeout 60s $prefix python3 -I check-body-budget.py
-            timeout 60s $prefix python3 -I check-sigterm.py
-          done
   path:
     name: path (${{ matrix.name }})
     runs-on: ubuntu-24.04
@@ -117,7 +64,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: safe, revision: c3d63758021c58a2f26cb4456764216d6c544a54 }
+          - { name: first, revision: ff73a92a6ef04b4aa7dd415e97cdf209f347f65d }
+          - { name: both, revision: 2b7cc873ffdff2eea423d7276940ab975e194d27 }
+          - { name: whole, revision: 514d02634c48433ca6e1190b898c63df0ab9c02c }
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -213,102 +162,39 @@ jobs:
             ${{ runner.temp }}/hot-path/summary.md
           if-no-files-found: warn
           retention-days: 90
-  tcp:
-    needs: path
-    if: ${{ !cancelled() }}
-    name: tcp (${{ matrix.pair.name }}, ${{ matrix.sample }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    strategy:
-      fail-fast: false
-      matrix:
-        sample: [1, 2, 3, 4]
-        pair:
-          - { name: safe, old: fixed, new: safe, base: c9066952935c20082023247b5f5082a4c4625378, head: c3d63758021c58a2f26cb4456764216d6c544a54 }
-    env:
-      BASE: ${{ matrix.pair.base }}
-      CANDIDATE: ${{ matrix.pair.head }}
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Test the comparison of new connections
-        run: |
-          mkdir -p "$RUNNER_TEMP/controlled-output" "$RUNNER_TEMP/controlled-bin"
-          python3 -I -m unittest discover -s benchmarks -p 'test_new_tcp_controlled.py' 2>&1 | tail -4
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - run: bash benchmarks/client/build.sh "$RUNNER_TEMP/controlled-bin/client" 2>&1 | tail -5
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: bin-*
-          merge-multiple: true
-          path: ${{ runner.temp }}/bin
-      # The fix of #780 alone, built for run 52867798059.
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: bin-fixed
-          run-id: 52867798059
-          github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/bin
-      - name: Name the servers after their commits
-        run: |
-          cd "$RUNNER_TEMP/bin"; ls -l; sha256sum *
-          install -m 755 '${{ matrix.pair.old }}' "$RUNNER_TEMP/controlled-bin/$BASE"
-          install -m 755 '${{ matrix.pair.new }}' "$RUNNER_TEMP/controlled-bin/$CANDIDATE"
-          "$RUNNER_TEMP/controlled-bin/client" --version
-          # The comparison records the version of Bazel, and its network namespace cannot download Bazel.
-          (cd "$GITHUB_WORKSPACE" && bazel --version)
-      - name: Run the balanced samples in an isolated loopback namespace
-        run: |
-          set -o pipefail
-          init_ns=$(sudo readlink /proc/1/ns/cgroup); echo "$init_ns"
-          [[ "$init_ns" =~ ^cgroup:\[[1-9][0-9]*\]$ ]]
-          soft_limit=$(ulimit -Sn)
-          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
-          sudo ip netns add controlled
-          sudo ip -n controlled link set lo up
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" "FANG_CONTROLLED_INIT_CGROUP_NS=$init_ns" python3 -I benchmarks/controlled_tcp.py measure \
-              --base "$BASE" --head "$CANDIDATE" \
-              --bin-dir "$RUNNER_TEMP/controlled-bin" --output "$RUNNER_TEMP/controlled-output" \
-              2>&1 | tee "$RUNNER_TEMP/controlled-output/harness.log"
-      - name: Show the summary
-        if: ${{ always() }}
-        run: |
-          grep -m1 'model name' /proc/cpuinfo; uname -r
-          echo 'SUMMARY BEGIN'; cat "$RUNNER_TEMP/controlled-output/summary.md"; echo 'SUMMARY END'
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: ${{ always() }}
-        with:
-          name: tcp-${{ matrix.pair.name }}-${{ matrix.sample }}
-          path: ${{ runner.temp }}/controlled-output/
-          if-no-files-found: ignore
-  # New connections with one request each at given rates, with paired servers on the same runner.
   rate:
     needs: path
     if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
-    name: rate (${{ matrix.placement }}, ${{ matrix.sample }})
-    timeout-minutes: 120
+    name: rate (${{ matrix.placement }}, ${{ matrix.client }}, ${{ matrix.sample }})
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
-        placement: [single, split, shared]
+        placement: [single]
+        client: [spin, sleep]
         sample: [1, 2, 3, 4]
+        include:
+          - { placement: single, client: spin, sample: 5 }
+          - { placement: single, client: spin, sample: 6 }
+          - { placement: split, client: spin, sample: 1 }
+          - { placement: split, client: spin, sample: 2 }
+          - { placement: split, client: spin, sample: 3 }
+          - { placement: split, client: spin, sample: 4 }
+          - { placement: split, client: spin, sample: 5 }
+          - { placement: split, client: spin, sample: 6 }
+          - { placement: shared, client: sleep, sample: 1 }
+          - { placement: shared, client: sleep, sample: 2 }
+          - { placement: shared, client: sleep, sample: 3 }
+          - { placement: shared, client: sleep, sample: 4 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: bin-safe
+          pattern: bin-*
+          merge-multiple: true
           path: ${{ runner.temp }}/bin
       # The fix of #780 alone.
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -337,4 +223,4 @@ jobs:
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/newrate205.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.placement }} 6 ${{ matrix.sample }}
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/newrate206.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" ${{ matrix.placement }} 6 ${{ matrix.sample }} ${{ matrix.client }}
