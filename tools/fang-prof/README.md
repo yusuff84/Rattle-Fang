@@ -1,6 +1,6 @@
 # Optional Fang profiler
 
-This directory contains a standalone Linux process observer, an offline ELF layout inventory, and a separate Rattle application-stage library. None is required by Fang or linked into ordinary Fang builds. The toolkit does not change listener, worker, parser or allocator behavior.
+This directory contains a standalone Linux process observer, an offline ELF layout inventory, an offline report of executed work per request, and a separate Rattle application-stage library. None is required by Fang or linked into ordinary Fang builds. The toolkit does not change listener, worker, parser or allocator behavior.
 
 ## Observe an existing process
 
@@ -46,6 +46,76 @@ The diagnostic compares the independently parsed wide GNU readelf program, secti
 A `matched` receipt binds the SHA-256 of the descriptor-read bytes to the existing comparison's binary digest and checks the selected regular file identity before and after each readelf table and the bytes again afterward. It reports only the file digest, size, ELF type, bounded row and group counts and aggregate coverage; no raw table output, addresses, symbol or section names, code bytes or paths. The selected file is bounded to 64 MiB by the offline reader. Readelf output is capped at 16 MiB per table, with a five-second tool window and bounded cleanup, and the parser admits at most 256 program rows, 8,192 section rows and 65,536 combined symbol entries. This is a quiescent artifact comparison, not proof against concurrent modification, arbitrary ELF support, live mapping identity, RSS/PSS, resident code, sampled heat, stack, CPU cost, or proof correctness.
 
 A fresh actual matched receipt on the proof-enabled O3 Fang fixture and actual owned-process aggregate observations remain required under [#566](https://github.com/hvckfy/Rattle-Fang/issues/566). No new runtime dependency, live observer, workflow or benchmark gate is introduced.
+
+## Count executed work per request
+
+This optional mode shows which compiled functions one more HTTP/1 request runs, how many instructions they execute and how often they are called. It runs an owned server under Callgrind, a tool of Valgrind that emulates the processor, so it needs no hardware counters. It is not part of the observer and changes none of its defaults.
+
+Collect on Linux with Valgrind installed. The server must be a static Fang fixture that announces `READY` and its port, such as `//:profile_fixture` in this directory. Compile the [loader](../hot-path/loader.c) first, because the Rattle runtime does not accept the way Valgrind maps the main stack.
+
+```sh
+gcc -O1 -static -o loader tools/hot-path/loader.c
+python3 tools/fang-prof/callgrind_collect.py --server /path/to/profile_fixture --loader loader \
+  --path /fast --name fast --output fast-a
+python3 tools/fang-prof/callgrind_report.py report fast-a --output fast-a-report
+```
+
+`--request FILE` sends one complete HTTP/1.1 request from a file instead of a `GET`. The response needs a `Content-Length`. Every response must have the expected status and the same body.
+
+To compare two builds, collect both with the same options, then:
+
+```sh
+python3 tools/fang-prof/callgrind_report.py compare fast-a fast-b --output fast-comparison
+```
+
+### How the counts are made
+
+- **Difference.** The collector runs the server with 500 and with 2,500 requests, 100 on each connection, and repeats both five times. The report subtracts the two profiles of a repetition, so startup and shutdown do not count. Growth is an exact signed integer for the 2,000 additional requests. Only the Markdown summary divides and rounds.
+- **Source.** The [report](callgrind_report.py) reads the cost and call records of the original profiles, not the output of `callgrind_annotate`. The rows of all functions must add up to the total that Callgrind wrote, for every event, and that total must equal the counters that Valgrind printed in its log. A lost, repeated or changed row is an error. The `summary` line in the header of a profile is not used, because Callgrind 3.22 counts a few instructions there that neither its rows nor its log have.
+- **Repetitions.** The JSON report keeps the value of each repetition. The summary shows the median and, for totals, the smallest and largest value. With an even number of repetitions, the median is the lower of the two middle values.
+- **Periodic work.** `per_request` is true if, in every repetition, other functions call the function at least once in two additional requests, or it takes part in one such call. All other functions, such as a sweep that a timer starts, are in `other_function_instructions`. Emulation is slow, so they run more often per request than on a real processor. A periodic loop with many calls can still look regular. Compare the repetitions to find it.
+- **Code lines.** `code_lines` counts distinct 64-byte lines with an instruction that at least every second additional request executes. `observed_code_lines` counts the lines that any profile executed, including startup. Neither is a cache measurement.
+- **Image.** The collector copies the server, the loader and the request next to the profiles. The receipt `collection.json` has the SHA-256 digest of every file, and the report checks each one again. Every executed server address must be in an executable segment of that image. `symbol_range_groups` gives the group ordinals in the [ELF layout inventory](#inspect-an-offline-compiled-fixture) of the same file.
+
+### How to read the values
+
+| Value | Meaning |
+| --- | --- |
+| `events.counted` | Instructions, data accesses and branches that the program executed in the emulation. |
+| `events.modeled` | Misses of a simulated cache and branch predictor. They are not measurements of the runner. The collector fixes the cache at 32 KiB, 8-way for instructions and for data, and 32 MiB, 16-way for the last level, because Valgrind otherwise copies the host. |
+| `0` | A complete profile shows that the function executed nothing, or that the counts of both profiles are equal. |
+| `unavailable` | The value was not collected, with a reason. A server that does not run under Callgrind gives a report with this status and no counts. |
+| `observed` | In a comparison, whether any profile of that side has the function. A missing function counts as zero. The compiler can have inlined or renamed it. |
+| `ranges_overlap` | In a comparison, whether the repetitions of both sides cover common values. If they do, the change is not larger than the variation. If they do not, the change can still be chance, because a report compares thousands of ranges. |
+
+A comparison adds up the instances of a generic function, because their name hashes change with unrelated code. It refuses collections with different request counts, Valgrind versions, options, loaders or requests.
+
+### Limits
+
+- Callgrind runs one thread at a time and much slower than the processor. The counts say nothing about latency, throughput, waiting, lock contention, kernel work or resident memory. Equal counts do not prove equal CPU time. Use the [controlled comparison](../../docs/benchmarks.md#controlled-comparison) for that.
+- Inlined code counts for the function that contains it. A function that grows can have absorbed another one.
+- Definitions that share a name in one image are one row.
+- The reports contain compiled function names, but no addresses, paths, process identifiers or request text. Unusual names are replaced by a digest. The collection directory does contain the original profiles, logs, images and the request, so treat it as private if they are.
+- A profile is limited to 128 MiB, 20,000 functions and 200,000 pairs of caller and callee, and a report to 16 MiB. A collection has at most 100,000 requests per run and ten repetitions. The reader refuses other formats, multi-part dumps and collections with a missing or changed file.
+- The [ordinary request path check](../hot-path/README.md) has its own definitions and budget. Do not mix its values with these.
+
+The [hosted workflow](../../.github/workflows/fang-prof-callgrind.yml) builds the O3 fixture with proofs and without fallback, and reports `GET /fast` and `POST /buffer`. On a pull request it measures one image twice, which shows the variation without a change. A manual run compares two commits. The workflow has no budget. Its `executed-work` artifact keeps the original profiles, images and logs.
+
+### Measured example
+
+Both runs used hosted x86-64 Linux, Valgrind 3.22.0, five repetitions and one emulation at a time. The values are medians of instructions per request.
+
+| Measurement | `GET /fast` | `POST /buffer`, 16 KiB |
+| --- | ---: | ---: |
+| Same image, first collection | 9,267.47 | 26,913.87 |
+| Same image, second collection | 9,265.42 | 26,915.51 |
+| [`8cbb2219`](https://github.com/hvckfy/Rattle-Fang/commit/8cbb2219f9bf31dc2f22c349d9847dcb88eb9e75), functions that run for each request | 9,212.08 | 26,755.34 |
+| [`f4a8a45a`](https://github.com/hvckfy/Rattle-Fang/commit/f4a8a45a70974bd6ada4189917d6c2d03d83d159), functions that run for each request | 9,219.40 | 26,766.74 |
+
+- In the [run with one image](https://github.com/yusuff84/Rattle-Fang/actions/runs/53046281415), the ranges of all totals and of all counted events overlap. For `/fast`, 4 of 5,504 ranges do not, all for modeled misses of single functions. The four collections and their reports took 46 seconds after the build.
+- In the [run with two revisions](https://github.com/yusuff84/Rattle-Fang/actions/runs/53046275763), `Fields::accept` grew by 4 instructions for `/fast` and 7 for `/buffer`, and `read_head` by 3 and 5. Their ranges do not overlap. The total for `/fast` fell by 4.24 with overlapping ranges, because work outside the requests varies more than this change. Read the functions that run for each request before the total.
+
+These are counts of executed instructions, not a speed comparison of the two revisions.
 
 ## Optional perf and compiler fidelity
 
