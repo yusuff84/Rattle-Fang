@@ -1032,7 +1032,7 @@ impl<'a> Pool<'a> {
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
-                Next::Close => { lease.connection.served = served + 1; return self.release(lease); }
+                Next::Close => { lease.connection.served = served + 1; return self.end(lease); }
                 Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
                 Next::Upgrade(head, handler) => {
                     lease.connection.served = served + 1;
@@ -1471,6 +1471,18 @@ impl<'a> Pool<'a> {
         slot.turn != identity::EXHAUSTED
     }
 
+    /// Close a connection after its last response. The kernel may still hold that response, so that the end can share its
+    /// segment.
+    fn end(&self, mut lease: Lease) {
+        let connection = &mut lease.connection;
+        // This comes first, because the end would wake a worker that waits for reports.
+        if connection.registered { let _ = self.readiness.remove(connection.stream.as_raw_fd()); }
+        connection.registered = false;
+        // A close alone would drop a held response if more bytes have arrived.
+        let _ = connection.stream.shutdown(Shutdown::Write);
+        self.release(lease);
+    }
+
     /// End a connection without waiting for its peer.
     fn finish(&self, mut lease: Lease) {
         if lease.connection.deferred.is_some() { return self.release(lease); }
@@ -1478,7 +1490,9 @@ impl<'a> Pool<'a> {
             if !self.may_continue() { session.session.abort(&lease.connection.stream, &WebSocketError::Stopped); }
             return self.release(lease);
         }
-        if !self.lingers(&lease.connection) { return self.release(lease); }
+        if !self.lingers(&lease.connection) {
+            return if lease.connection.served == 0 { self.release(lease) } else { self.end(lease) };
+        }
         let Lease { index, turn, connection } = lease;
         let parted = part(connection);
         let reusable = self.retire(index, turn);
