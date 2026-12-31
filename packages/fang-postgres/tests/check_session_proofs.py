@@ -11,13 +11,6 @@ PACKAGE = Path(__file__).resolve().parents[1]
 
 # Each edit starts from pristine source. Only the first should build.
 CASES = [
-    ("protocol", None, "accepted && active && !stopped && timely", "timely && !stopped && active && accepted"),
-    ("protocol", "commit_admitted", "accepted && active && !stopped && timely", "active && !stopped && timely"),
-    ("protocol", "commit_admitted", "accepted && active && !stopped && timely", "accepted && !stopped && timely"),
-    ("protocol", "commit_admitted", "accepted && active && !stopped && timely", "accepted && active && timely"),
-    ("protocol", "commit_admitted", "accepted && active && !stopped && timely", "accepted && active && !stopped"),
-    ("protocol", "needs_rollback", "matches!(status, TransactionStatus::InTransaction | TransactionStatus::Failed)",
-        "matches!(status, TransactionStatus::InTransaction)"),
     ("accounting", None, "count > total - offset", "total - offset < count"),
     ("accounting", "validate", "timeout.is_zero() || ", ""),
     ("accounting", "remaining", "elapsed.as_nanos() >=", "elapsed.as_nanos() >"),

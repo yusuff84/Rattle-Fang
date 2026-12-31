@@ -1,3 +1,0 @@
-use fang::CompletionSender;
-
-pub fn body(sender: &mut CompletionSender, data: Vec<u8>) -> bool { sender.append(&data) }
