@@ -1051,7 +1051,7 @@ impl<'a> Pool<'a> {
     }
 
     /// End the reports about a connection. The kernel may be looking at its socket for a worker that waits for reports.
-    /// It would then close the socket only when that worker returns. Without the registration nobody else holds the socket.
+    /// It would then close the socket only when that worker returns. Without the registration nobody else holds it.
     fn unwatch(&self, connection: &mut Connection) {
         if mem::replace(&mut connection.registered, false) {
             let _ = self.readiness.remove(connection.stream.as_raw_fd());

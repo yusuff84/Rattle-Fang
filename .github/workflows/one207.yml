@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          git checkout --detach eaa2047c891efdc0547e8559d85c824a160fe65e
+          git checkout --detach c332042976aa89f49ba041616f82a73d7bb71978
           git log -1 --format='%H %s'; uname -r
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -74,7 +74,7 @@ jobs:
           persist-credentials: false
       - run: |
           cp .github/side/control207.py "$RUNNER_TEMP/control.py"
-          git checkout --detach eaa2047c891efdc0547e8559d85c824a160fe65e
+          git checkout --detach c332042976aa89f49ba041616f82a73d7bb71978
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -125,7 +125,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: together, revision: eaa2047c891efdc0547e8559d85c824a160fe65e }
+          - { name: together, revision: c332042976aa89f49ba041616f82a73d7bb71978 }
     env:
       REVISION: ${{ matrix.revision }}
     steps:
