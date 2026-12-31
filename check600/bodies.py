@@ -24,6 +24,7 @@ BLOCKS, THREADS, CONNECTIONS = 8, 2, 12
 def work(port, path, together, ends, heads):
     for _ in range(CONNECTIONS):
         with h.Client(port) as client:
+            client.sock.sendall(h.frame(h.WINDOW_UPDATE, 0, 0, (1 << 30).to_bytes(4, "big")))
             for first in range(0, 32, together):
                 left = {2 * (first + n) + 1: SIZES[path] for n in range(together)}
                 start = time.perf_counter_ns()
@@ -35,7 +36,6 @@ def work(port, path, together, ends, heads):
                         heads.append(now)
                     elif kind == h.DATA:
                         left[stream] -= len(payload)
-                        client.sock.sendall(h.frame(h.WINDOW_UPDATE, 0, 0, len(payload).to_bytes(4, "big")))
                     elif kind != h.WINDOW_UPDATE:
                         raise h.Failure(f"frame {kind}")
                     if kind != h.WINDOW_UPDATE and flags & h.END_STREAM:

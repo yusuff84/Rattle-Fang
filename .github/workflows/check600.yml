@@ -5,7 +5,7 @@ on:
 permissions:
   contents: read
 jobs:
-  calls:
+  build:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     defaults:
@@ -47,27 +47,45 @@ jobs:
             )
           done < check600/revisions.txt
           sha256sum "$RUNNER_TEMP"/bin/* | tee "$RUNNER_TEMP/out/sha256.txt"
-      - name: Install the tracers
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq strace bpftrace
-      - name: Count
-        run: |
-          set -o pipefail
-          python3 -I check600/calls.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" $(cut -d' ' -f1 check600/revisions.txt) | tee "$RUNNER_TEMP/out/calls.txt"
-      - name: Compare master and the change
-        run: |
-          set -o pipefail
-          base=$(awk '$1=="master"{print $2}' check600/revisions.txt); head=$(awk '$1=="joined"{print $2}' check600/revisions.txt)
-          mkdir -p "$RUNNER_TEMP/pair"
-          cp "$RUNNER_TEMP/bin/master-h2" "$RUNNER_TEMP/pair/$base"; cp "$RUNNER_TEMP/bin/joined-h2" "$RUNNER_TEMP/pair/$head"
-          python3 -I benchmarks/h2_pair.py measure --base "$base" --head "$head" --bin-dir "$RUNNER_TEMP/pair" --output "$RUNNER_TEMP/out/pair"
-          cat "$RUNNER_TEMP/out/pair/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -I check600/bodies.py "$RUNNER_TEMP/bin/master" "$RUNNER_TEMP/bin/joined" "$RUNNER_TEMP/out" | tee "$RUNNER_TEMP/out/bodies.txt"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        if: always()
-        with:
-          name: calls
-          path: ${{ runner.temp }}/out/
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: servers
           path: ${{ runner.temp }}/bin/
+  measure:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: servers
+          path: servers
+      - name: Measure
+        run: |
+          set -o pipefail
+          chmod +x servers/*; out="$RUNNER_TEMP/out"; mkdir -p "$out" pair; grep -m1 'model name' /proc/cpuinfo | tee "$out/cpu.txt"
+          python3 -I check600/tail.py servers/master-h2 servers/joined-h2 "$out" | tee "$out/tail.txt"
+          python3 -I check600/bodies.py servers/master servers/joined "$out" | tee "$out/bodies.txt"
+          if [[ ${{ matrix.machine }} == 1 ]]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq strace bpftrace
+            python3 -I check600/calls.py servers "$out" master joined > "$out/calls.txt"
+          else
+            base=$(awk '$1=="master"{print $2}' check600/revisions.txt); head=$(awk '$1=="joined"{print $2}' check600/revisions.txt)
+            cp servers/master-h2 "pair/$base"; cp servers/joined-h2 "pair/$head"
+            python3 -I benchmarks/h2_pair.py measure --base "$base" --head "$head" --bin-dir pair --output "$out/pair"
+          fi
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: results-${{ matrix.machine }}
+          path: ${{ runner.temp }}/out/

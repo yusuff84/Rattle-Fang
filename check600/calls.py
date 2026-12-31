@@ -30,9 +30,8 @@ def request(ids, path):
 
 
 def answers(client, ids, path):
-    """Read whole responses and give credit back, so that the window never limits. Returns the receive calls."""
+    """Read whole responses."""
     left = {stream: SIZES[path] for stream in ids}
-    done = 0
     while left:
         kind, flags, stream, payload = client.frame()
         if kind == h.WINDOW_UPDATE:
@@ -41,18 +40,16 @@ def answers(client, ids, path):
             raise h.Failure(f"frame {kind} on stream {stream}")
         if kind == h.DATA:
             left[stream] -= len(payload)
-            done += len(payload)
         if flags & h.END_STREAM:
             if left.pop(stream):
                 raise h.Failure("wrong length")
-    if done > 1000:
-        client.sock.sendall(h.frame(h.WINDOW_UPDATE, 0, 0, done.to_bytes(4, "big")))
 
 
 def drive(port, connections, streams, together, path):
     count = 0
     for _ in range(connections):
         with h.Client(port) as client:
+            client.sock.sendall(h.frame(h.WINDOW_UPDATE, 0, 0, (1 << 30).to_bytes(4, "big")))
             for first in range(0, streams, together):
                 ids = [2 * (first + n) + 1 for n in range(together)]
                 client.sock.sendall(request(ids, path))
