@@ -8,7 +8,11 @@ Rule for a candidate, fixed before its first run, on paired differences within o
 - wait1: CPU per request at least 10% lower, and lower on at least 7 of 8 runners.
 - wait20: CPU per request lower, and lower on at least 7 of 8 runners.
 - The median A/A difference of `same` against `fang` stays within 2% in every cell, or the run is not used.
-- none: CPU within the A/A range. P99, requests/s and peak RSS nowhere worse than the A/A range."""
+- none: CPU within the A/A range. P99, requests/s and peak RSS nowhere worse than the A/A range.
+
+Run 53037297311 rejected candidate 1376916e (wait1 -9.24%, wait20 lower on 6 of 8). Setting the shared timer for a wait
+that is already due raised its interrupt inside the call: 5.9 us per request at wait1. The next candidate asks epoll for one
+more report instead. The rule stays the same, on new samples only."""
 import collections, gzip, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
