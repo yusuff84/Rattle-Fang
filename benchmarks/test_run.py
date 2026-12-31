@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from run import (SERVER_TIMEOUT, SLOWEST_PERCENT_RULE, adaptive_cases, adaptive_summary, check_client_result, cpu_percent, latency_metrics, slowest_percent, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switches,
+from run import (SERVER_TIMEOUT, SLOWEST_PERCENT_RULE, adaptive_cases, adaptive_summary, check_client_result, cpu_percent, latency_metrics, slowest_percent, keratine_cases, backlog_cases, binary_identity, calibrate_send_q, check_descriptor_budget, connection_tracking, context_switch_delta, context_switches,
                  diagnostic_cases, fang_only_arms, fang_only_cases, latency_cases, latency_comparisons, listener_cases, listener_context, main, metadata,
                  observe_client, observed, pinned, placements, queue_row, rate_capacities, rate_cases, rate_metrics, rated_connections, request_phase,
                  MAX_READY_BYTES, await_port, run_matrix_cases, sample, shutdown_classification, tcp_snapshot,
@@ -284,6 +284,16 @@ def latency_row(arm, repetition, rps=1000.0, p99=1.0, status="passed", clients=1
             server_cpu_window=dict(delta_ticks=cpu_ticks, ticks_per_second=100),
             server_context_switches=dict(before=observed(500), after=observed(2500)),
             client_cpu=dict(seconds=0.25)))
+
+
+def write_thread(proc, thread, started, voluntary, involuntary):
+    """Write the two files of one thread of process 42. The name of a thread can contain spaces and parentheses."""
+    task = proc / "42/task" / str(thread)
+    task.mkdir(parents=True, exist_ok=True)
+    (task / "stat").write_text(f"{thread} (fang) worker) S {'0 ' * 18}{started} 0 0\n")
+    (task / "status").write_text(f"Name:\tfang\nvoluntary_ctxt_switches:\t{voluntary}\n"
+                                 f"nonvoluntary_ctxt_switches:\t{involuntary}\n")
+    return task
 
 
 class WaitingTests(unittest.TestCase):
@@ -613,14 +623,76 @@ class LatencyTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             proc = Path(temp)
             for thread, counts in ((42, (5, 7)), (43, (11, 0))):
-                task = proc / "42/task" / str(thread)
-                task.mkdir(parents=True)
-                (task / "status").write_text("Name:\tfang\nvoluntary_ctxt_switches:\t{}\n"
-                                             "nonvoluntary_ctxt_switches:\t{}\n".format(*counts))
-            self.assertEqual(context_switches(42, proc)["value"], 23)
+                task = write_thread(proc, thread, 900 + thread, *counts)
+            snapshot = context_switches(42, proc)
+            self.assertEqual((snapshot["value"], snapshot["status"]), (23, "measured"))
+            self.assertEqual(snapshot["threads"], [[42, 942, 5, 7], [43, 943, 11, 0]])
             self.assertIn("reason", context_switches(41, proc))
-            (task / "status").write_text("voluntary_ctxt_switches:\tunknown\n")
-            self.assertIn("reason", context_switches(42, proc))
+            for name, text in (("status", "voluntary_ctxt_switches:\tunknown\n"), ("status", "voluntary_ctxt_switches:\t1\n"),
+                               ("stat", "43 (fang) S 1\n"), ("stat", None)):
+                with self.subTest(name=name, text=text):
+                    write_thread(proc, 43, 943, 11, 0)
+                    if text is None:  # The thread ended after the listing.
+                        (task / name).unlink()
+                    else:
+                        (task / name).write_text(text)
+                    snapshot = context_switches(42, proc)
+                    self.assertEqual((snapshot["value"], snapshot["status"]), (None, "unavailable"))
+                    self.assertNotIn("threads", snapshot)
+
+    def test_context_switches_compare_only_the_same_threads(self):
+        first = [(42, 1, 5, 7), (43, 2, 100, 20)]
+        for name, last, delta, reason in (
+                ("stable", [(42, 1, 6, 7), (43, 2, 103, 22)], 6, None),
+                ("idle", first, 0, None),
+                # The totals are 132 and 25, which gave -107 switches.
+                ("ended", [(42, 1, 15, 10)], None, "0 started and 1 ended"),
+                ("started", [*first, (44, 3, 1, 0)], None, "1 started and 0 ended"),
+                ("reused ID", [(42, 1, 5, 7), (43, 9, 500, 20)], None, "1 started and 1 ended"),
+                # The total grows here.
+                ("rollback", [(42, 1, 50, 7), (43, 2, 99, 20)], None, "decreased")):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as temp:
+                snapshots = []
+                for side, threads in (("before", first), ("after", last)):
+                    for thread in threads:
+                        write_thread(Path(temp) / side, *thread)
+                    snapshots.append(context_switches(42, Path(temp) / side))
+                result = context_switch_delta(*snapshots)
+                self.assertEqual(result["value"], delta)
+                if reason:
+                    self.assertIn(reason, result["reason"])
+        for sides in ((unavailable("gone"), snapshots[0]), (snapshots[0], unavailable("gone"))):
+            result = context_switch_delta(*sides)
+            self.assertIsNone(result["value"])
+            self.assertIn("gone", result["reason"])
+
+    def test_a_changed_thread_roster_gives_no_switches_per_request(self):
+        for delta, expected in ((observed(3000), 3.0), (observed(0), 0.0), (unavailable("the server threads changed"), None)):
+            row = latency_row("fang", 1)
+            row["measurement"]["server_context_switches"]["delta"] = delta
+            with self.subTest(delta=delta):
+                self.assertEqual(latency_metrics(row)["server_switches_per_request"], expected)
+                base, fang = latency_comparisons([latency_row("base", 1), row], "base")
+                self.assertEqual(base["values"]["server_switches_per_request"]["median"], 2.0)  # Without a delta: the totals.
+                if expected is None:
+                    self.assertIsNone(fang["values"]["server_switches_per_request"])
+                    self.assertIsNone(fang["change_percent"]["server_switches_per_request"])
+
+    def test_a_phase_keeps_the_thread_snapshots_next_to_its_output(self):
+        snapshots = [dict(observed(12), monotonic_seconds=1.0, threads=[[42, 1, 5, 7]]),
+                     dict(observed(20), monotonic_seconds=2.0, threads=[[42, 1, 9, 11]])]
+        raw = dict(latency_ns=[1000] * 4, elapsed_ns=8000, errors=[], connections=1)
+        with tempfile.TemporaryDirectory() as temp, patch("run.tcp_snapshot", return_value={}), \
+                patch("run.context_switches", side_effect=snapshots):
+            client = Path(temp) / "client"
+            client.write_text(f"#!{sys.executable}\nprint({json.dumps(raw)!r})\n")
+            client.chmod(0o755)
+            result, _ = request_phase(str(client), 1, "plaintext", 1, 4, 4, Path(temp), "measurement", {},
+                                      diagnostic={"trace": False, "stagger_ms": 0})
+            saved = json.loads((Path(temp) / "measurement.context-switches.json").read_text())
+        self.assertEqual(saved, dict(before=snapshots[0], after=snapshots[1]))
+        self.assertEqual(result["server_context_switches"], dict(
+            before=dict(observed(12), monotonic_seconds=1.0), after=dict(observed(20), monotonic_seconds=2.0), delta=observed(8)))
 
     def test_a_cpu_difference_below_one_tick_is_unavailable_everywhere(self):
         for ticks, cost, share, shown in ((None, None, None, "n/a"), (0, None, None, "n/a"), (-1, None, None, "n/a"),
@@ -1150,7 +1222,7 @@ class RateTests(unittest.TestCase):
             raw = dict(rate_raw(count=8), errors=[], connections=rated_connections(2, 4, 4), **change)
             raw["dial_ns"][6] = 500  # The second worker reconnects once.
             with self.subTest(change=change, code=code), tempfile.TemporaryDirectory() as temp, \
-                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.tcp_snapshot"), patch("run.context_switches", return_value=unavailable("test")), \
                     patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
                 client = Path(temp) / "client"
                 client.write_text(f"#!{sys.executable}\nprint({json.dumps(json.dumps(raw))})\nraise SystemExit({code})\n")
@@ -1176,7 +1248,7 @@ class RateTests(unittest.TestCase):
             if value is ...:
                 del raw[name]
             with self.subTest(name=name, value=str(value)[:20]), tempfile.TemporaryDirectory() as temp, \
-                    patch("run.tcp_snapshot"), patch("run.context_switches"), \
+                    patch("run.tcp_snapshot"), patch("run.context_switches", return_value=unavailable("test")), \
                     patch("run.pinned", side_effect=lambda command, env, cpus: (command, env)):
                 client = Path(temp) / "client"
                 client.write_text(f"#!{sys.executable}\nprint({json.dumps(raw)!r})\n")

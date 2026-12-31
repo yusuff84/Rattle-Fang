@@ -108,15 +108,43 @@ def cpu_percent(before, after):
 
 
 def context_switches(pid, proc=Path("/proc")):
-    """Count the voluntary and involuntary context switches of all threads of a server."""
-    counts = []
+    """Snapshot the context switches of all threads of a server: their total, and one row for each thread.
+
+    A thread is its ID and its start time, because the kernel can give the ID of an ended thread to a new one.
+    """
+    threads = []
     try:
-        for status in (proc / str(pid) / "task").glob("*/status"):
-            counts += [int(line.split()[1]) for line in status.read_text().splitlines()
-                       if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:"))]
-    except (OSError, ValueError, IndexError) as error:
-        return unavailable(f"server context switches were not readable: {error}")
-    return observed(sum(counts)) if counts else unavailable("server threads were not readable")
+        for task in (proc / str(pid) / "task").iterdir():
+            started = int((task / "stat").read_text().rsplit(")", 1)[1].split()[19])
+            counts = dict(line.split(":", 1) for line in (task / "status").read_text().splitlines()
+                          if line.startswith(("voluntary_ctxt_switches:", "nonvoluntary_ctxt_switches:")))
+            threads.append([int(task.name), started, int(counts["voluntary_ctxt_switches"]),
+                            int(counts["nonvoluntary_ctxt_switches"])])
+    except (OSError, ValueError, IndexError, KeyError) as error:
+        return unavailable(f"server context switches were not readable: {error!r}")
+    if not threads:
+        return unavailable("server threads were not readable")
+    return dict(observed(sum(voluntary + involuntary for *_, voluntary, involuntary in threads)),
+                monotonic_seconds=time.monotonic(), threads=sorted(threads))
+
+
+def context_switch_delta(before, after):
+    """Return the switches between two snapshots, or the reason why they do not compare.
+
+    The counts of a thread disappear with it, so a total over other threads can be too low or even negative.
+    """
+    for side, snapshot in (("before", before), ("after", after)):
+        if snapshot["value"] is None:
+            return unavailable(f"{side} the load: {snapshot['reason']}")
+    first, last = ({(thread, started): counts for thread, started, *counts in snapshot["threads"]}
+                   for snapshot in (before, after))
+    if first.keys() != last.keys():
+        return unavailable(f"the server threads changed: {len(last.keys() - first.keys())} started and "
+                           f"{len(first.keys() - last.keys())} ended")
+    differences = [new - old for thread in first for old, new in zip(first[thread], last[thread], strict=True)]
+    if min(differences) < 0:
+        return unavailable("a context switch counter decreased")
+    return observed(sum(differences))
 
 
 def children_cpu_seconds():
@@ -726,6 +754,8 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
     if diagnostic:
         switches_after, client_cpu_after = context_switches(pid), children_cpu_seconds()
         tcp_after = listener["tcp_after"] if listener is not None else tcp_snapshot()
+        switches = dict(before=switches_before, after=switches_after)
+        (logs / f"{phase}.context-switches.json").write_text(json.dumps(switches) + "\n")
     raw = json.loads(stdout.read_text())
     if validate_control:
         check_open_phase_result(raw, None)
@@ -806,7 +836,11 @@ def request_phase(client, port, workload, clients, per_client, batch, logs, phas
                 "delta_ticks": after[0] - before[0] if before and after else None,
                 "ticks_per_second": os.sysconf("SC_CLK_TCK"),
             },
-            server_context_switches={"before": switches_before, "after": switches_after},
+            server_context_switches=dict(
+                # The rows of the threads are in the file next to the client output.
+                {side: {name: value for name, value in snapshot.items() if name != "threads"}
+                 for side, snapshot in switches.items()},
+                delta=context_switch_delta(switches_before, switches_after)),
             client_cpu={"scope": "client process and any ss observers",
                         "seconds": client_cpu_after - client_cpu_before},
             tcp={"scope": "runner network namespace, not per listener", "before": tcp_before, "after": tcp_after},
@@ -1599,7 +1633,12 @@ def fang_only_cases(matrix, arms):
 def latency_metrics(row):
     measurement = row["measurement"]
     requests = measurement["successes"]
-    before, after = (measurement["server_context_switches"][side]["value"] for side in ("before", "after"))
+    switches = measurement["server_context_switches"]
+    if "delta" in switches:
+        switched = switches["delta"]["value"]
+    else:  # Older results have only the totals. A replay must give their recorded value again.
+        before, after = (switches[side]["value"] for side in ("before", "after"))
+        switched = None if before is None or after is None else after - before
     rss = row["server_peak_rss_bytes"]["value"]
     client_seconds = measured_usage(measurement["client_cpu"]["seconds"])
     result = dict(
@@ -1607,7 +1646,7 @@ def latency_metrics(row):
         **{f"{name}_ms": measurement["latency_ms"][name] for name in ("p50", "p95", "p99")},
         server_cpu_us_per_request=server_cpu_us_per_request(measurement),
         client_cpu_us_per_request=None if client_seconds is None else 1e6 * client_seconds / requests,
-        server_switches_per_request=None if before is None or after is None else (after - before) / requests,
+        server_switches_per_request=None if switched is None else switched / requests,
         server_peak_rss_mib=None if rss is None else rss / 2**20,
     )
     if row.get("diagnostic", {}).get("fang_only"):

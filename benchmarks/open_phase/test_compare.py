@@ -153,7 +153,7 @@ class TestHarness(unittest.TestCase):
             listener = dict(identity=run.observed(dict(send_q=4096)),
                             sysctls={"net/core/somaxconn": run.observed(4096)})
             for name, value in dict(await_port=4321, listener_context=listener, tcp_snapshot={},
-                                    context_switches=run.observed(12), peak_rss=run.observed(2048),
+                                    context_switches=dict(run.observed(12), threads=[[7, 1, 12, 0]]), peak_rss=run.observed(2048),
                                     process_memory={}, children_cpu_seconds=1).items():
                 stack.enter_context(patch.object(run, name, return_value=value))
             stack.enter_context(patch.object(run, "cpu_snapshot", side_effect=[(10, 1), (12, 2)]))
