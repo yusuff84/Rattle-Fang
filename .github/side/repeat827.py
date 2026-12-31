@@ -2,8 +2,9 @@
 
 Every server has a byte-identical copy in every cell. In a repetition the servers of a cell run next to each other, in a balanced order.
 The client and the checks are those of benchmarks/run.py and benchmarks/apart.py.
-Arguments: directory with the binaries, output directory, part (one, two or four), repetitions, number of this runner, and `smoke` for a short trial."""
-import collections, json, os, shutil, socket, statistics, subprocess, sys, threading, time
+Arguments: directory with the binaries, output directory, part (one, two or four), number of this runner, the groups of cells unless all
+of them run, and `smoke` for a short trial."""
+import collections, hashlib, json, os, shutil, socket, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -16,8 +17,15 @@ CALIBRATED = ("release", "axum")  # The slower of the two sets the rates of a ce
 CALIBRATIONS = 4
 Cell = collections.namedtuple("Cell", "group clients share mode polls side")
 KEEP, NEW = "keep-alive", "new-tcp"
-# The handler of another path waits. Seconds between two requests, clients that ask for it, and milliseconds.
-SLOW = {"rare-1": (0.3, 1, 1), "rare-20": (1.1, 1, 20), "steady-100": (0, 16, 100)}
+# Slow work beside the measured requests: seconds between two of its requests, clients that send them, their path, and the options of the server.
+SLOW = {
+    "rare-1": (0.3, 1, "/json", ("--wait-ms=1", "--mixed")),  # A handler of another path sleeps for 1 ms.
+    "steady-100": (0, 16, "/json", ("--wait-ms=100", "--mixed")),  # 16 requests at a time sleep for 100 ms each.
+    "own-1": (None, 0, None, ("--spin-us=1000", "--spin-every=10000", "--sleep")),  # One in 10,000 of the measured requests sleeps for 1 ms.
+    "large": (0.01, 1, "/large", ("--large",)),  # 100 responses of 256 KiB per second.
+}
+REPETITIONS = {50: 6, 65: 8, 80: 12}  # P99 varies more at high load.
+SLOW_REPETITIONS = 8
 
 
 def cells(part):
@@ -59,7 +67,7 @@ class Side:
         if self.kind == "neighbor":
             self.running = [subprocess.Popen(["taskset", "-c", str(cpu), "sh", "-c", "while :; do :; done"]) for cpu in self.places["server"]]
         elif self.kind:
-            pause, clients, _ = SLOW[self.kind]
+            pause, clients = SLOW[self.kind][:2]
             self.ended, self.counts = threading.Event(), [0] * clients
             self.running = [threading.Thread(target=self.ask, args=(number, pause)) for number in range(clients)]
             for thread in self.running:
@@ -71,7 +79,7 @@ class Side:
         os.sched_setaffinity(0, self.places["client"])  # Only this thread.
         while not self.ended.wait(pause) if pause else not self.ended.is_set():
             with socket.create_connection(("127.0.0.1", self.port), timeout=10) as wire:
-                wire.sendall(b"GET /json HTTP/1.0\r\n\r\n")
+                wire.sendall(f"GET {SLOW[self.kind][2]} HTTP/1.0\r\n\r\n".encode())
                 answer = b""
                 while part := wire.recv(4096):
                     answer += part
@@ -123,7 +131,7 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env):
     shutil.copyfile(binaries[f"slow-{arm}" if cell.group == "slow" else arm], fresh)
     fresh.chmod(0o755)
     if cell.group == "slow":
-        diagnostic = dict(diagnostic, server_options=[f"--wait-ms={SLOW[cell.side][2]}", "--mixed"])
+        diagnostic = dict(diagnostic, server_options=list(SLOW[cell.side][3]))
     side = Side(cell.side, diagnostic["cpus"])
     started = time.monotonic()
     try:
@@ -161,7 +169,8 @@ def options(part, cell, places, variant, smoke, **rest):
 
 
 def main():
-    bin_dir, output, part, repetitions, runner, smoke = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3], int(sys.argv[4]), int(sys.argv[5]), "smoke" in sys.argv[6:]
+    bin_dir, output, part, runner, smoke = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3], int(sys.argv[4]), "smoke" in sys.argv[5:]
+    groups = [name for name in sys.argv[5:] if name != "smoke"]
     output.mkdir(parents=True, exist_ok=True)
     run.await_port, run.cpu_snapshot = await_port, cpu_snapshot
     names = SERVERS[part]
@@ -169,9 +178,9 @@ def main():
     binaries.update({f"slow-{arm}": bin_dir / f"slow-{name}" for name in names if name != "axum" for arm in (name, f"{name}-copy")}, client=bin_dir / "client")
     cpus, env = sorted(os.sched_getaffinity(0)), dict(os.environ)
     places = run.placements(cpus) if part == "four" else apart.placements(cpus)
-    print(json.dumps(dict(kind="places", part=part, runner=runner, places=places["shared"] if part == "four" else places[1 if part == "one" else 2],
-                          binaries={name: value["sha256"] for name, value in run.binary_identity(binaries).items()})), flush=True)
-    plan, failed, capacity = cells(part), 0, {}
+    print(json.dumps(dict(kind="places", part=part, runner=runner, kernel=os.uname().release, places=places["shared"] if part == "four" else places[1 if part == "one" else 2],
+                          binaries={name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in binaries.items()})), flush=True)
+    plan, failed, capacity = [cell for cell in cells(part) if not groups or cell.group in groups], 0, {}
     # A rate belongs to the clients, the mode, how the client waits, and the neighbor. Slow handlers use the rate of the same cell without them.
     kinds = list(dict.fromkeys((cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None) for cell in plan))
     for repetition in range(1, (1 if smoke else CALIBRATIONS) + 1):
@@ -184,13 +193,15 @@ def main():
                 if row["status"] == "passed" and row["server"] in CALIBRATED:
                     capacity.setdefault(kind, {}).setdefault(row["server"], []).append(row["rps"])
     rates = {kind: min(statistics.median(values) for values in found.values()) for kind, found in capacity.items()}
-    for repetition in range(1, repetitions + 1):
-        for number, cell in enumerate(plan):
-            rate = int(rates[cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None] * cell.share / 100)
-            for arm in balanced(servers(part, cell), runner * repetitions + repetition + number):
-                row = take(arm, cell, repetition, options(part, cell, places, f"rate-{cell.group}-{cell.side}-{cell.share}", smoke, offered_share=cell.share, rate=rate), binaries, output, env)
-                failed += row["status"] != "passed"
-                print(json.dumps(dict(kind="sample", **row)), flush=True)
+    # The repetitions of a cell are spread evenly over the time of the job.
+    counts = [1 if smoke else SLOW_REPETITIONS if cell.group == "slow" else REPETITIONS[cell.share] for cell in plan]
+    for _, number, repetition in sorted(((2 * repetition - 1) / count, number, repetition) for number, count in enumerate(counts) for repetition in range(1, count + 1)):
+        cell = plan[number]
+        rate = int(rates[cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None] * cell.share / 100)
+        for arm in balanced(servers(part, cell), runner * counts[number] + repetition + number):
+            row = take(arm, cell, repetition, options(part, cell, places, f"rate-{cell.group}-{cell.side}-{cell.share}", smoke, offered_share=cell.share, rate=rate), binaries, output, env)
+            failed += row["status"] != "passed"
+            print(json.dumps(dict(kind="sample", **row)), flush=True)
     print(json.dumps(dict(kind="end", failed=failed)), flush=True)
     return 1 if failed else 0
 
