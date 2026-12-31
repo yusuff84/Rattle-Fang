@@ -19,6 +19,9 @@ const MAX_WAIT_SECONDS: u64 = 60;
 const CLOCK_MONOTONIC: u32 = 1;
 const CLOSE_ON_EXEC: u32 = 0x80000;
 const NONBLOCKING: u32 = 0x800;
+/// The shared timer is not set for less than this, so waits that end close together share
+/// one interrupt. Linux allows itself the same delay for an ordinary timed sleep.
+const SHORTEST_TIMER: Duration = Duration::from_micros(50);
 
 pub(super) type Resume = Box<dyn FnOnce() -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static>;
 pub(super) type ReadResume = Box<dyn FnOnce(TcpStream) -> Result<Vec<u8>, ApplicationError> + Send + Sync + 'static>;
@@ -103,7 +106,8 @@ impl WaitTimer {
     /// Take the token of the earliest due wait and set the timer for the one after it.
     /// True means that this one is due too. The timer then stays as it is, because setting
     /// it would interrupt this CPU at once, and the caller asks for one more report.
-    /// The timer has either run out by then or is about to: it is never set for later than the first wait.
+    /// The timer has either run out by then or is about to: it is never set for later than
+    /// `SHORTEST_TIMER` after the first wait.
     pub(super) fn take(&self) -> io::Result<(Option<u64>, bool)> {
         let mut queue = self.queue.lock().unwrap();
         let now = Instant::try_now()?;
@@ -116,9 +120,8 @@ impl WaitTimer {
     }
 
     fn arm(&self, at: Instant, now: Instant) -> io::Result<()> {
-        // Zero would switch the timer off, and a wait that is already due has to report too.
         let left = at.checked_duration_since(now).unwrap_or(Duration::ZERO);
-        arm_timer(&self.descriptor, left.max(Duration::from_nanos(1)))
+        arm_timer(&self.descriptor, left.max(SHORTEST_TIMER))
     }
 }
 
@@ -251,7 +254,6 @@ impl Active {
     }
 }
 
-#[cfg(test)]
 #[test]
 fn the_wait_queue_matches_a_plain_list_after_any_removal() {
     const SLOTS: usize = 13;
