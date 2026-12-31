@@ -147,14 +147,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        place: [1, 2, 3, 4]
+        place: [1, 2, 3, 4, 5, 6, 7, 8]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - id: host
         run: |
           lscpu | grep 'Model name'
-          if lscpu | grep -q EPYC; then echo amd=true >> "$GITHUB_OUTPUT"; else echo "Not an AMD host, nothing to do"; fi
+          if lscpu | grep -q 'EPYC 9V74'; then echo amd=true >> "$GITHUB_OUTPUT"; else echo "Not an EPYC 9V74 host, nothing to do"; fi
       - if: ${{ steps.host.outputs.amd }}
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with: {persist-credentials: false}
