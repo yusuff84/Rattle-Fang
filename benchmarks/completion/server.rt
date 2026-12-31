@@ -15,9 +15,10 @@ const JSON: &[u8] = b"{\"message\":\"Hello, World!\"}";
 const EXTRA: usize = 1024;
 const DELAY_MS: u64 = 20;
 
+/// Without a sender the thread wakes at the same time and publishes nothing.
 struct Job {
     due: Instant,
-    sender: CompletionSender,
+    sender: Option<CompletionSender>,
 }
 
 struct Jobs {
@@ -52,7 +53,7 @@ impl Coordinator {
     }
 
     // Every job has the same delay, so the order of arrival is the order of the due times.
-    fn submit(&self, sender: CompletionSender) -> Result<(), ApplicationError> {
+    fn submit(&self, sender: Option<CompletionSender>) -> Result<(), ApplicationError> {
         let mut jobs = self.jobs.lock().map_err(|_| ApplicationError::Internal)?;
         if jobs.closed || jobs.queue.len() >= EXTRA - 1 {
             self.failed.store(true, Ordering::Release);
@@ -87,7 +88,8 @@ impl Coordinator {
     fn serve(&self) {
         while let Some(job) = self.next() {
             thread::sleep(job.due.saturating_duration_since(Instant::now()));
-            if publish(job.sender).is_err() { self.failed.store(true, Ordering::Release); }
+            let Some(sender) = job.sender else { continue; };
+            if publish(sender).is_err() { self.failed.store(true, Ordering::Release); }
         }
     }
 }
@@ -99,24 +101,26 @@ fn main() -> io::Result<()> {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     // The first word names the listener, the second one the route.
-    let (completions, timer, owned, waits) = if route == b"plain-ordinary" { (false, false, false, false) }
+    let (completions, owned, timer, coordinated) = if route == b"plain-ordinary" { (false, false, false, false) }
         else if route == b"completion-ordinary" { (true, false, false, false) }
-        else if route == b"completion-ready" { (true, false, true, false) }
-        else if route == b"plain-timer" { (false, true, false, true) }
-        else if route == b"completion-timer" { (true, true, false, true) }
-        else if route == b"completion-owned" { (true, false, true, true) }
+        else if route == b"completion-ready" { (true, true, false, false) }
+        else if route == b"plain-timer" { (false, false, true, false) }
+        // The timer answers, and the application thread still wakes for each request.
+        else if route == b"plain-timer-thread" { (false, false, true, true) }
+        else if route == b"completion-owned" { (true, true, false, true) }
         else { return Err(io::ErrorKind::InvalidInput.into()); };
     let coordinator = Arc::new(Coordinator::new());
     let mut builder = RouterBuilder::new(&[]);
     builder.add_pattern_with_context(b"GET", b"/plaintext", |_, _| Response::text("Hello, World!"), &[]).unwrap();
+    let submitted = coordinator.clone();
     if owned {
-        let submitted = coordinator.clone();
         builder.add_pattern_with_completion(b"GET", b"/json", JSON.len(), move |_, _, sender| {
-            if waits { submitted.submit(sender) } else { publish(sender) }
+            if coordinated { submitted.submit(Some(sender)) } else { publish(sender) }
         }, &[]).unwrap();
     } else {
         builder.add_pattern_with_context(b"GET", b"/json", move |_, _| {
             if !timer { return Response::json(Status::Ok, JSON.to_vec()).map_err(|_| ApplicationError::Internal); }
+            if coordinated { submitted.submit(None)?; }
             let mut response = Response::defer_after(Duration::from_millis(DELAY_MS), || Ok(JSON.to_vec()))?;
             response.content_type(b"application/json").map_err(|_| ApplicationError::Internal)?;
             Ok(response)
@@ -129,7 +133,7 @@ fn main() -> io::Result<()> {
     let limits = ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO };
     thread::scope(|scope| -> io::Result<()> {
         // measure.py finds the coordinator by its place: it is the first thread after the main one.
-        let worker = if owned && waits { Some(scope.spawn(|| coordinator.serve())) } else { None };
+        let worker = if coordinated { Some(scope.spawn(|| coordinator.serve())) } else { None };
         let control = scope.spawn(|| {
             let result = io::stdin().read(&mut [0u8; 1]);
             stop.store(true, Ordering::Release);

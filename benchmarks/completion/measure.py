@@ -21,20 +21,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import run
 
 
+COORDINATED = ("plain-timer-thread", "completion-owned")
 CLIENTS, BATCH = 128, 16
 SECONDS = 16
 WARMUP_PER_CLIENT = 8
 COPIES = 2
 # Cell: requests per second, then the routes. The first route is the reference of the others.
 CELLS = {
-    "wait-20ms-1k": (1000, ("plain-timer", "completion-owned")),
-    "wait-20ms-4k": (4000, ("plain-timer", "completion-owned")),
+    "wait-20ms-1k": (1000, ("plain-timer", "plain-timer-thread", "completion-owned")),
+    "wait-20ms-4k": (4000, ("plain-timer", "plain-timer-thread", "completion-owned")),
     "no-wait-1k": (1000, ("plain-ordinary", "completion-ordinary", "completion-ready")),
 }
 ROLES = ("main", "coordinator", "control", "workers")
 WORKERS = 64
 METRICS = ("cpu_us", "main_us", "coordinator_us", "control_us", "workers_us", "switches",
-           "machine_us", "fast_p50_ms", "fast_p99_ms", "json_p50_ms", "json_p99_ms", "peak_rss_kib")
+           "peak_rss_kib", "fast_p50_ms", "fast_p99_ms", "json_p50_ms", "json_p99_ms")
+LATENCIES = METRICS[-4:]
 # The copies of one executable must agree: the interval contains zero and is at most this wide on each side.
 COPY_HALF_WIDTH = 3.0
 # Two-sided 95% quantiles of Student's t, from one degree of freedom on.
@@ -77,7 +79,7 @@ def role_of(index, coordinated):
 
 def threads(pid, route):
     """The CPU time and the context switches of each role. Thread numbers grow in the order of creation."""
-    coordinated = route == "completion-owned"
+    coordinated = route in COORDINATED
     tasks = sorted(int(path.name) for path in Path(f"/proc/{pid}/task").iterdir())
     if len(tasks) != 2 + coordinated + WORKERS:
         raise ValueError(f"unexpected number of threads: {len(tasks)}")
@@ -89,17 +91,6 @@ def threads(pid, route):
         role["switches"] += sum(int(line.split()[1]) for line in (base / "status").read_text().splitlines()
                                 if "voluntary_ctxt_switches" in line)
     return tasks, result
-
-
-def machine_busy_ns(cpus):
-    """Time in which the server CPUs were not idle, with interrupts, which belong to no thread."""
-    total = 0
-    for line in Path("/proc/stat").read_text().splitlines():
-        fields = line.split()
-        if fields[0] in {f"cpu{cpu}" for cpu in cpus}:
-            user, nice, system, _, _, irq, softirq = map(int, fields[1:8])
-            total += user + nice + system + irq + softirq
-    return total * 10**9 // os.sysconf("SC_CLK_TCK")
 
 
 def tcp_counters():
@@ -126,8 +117,7 @@ def memory(pid):
                 kind = "executable"
         elif fields[0] == "Rss:":
             kinds[kind] += int(fields[1])
-    return {"rss_kib": kinds, "thread_stacks_kib": (stacks.get("rss_bytes") or 0) // 1024,
-            "stack_coverage": stacks.get("coverage")}
+    return {"rss_kib": kinds, "thread_stacks": stacks}
 
 
 def percentile(values, percent):
@@ -186,9 +176,7 @@ def sample(binary, client, cpus, route, rate, seconds=SECONDS):
         warm(client, client_cpus, server.port)
         tcp = tcp_counters()
         tasks, before = threads(pid, route)
-        busy, switched = machine_busy_ns(server_cpus), time.monotonic()
         raw = request(client_command(client, client_cpus, server.port, CLIENTS, per_client, BATCH, rate))
-        busy, elapsed = machine_busy_ns(server_cpus) - busy, time.monotonic() - switched
         same, after = threads(pid, route)
         load = run.rate_metrics(raw, rate, len(client_cpus))
         lost = {name: value - tcp[name] for name, value in tcp_counters().items()}
@@ -199,11 +187,13 @@ def sample(binary, client, cpus, route, rate, seconds=SECONDS):
     result = {
         "cpu_us": sum(spent.values()), **{f"{role}_us": value for role, value in spent.items()},
         "switches": sum(after[role]["switches"] - before[role]["switches"] for role in ROLES) / count,
-        "machine_us": busy / 1e3 / count, "peak_rss_kib": peak // 1024,
+        "peak_rss_kib": peak // 1024,
         **{f"{name}_p{percent}_ms": percentile(raw[field], percent)
            for name, field in (("fast", "fast_latency_ns"), ("json", "wait_latency_ns")) for percent in (50, 99)},
     }
-    refused = list(load["client_limits"])
+    # Late sends distort the latency, but not the CPU time of the server.
+    late = "late-sends" in load["client_limits"]
+    refused = [limit for limit in load["client_limits"] if limit != "late-sends"]
     if not load["rate_met"]:
         refused.append("rate")
     if any(lost.values()):
@@ -214,7 +204,7 @@ def sample(binary, client, cpus, route, rate, seconds=SECONDS):
         early = sum(waits[i * per_client + j] < 19_000_000 for i in range(CLIENTS) for j in range(per_client) if (i + j) % 2)
         if early:
             refused.append(f"{early} early answers")
-    return {"metrics": result, "refused": refused, "seconds": elapsed, "client_cpu_share": load["client_cpu_share"],
+    return {"metrics": result, "refused": refused, "late": late, "client_cpu_share": load["client_cpu_share"],
             "late_p99_ms": load["late_p99_ms"]}
 
 
@@ -261,7 +251,7 @@ def interval(values):
             "half": STUDENT[len(values) - 2] * statistics.stdev(values) / math.sqrt(len(values))}
 
 
-def compare(rows, repetitions, routes_of=None):
+def compare(rows, repetitions):
     """Paired differences per request, and the change in percent. A refused sample refuses its cell."""
     report = {}
     for name, (_, routes) in CELLS.items():
@@ -269,7 +259,7 @@ def compare(rows, repetitions, routes_of=None):
         bad = [f"{key}: {row.get('error') or row['refused']}" for key, row in found.items() if row.get("error") or row["refused"]]
         if len(found) != repetitions * COPIES * len(routes):
             bad.append("missing samples")
-        cell = {"refused": bad, "medians": {}, "copies": {}, "differences": {}}
+        cell = {"refused": bad, "latency_refused": sum(row.get("late", True) for row in found.values()), "medians": {}, "copies": {}, "differences": {}}
         report[name] = cell
         usable = [key for key in found if not found[key].get("error")]
         for route in routes:
@@ -280,13 +270,14 @@ def compare(rows, repetitions, routes_of=None):
             continue
         value = lambda repetition, route, copy, metric: found[repetition, route, copy]["metrics"][metric]
         mean = lambda repetition, route, metric: statistics.mean(value(repetition, route, copy, metric) for copy in range(COPIES))
+        metrics = [metric for metric in METRICS if metric not in LATENCIES or not cell["latency_refused"]]
         for route in routes:
             cell["copies"][route] = {metric: interval([
                 100 * (value(r, route, 1, metric) / value(r, route, 0, metric) - 1) for r in range(repetitions)])
-                for metric in ("cpu_us", "peak_rss_kib", "json_p99_ms", "fast_p99_ms")}
-        for route in routes[1:]:
-            pairs = {metric: [(mean(r, route, metric), mean(r, routes[0], metric)) for r in range(repetitions)] for metric in METRICS}
-            cell["differences"][route] = {metric: {
+                for metric in metrics if metric in ("cpu_us", "workers_us", "peak_rss_kib", *LATENCIES)}
+        for route, reference in [(route, routes[0]) for route in routes[1:]] + [(routes[2], routes[1])]:
+            pairs = {metric: [(mean(r, route, metric), mean(r, reference, metric)) for r in range(repetitions)] for metric in metrics}
+            cell["differences"][f"{route} against {reference}"] = {metric: {
                 "absolute": interval([a - b for a, b in values]),
                 "percent": interval([100 * (a / b - 1) for a, b in values]) if all(b for _, b in values) else None,
             } for metric, values in pairs.items()}
@@ -304,13 +295,13 @@ def show(entry, digits=3):
 def text(report):
     lines = []
     for name, cell in report["cells"].items():
-        lines += [f"\n## {name}", f"refused: {cell['refused'] or 'none'}; copies agree: {cell.get('copies_agree')}"]
+        lines += [f"\n## {name}", f"refused: {cell['refused'] or 'none'}; samples with late sends: {cell['latency_refused']}; copies agree: {cell.get('copies_agree')}"]
         lines += ["", "| Metric | " + " | ".join(cell["medians"]) + " |", "|---|" + "---:|" * len(cell["medians"])]
         lines += [f"| {metric} | " + " | ".join(f"{m[metric]:.3f}" for m in cell["medians"].values()) + " |" for metric in METRICS]
         for route, copies in cell["copies"].items():
             lines.append(f"A/A {route}: " + ", ".join(f"{metric} {show(entry, 2)}%" for metric, entry in copies.items()))
         for route, metrics in cell["differences"].items():
-            lines += ["", f"{route} against {CELLS[name][1][0]}:"]
+            lines += ["", f"{route}:"]
             lines += [f"  {metric}: {show(both['absolute'])} ({show(both['percent'], 2)}%)" for metric, both in metrics.items()]
     for title in ("calls", "memory"):
         lines += [f"\n## {title}"] + [f"{key}: {json.dumps(value)}" for key, value in report[title].items()]
