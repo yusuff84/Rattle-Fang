@@ -94,6 +94,7 @@ NATIVE_NAMES = (
     "fang::buffered_transport_tests::chunked_fills_preserve_the_body_and_following_request_at_the_limit",
     "fang::buffered_transport_tests::chunked_reservation_stops_before_the_first_unfunded_byte",
     "fang::buffered_transport_tests::fixed_stream_counts_payload_across_fragmented_writes",
+    "fang::buffered_transport_tests::long_chunks_are_read_into_the_reserved_body",
     "fang::buffered_transport_tests::repeated_transport_does_not_dispatch_after_stop",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_empty_request_values",
     "fang::buffered_transport_tests::repeated_transport_gives_each_exchange_its_own_deadline",

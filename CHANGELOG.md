@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Changed
+
+- A buffered [chunked request body](docs/DESIGN.md#chunked-request-bodies) needs fewer system calls when its chunks are long: the server reads the rest of a chunk directly into the body, not in steps of 1,024 bytes. Limits, the body budget and the read budget stay the same. See [#801](https://github.com/hvckfy/Rattle-Fang/issues/801).
+
 ## 0.2.1
 
 Release [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
