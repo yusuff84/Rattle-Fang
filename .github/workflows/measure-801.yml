@@ -1,0 +1,113 @@
+name: One-client gap and copy counts (diagnostics, #801)
+
+on:
+  push:
+    branches: [measure/801-copy-accounting]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-801
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: servers
+        with:
+          path: servers
+          key: servers-801-${{ hashFiles('src/**', 'benchmarks/*.rt', 'benchmarks/*.bazel', 'benchmarks/keratine/**', 'benchmarks/client/**') }}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        if: steps.servers.outputs.cache-hit != 'true'
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the proof-enabled O3 servers, the client and the loader
+        if: steps.servers.outputs.cache-hit != 'true'
+        run: |
+          mkdir servers
+          bash benchmarks/client/build.sh "$PWD/servers/client"
+          gcc -O1 -Wall -Wextra -Werror -static -o servers/loader tools/hot-path/loader.c
+          for one in . keratine; do
+            (cd "benchmarks/$one"
+             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+               "//:$([[ $one == . ]] && echo fang_server || echo keratine_server)")
+          done
+          install -m 755 benchmarks/bazel-bin/fang_server servers/fang
+          install -m 755 benchmarks/keratine/bazel-bin/keratine_server servers/keratine
+          sha256sum servers/* | tee servers/digests.txt
+      - run: tar -cf servers.tar servers
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: servers
+          path: servers.tar
+
+  counts:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: servers
+      - run: |
+          tar -xf servers.tar
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind gdb strace
+          sudo sysctl -q kernel.yama.ptrace_scope=0
+          for name in fang keratine; do
+            python3 diag801/count.py "$name" "servers/$name" servers/loader counts &
+          done
+          wait
+          rm -f counts/*/stdin
+          gzip -9 counts/*.json
+          ls -laR counts
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: counts
+          path: counts
+
+  gap:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [1]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          name: servers
+      - run: |
+          tar -xf servers.tar
+          ulimit -Sn 8192
+          mkdir gap
+          { cat servers/digests.txt; uname -a; lscpu; } > gap/host.txt
+          python3 diag801/gap.py --first fang=servers/fang --second keratine=servers/keratine --client servers/client \
+            --output gap --repetitions "$(cat diag801/repetitions)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: gap-${{ matrix.host }}
+          path: gap
