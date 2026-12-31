@@ -1,0 +1,82 @@
+name: Response pre-reservation 190
+on:
+  push:
+    branches: [measure/190-response]
+permissions:
+  contents: read
+concurrency:
+  group: response-190
+  cancel-in-progress: true
+env:
+  BASE: f4a8a45a70974bd6ada4189917d6c2d03d83d159
+  CANDIDATE: 7e19ca14dc1b6a4e768ab473d0579ae5b5f13e70
+defaults:
+  run:
+    shell: bash
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build Fang with proofs
+        run: bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang
+      - name: Test protocol and loopback exchanges
+        run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
+            //:protocol_test //tests:exchange_loopback_test
+  counts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build both servers with proofs, O3 and the same extended routes
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          tree="$RUNNER_TEMP/revision"
+          git worktree add --detach "$tree" HEAD
+          for revision in "$BASE" "$CANDIDATE"; do
+            git -C "$tree" checkout --force --detach "$revision"
+            cp benchmarks/fang_server.rt "$tree/benchmarks/fang_server.rt"
+            (cd "$tree/benchmarks"
+             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+             install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$revision")
+          done
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client"
+          sha256sum "$RUNNER_TEMP/bin/"*
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: servers
+          path: ${{ runner.temp }}/bin/
+          retention-days: 14
+      - name: Compare the wire bytes
+        run: python3 -I benchmarks/response/wire.py "$RUNNER_TEMP/bin/$BASE" "$RUNNER_TEMP/bin/$CANDIDATE" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Count instructions and allocator calls
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
+          gcc -O1 -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          python3 -I benchmarks/response/counts.py "$RUNNER_TEMP/bin/$BASE" "$RUNNER_TEMP/bin/$CANDIDATE" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/counts" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: counts
+          path: ${{ runner.temp }}/counts/
+          retention-days: 90

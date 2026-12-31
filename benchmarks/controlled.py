@@ -25,7 +25,7 @@ ARMS = ("base-1", "head-1", "base-2", "head-2")
 # starts with, and the next cell uses the same row. The first sample of a cell therefore always follows
 # its own build, on another cell: four of the twelve ordered pairs of arms, never the other eight.
 SQUARE = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))
-CELLS = tuple((workload, clients) for workload in run.WORKLOADS for clients in (16, 256, 1024))
+CELLS = tuple((workload, clients) for workload in ("plaintext", "json", "body1k", "body16k", "body64k", "dense") for clients in (16, 256))
 REPETITIONS = 16
 REQUESTS = run.LATENCY_REQUESTS
 METRICS = {
@@ -60,7 +60,7 @@ def settings():
 
 
 def options_of(lead_in):
-    return dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False)
+    return dict(variant="lead-in" if lead_in else "controlled", requests=REQUESTS, stagger_ms=0, trace=False, extended_tail=True)
 
 
 def schedule():

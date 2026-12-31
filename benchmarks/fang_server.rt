@@ -6,6 +6,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
+fn filled(size: usize) -> Result<Response, ApplicationError> {
+    let mut response = Response::text("")?;
+    response.set_body(vec![b'x'; size]).map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
+// 31 fields of about 110 bytes each, so about 3.4 KiB of metadata.
+fn dense() -> Result<Response, ApplicationError> {
+    let mut response = filled(13)?;
+    let names: [&[u8]; 30] = [b"X-Field-00", b"X-Field-01", b"X-Field-02", b"X-Field-03", b"X-Field-04", b"X-Field-05",
+        b"X-Field-06", b"X-Field-07", b"X-Field-08", b"X-Field-09", b"X-Field-10", b"X-Field-11", b"X-Field-12",
+        b"X-Field-13", b"X-Field-14", b"X-Field-15", b"X-Field-16", b"X-Field-17", b"X-Field-18", b"X-Field-19",
+        b"X-Field-20", b"X-Field-21", b"X-Field-22", b"X-Field-23", b"X-Field-24", b"X-Field-25", b"X-Field-26",
+        b"X-Field-27", b"X-Field-28", b"X-Field-29"];
+    for name in names { response.add_header(name, &[b'v'; 96]).map_err(|_| ApplicationError::Internal)?; }
+    Ok(response)
+}
+
+fn tagged(status: Status) -> Result<Response, ApplicationError> {
+    let mut response = Response::new(status, Vec::new()).ok_or(ApplicationError::Internal)?;
+    response.add_header(b"ETag", b"\"a\"").map_err(|_| ApplicationError::Internal)?;
+    Ok(response)
+}
+
 fn main() -> io::Result<()> {
     let mut config = ServerConfig::default();
     let mut workers = 64;
@@ -54,6 +78,15 @@ fn main() -> io::Result<()> {
             Response::json(Status::Ok, b"{\"message\":\"Hello, World!\"}".to_vec())
                 .map_err(|_| ApplicationError::Internal)
         })?;
+        app.get(b"/body1k", |_, _| filled(1024))?;
+        app.get(b"/body16k", |_, _| filled(16384))?;
+        app.get(b"/body64k", |_, _| filled(65536))?;
+        app.get(b"/dense", |_, _| dense())?;
+        app.get(b"/none", |_, _| tagged(Status::NoContent))?;
+        app.get(b"/reset", |_, _| tagged(Status::ResetContent))?;
+        app.get(b"/unmodified", |_, _| tagged(Status::NotModified))?;
+        app.get(b"/failure", |_, _| Err(ApplicationError::Internal))?;
+        app.get(b"/moved", |_, _| Response::redirect(b"/plaintext").ok_or(ApplicationError::Internal))?;
     } else if deferred {
         app.get(b"/plaintext", move |_, _| {
             if mixed { return Response::text("Hello, World!"); }

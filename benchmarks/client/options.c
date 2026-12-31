@@ -183,6 +183,14 @@ static bool workloads(struct config *cfg, const struct inputs *in) {
         return ok;
     }
     if (cfg->requests > 4096 || in->path || in->request_file || in->response_file) return false;
+    static char filled[65536];
+    static const struct { const char *name, *path; size_t size; } sizes[] = {
+        {"body1k", "/body1k", 1024}, {"body16k", "/body16k", 16384}, {"body64k", "/body64k", 65536}, {"dense", "/dense", 13}};
+    for (size_t i = 0; i < 4; i++) {
+        if (strcmp(in->workload, sizes[i].name)) continue;
+        memset(filled, 'x', sizeof(filled));
+        return prepare(cfg, 0, sizes[i].path, text, filled, sizes[i].size, NULL, 0);
+    }
     if (cfg->mixed || !strcmp(in->workload, "plaintext")) {
         if (!prepare(cfg, 0, "/plaintext", text, plain_body, sizeof(plain_body) - 1, NULL, 0)) return false;
         if (!cfg->mixed) return true;
