@@ -1614,8 +1614,24 @@ fn wait_descriptors() -> (usize, usize) {
     (timers, events)
 }
 
+/// Connections of this process that wait for a deferred response. Only their registration asks for nothing
+/// but the end of the peer, once.
+#[cfg(test)]
+fn parked_waits() -> usize {
+    let mut parked = 0;
+    for entry in std::fs::read_dir("/proc/self/fd").unwrap() {
+        let path = entry.unwrap().path();
+        let Ok(target) = std::fs::read_link(&path) else { continue; };
+        if target.to_str() != Some("anon_inode:[eventpoll]") { continue; }
+        let number = path.file_name().unwrap().to_str().unwrap();
+        let registrations = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", number)).unwrap();
+        parked += registrations.lines().filter(|line| line.contains("events: 40000018 ")).count();
+    }
+    parked
+}
+
 #[test]
-fn waits_share_one_count_and_hold_one_descriptor_each() {
+fn waits_share_one_count_and_one_timer() {
     use crate::{CompletionSender, Response, RouterBuilder};
     use std::io::{Read, Write};
     use std::sync::{Arc, Mutex};
@@ -1685,15 +1701,17 @@ fn waits_share_one_count_and_hold_one_descriptor_each() {
             // The answer to the first request stays unread, so dropping the client resets the connection.
             let mut hold = b"GET /health HTTP/1.1\r\nHost:x\r\n\r\n".to_vec();
             hold.extend_from_slice(if with_completion { JOB } else { LATER });
-            // One event counter belongs to the pool.
-            let held = |count: usize| if with_completion { (0, 1 + count) } else { (count, 1) };
+            // One timer and one event counter belong to the pool, however many responses wait.
+            let is_held = |count: usize| if with_completion { wait_descriptors() == (1, 1 + count) }
+                else { wait_descriptors() == (1, 1) && parked_waits() == count };
+            wait_until(|| is_held(0));
             let mut clients = Vec::new();
             for count in 1..WAITS + 1 {
                 clients.push(connect(address, &hold));
-                wait_until(|| wait_descriptors() == held(count));
+                wait_until(|| is_held(count));
             }
             for request in [SOON, JOB, UPGRADE] { assert!(is_refused(address, request)); }
-            assert_eq!(wait_descriptors(), held(WAITS));
+            assert!(is_held(WAITS));
 
             let abandoned = clients.pop().unwrap();
             assert_eq!(abandoned.peek(&mut [0; 1]).unwrap(), 1);
@@ -1702,18 +1720,18 @@ fn waits_share_one_count_and_hold_one_descriptor_each() {
                 // The connection is gone, but its sender keeps the place and the descriptor.
                 wait_until(|| senders.lock().unwrap().iter().any(|sender| sender.is_cancelled()));
                 assert!(is_refused(address, SOON));
-                assert_eq!(wait_descriptors(), held(WAITS));
+                assert!(is_held(WAITS));
                 senders.lock().unwrap().retain(|sender| !sender.is_cancelled());
             }
-            wait_until(|| wait_descriptors() == held(WAITS - 1));
-            // The place returns just after the descriptor closes.
+            wait_until(|| is_held(WAITS - 1));
+            // The place returns just after the registration or the descriptor.
             wait_until(|| !is_refused(address, SOON));
             let mut session = connect(address, UPGRADE);
             let mut status = [0; 12];
             session.read_exact(&mut status).unwrap();
             assert_eq!(&status, b"HTTP/1.1 101");
             assert!(is_refused(address, SOON));
-            assert_eq!(wait_descriptors(), held(WAITS - 1));
+            assert!(is_held(WAITS - 1));
             drop(guard);
             running.join().unwrap().unwrap();
         });

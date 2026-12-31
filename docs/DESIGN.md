@@ -307,18 +307,18 @@ The cutoff is **not** a deadline for returning from `run_concurrent`. An exchang
 
 #### Descriptor limits
 
-A concurrent server can hold `workers + queue_capacity + 1` sockets, plus the listener and two descriptors for worker readiness. With [wakeable shutdown](#wakeable-shutdown), also budget four descriptors per fixed pool and one per shared control. A fixed server can also hold descriptors for [owned waits](ASYNC_HANDLERS.md):
+A concurrent server can hold `workers + queue_capacity + 1` sockets, plus the listener and two descriptors for worker readiness. A fixed server adds one timer (`timerfd`) for all its deferred responses. With [wakeable shutdown](#wakeable-shutdown), also budget four descriptors per fixed pool and one per shared control. A fixed server can also hold descriptors for [owned waits](ASYNC_HANDLERS.md):
 
 | Wait | Descriptor | Open until |
 | --- | --- | --- |
-| `Response::defer_after` | one timer (`timerfd`) | its callback has returned, or the wait is cancelled. A wait lasts at most its delay (up to 60 seconds) plus `read_timeout`, of which at most 60 seconds count |
+| `Response::defer_after` | none; all timed waits of a server share its timer | a wait lasts at most its delay (up to 60 seconds) plus `read_timeout`, of which at most 60 seconds count |
 | Owned-result completion | one event counter (`eventfd`) | its last owner is dropped. The connection waits at most `read_timeout` or a shorter `handler_timeout`, but a `CompletionSender` that the application keeps has no time limit and can outlive the server |
 | `Response::defer_readable` | none; it takes over a socket that the application opened, so count that one with the application's descriptors | |
 | WebSocket session | none besides its socket | |
 
-These waits [share one count](ASYNC_HANDLERS.md), `queue_capacity` or the `extra_count` of a completion listener. A timer leaves the count before its callback runs, and each worker runs one callback at a time. So timers and event counters add at most that count plus `workers`.
+These waits [share one count](ASYNC_HANDLERS.md), `queue_capacity` or the `extra_count` of a completion listener. So event counters add at most that count, apart from senders that the application keeps.
 
-Set the descriptor limit (`ulimit -n`) above the total, with room for standard streams and every file or socket that the application opens. The total is not a limit for the whole process. The largest configuration needs more than 1,024 descriptors, a common soft limit. Fang does not change the limit, and handlers must expect their own calls to fail during a shortage. If a timer or an event counter cannot be created, the request gets a 503.
+Set the descriptor limit (`ulimit -n`) above the total, with room for standard streams and every file or socket that the application opens. The total is not a limit for the whole process. The largest configuration needs more than 1,024 descriptors, a common soft limit. Fang does not change the limit, and handlers must expect their own calls to fail during a shortage. If an event counter cannot be created, the request gets a 503. If the timer cannot be created, the server does not start.
 
 #### Wakeable shutdown
 
