@@ -1,17 +1,18 @@
 -- Which byte sequences begin with a whole head, what each line hands over in such a head,
 -- and the bounds on unfinished heads and the line buffer.
-from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Numbers.Simd use any, either, leading_unset, replicate, zip_with
 from Rattle.core.specs.Sequences.Slice use HasAt
 from Rattle.fang.specs.HeadLines use after_bytes, all_kept, all_plain, apply, buffer_after, buffered, filled, handed, kept,
-    later_filled, lines, plain, prefixed, render, rest, size, start, unfinished, verdict, without
+    later_filled, lines, plain, prefixed, render, rest, size, start, unfinished, verdict
 from Rattle.fang.types use protocol-head_lines-Lines as Lines
 from RattleGenerated.Prelude use Some
-from std.Bool use cond, false, true
+from std.Bool use Bool, cond, false, true
 from native.Bool use eqb
 from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
 from std.Logic use ◌↔◌, ◌⊎◌, ◌≢◌
 from std.Path use refl, ◌≡◌
-from native.List use length, length-append, take
+from native.List use drop, length, length-append, take
 
 pub lines_spell_the_bytes : (s : Lines) (wire after : List ℕ)
     → rest s wire ≡ Some after
@@ -175,27 +176,46 @@ taken_heads_are_the_well_formed_heads wire after request fields =
     grind (head_is_its_lines [] wire after, head_is_within_its_limits wire after request fields,
         well_formed_head_is_taken request fields after, rendered_lines_have_their_size (request ∷ fields) after)
 
--- The bytes before a place are without a byte that none of these places has.
-pub none_before : (byte : ℕ) (bytes : List ℕ) (end : ℕ)
-    → ((i : ℕ) → i < end → ¬ HasAt bytes i byte)
-    → without byte (take end bytes) ≡ true
-none_before _ _ zero _ = refl
-none_before _ [] (suc _) _ = refl
-none_before byte (first ∷ rest) (suc end) never =
-    grind (never 0 omega, none_before byte rest end λ i below. never (suc i) (omega only below))
-
--- Bytes that reach neither the first carriage return nor the first line feed are plain.
-pub plain_before_both : (bytes : List ℕ) (count unheld unended : ℕ)
-    → without 13 (take unheld bytes) ≡ true
-    → without 10 (take unended bytes) ≡ true
-    → count ≤ unheld → count ≤ unended
+pub next_plain_byte : (bytes : List ℕ) (count byte : ℕ)
+    → HasAt bytes count byte
+    → eqb byte 13 ≡ false → eqb byte 10 ≡ false
     → plain (take count bytes) ≡ true
-plain_before_both [] count unheld unended free clean short shorter = grind
-plain_before_both (first ∷ rest) zero unheld unended free clean short shorter = grind
-plain_before_both (first ∷ rest) (suc count) zero unended free clean short shorter = grind
-plain_before_both (first ∷ rest) (suc count) (suc unheld) zero free clean short shorter = grind
-plain_before_both (first ∷ rest) (suc count) (suc unheld) (suc unended) free clean short shorter =
-    grind (plain_before_both rest count unheld unended)
+    → plain (take (count + 1) bytes) ≡ true
+next_plain_byte [] count byte found unheld unended clean = grind
+next_plain_byte (first ∷ rest) zero byte found unheld unended clean = grind
+next_plain_byte (first ∷ rest) (suc count) byte found unheld unended clean =
+    grind (next_plain_byte rest count byte)
+
+pub next_plain_block : (bytes : List ℕ) (count more : ℕ)
+    → plain (take count bytes) ≡ true
+    → plain (take more (drop count bytes)) ≡ true
+    → plain (take (count + more) bytes) ≡ true
+next_plain_block [] count more clean cleaner = grind
+next_plain_block (first ∷ rest) zero more clean cleaner = grind
+next_plain_block (first ∷ rest) (suc count) more clean cleaner = grind (next_plain_block rest count more)
+
+pub fewer_plain_bytes : (bytes : List ℕ) (count fewer : ℕ)
+    → plain (take count bytes) ≡ true
+    → fewer ≤ count
+    → plain (take fewer bytes) ≡ true
+fewer_plain_bytes [] count fewer clean below = grind
+fewer_plain_bytes (first ∷ rest) count zero clean below = grind
+fewer_plain_bytes (first ∷ rest) zero (suc fewer) clean below = grind
+fewer_plain_bytes (first ∷ rest) (suc count) (suc fewer) clean below = grind (fewer_plain_bytes rest count fewer)
+
+-- Which of the first `count` bytes are a carriage return or a line feed.
+abbrev pub line_ends : ℕ → List ℕ → List Bool
+line_ends count bytes =
+    zip_with either (zip_with eqb (take count bytes) (replicate count 13))
+        (zip_with eqb (take count bytes) (replicate count 10))
+
+-- The bytes before the first of these are plain, and all are if there is none.
+pub plain_before_ends : (count : ℕ) (bytes : List ℕ)
+    → plain (take (cond (any (line_ends count bytes)) (leading_unset (line_ends count bytes)) count) bytes) ≡ true
+unfolding std.List.zip_with native.List.replicate
+plain_before_ends zero bytes = refl
+plain_before_ends (suc count) [] = grind
+plain_before_ends (suc count) (first ∷ rest) = grind (plain_before_ends count rest)
 
 -- Plain bytes within the limits are kept one by one, and together they do what the whole run does.
 pub run_is_its_bytes : (s : Lines) (buffer run : List ℕ)

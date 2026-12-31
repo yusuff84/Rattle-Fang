@@ -145,7 +145,7 @@ mod tests {
     #[test]
     fn byte_range_field_and_validator_limits_are_inclusive() {
         // Test the selector's own caps separately from HTTP/1 line admission.
-        let mut req = Request::from_line(b"GET", b"/");
+        let mut req = Request::from_words(b"GET", b"/");
         let mut range = b"bytes=0-".to_vec();
         range.resize(FIELD_BYTES, b' ');
         let mut tag = vec![b'a'; TAG_BYTES];
