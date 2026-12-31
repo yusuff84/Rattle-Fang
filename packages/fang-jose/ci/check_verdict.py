@@ -2155,6 +2155,8 @@ FANG_SOURCE_PATHS = [
     "src/referrer_policy.rt",
     "src/request_log.rt",
     "src/routing.rt",
+    "src/routing/index.rt",
+    "src/routing/index/tests.rt",
     "src/server.rt",
     "src/sse.rt",
     "src/sse/tests.rt",

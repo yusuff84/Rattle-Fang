@@ -1,0 +1,235 @@
+// Finds the route of a request without comparing it with every entry of a large table.
+//
+// Each method has a trie over path segments, stored in flat arrays. Among the complete matches of one path, the winner
+// has the higher ranked segment at the first difference. So the first complete match wins if a search tries literal,
+// parameter and wildcard in this order at each node.
+use super::{Entry, Segment};
+use crate::protocol;
+use std::cmp::Ordering;
+
+#[cfg(test)]
+mod tests;
+
+// Alternatives that one search can hold back. A table that needs more gets no index.
+const PENDING_LIMIT: usize = 32;
+const NONE: u32 = u32::MAX;
+// No segment starts at 0, so this position marks an entry instead of a node.
+const FOUND: u32 = 0;
+
+struct Node {
+    // Range of the literal edges, sorted by their first segment.
+    first: u32,
+    end: u32,
+    // Node after a parameter.
+    param: u32,
+    // Entries that end here, and with a wildcard.
+    entry: u32,
+    wild: u32,
+}
+
+// One or more literal segments without a branch between them.
+struct Edge {
+    // Range in `labels`. The first segment ends at `head`.
+    start: u32,
+    head: u32,
+    end: u32,
+    child: u32,
+}
+
+pub(super) struct Index {
+    // In the order of the table, which is also the order of `Allow`.
+    roots: Vec<(Vec<u8>, u32)>,
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    labels: Vec<u8>,
+}
+
+// Entries that share the first `depth` segments.
+struct Job {
+    first: usize,
+    end: usize,
+    depth: usize,
+    node: usize,
+    pending: usize,
+}
+
+/// Order of a table that `Index::build` accepts. Routes that share their first segments are neighbors, and
+/// after these segments come first the route that ends, then wildcard, parameter and literals.
+pub(super) fn table_order(a: &Entry, b: &Entry) -> Ordering {
+    let methods = a.method.as_slice().cmp(&b.method.as_slice());
+    if methods != Ordering::Equal { return methods; }
+    for (x, y) in a.segments.iter().zip(b.segments.iter()) {
+        let order = match (x, y) {
+            (Segment::Literal(x), Segment::Literal(y)) => x.as_slice().cmp(&y.as_slice()),
+            _ => x.rank().cmp(&y.rank()),
+        };
+        if order != Ordering::Equal { return order; }
+    }
+    a.segments.len().cmp(&b.segments.len())
+}
+
+// The end of the entries from `first` that have the same segment at `depth`.
+fn same_segment(entries: &[Entry], first: usize, end: usize, depth: usize) -> usize {
+    let mut next = first + 1;
+    while next < end && match (&entries[first].segments[depth], &entries[next].segments[depth]) {
+        (Segment::Literal(x), Segment::Literal(y)) => x == y,
+        (x, y) => x.rank() == y.rank(),
+    } { next += 1; }
+    next
+}
+
+fn segment_end(path: &[u8], start: usize) -> usize {
+    let tail = &path[start..];
+    start + tail.iter().position(|b| *b == b'/').unwrap_or(tail.len())
+}
+
+impl Index {
+    /// Index a table in `table_order` without duplicate shapes.
+    pub(super) fn build(entries: &[Entry]) -> Option<Self> {
+        // A key has at most LINE_LIMIT bytes, and each of its bytes adds at most one node or label byte.
+        if entries.len() >= NONE as usize / protocol::LINE_LIMIT { return None; }
+        let mut index = Self { roots: Vec::new(), nodes: Vec::new(), edges: Vec::new(), labels: Vec::new() };
+        let mut jobs = Vec::new();
+        let mut first = 0;
+        while first < entries.len() {
+            let method = &entries[first].method;
+            let mut end = first + 1;
+            while end < entries.len() && entries[end].method == *method { end += 1; }
+            let node = index.add_node();
+            index.roots.push((method.as_slice().to_vec(), node as u32));
+            jobs.push(Job { first, end, depth: 0, node, pending: 0 });
+            first = end;
+        }
+        while let Some(job) = jobs.pop() { index.fill(entries, &job, &mut jobs)?; }
+        Some(index)
+    }
+
+    fn add_node(&mut self) -> usize {
+        self.nodes.push(Node { first: 0, end: 0, param: NONE, entry: NONE, wild: NONE });
+        self.nodes.len() - 1
+    }
+
+    fn fill(&mut self, entries: &[Entry], job: &Job, jobs: &mut Vec<Job>) -> Option<()> {
+        let depth = job.depth;
+        let mut node = Node { first: self.edges.len() as u32, end: 0, param: NONE, entry: NONE, wild: NONE };
+        let mut pending = job.pending;
+        let mut at = job.first;
+        while at < job.end {
+            let segments = &entries[at].segments;
+            if segments.len() == depth {
+                node.entry = at as u32;
+                at += 1;
+                continue;
+            }
+            let end = same_segment(entries, at, job.end, depth);
+            match &segments[depth] {
+                Segment::Wild(_) => {
+                    node.wild = at as u32;
+                    pending += 1;
+                }
+                Segment::Param(_) => {
+                    let child = self.add_node();
+                    node.param = child as u32;
+                    jobs.push(Job { first: at, end, depth: depth + 1, node: child, pending });
+                    pending += 1;
+                }
+                Segment::Literal(value) => {
+                    let start = self.labels.len();
+                    self.labels.extend_from_slice(value);
+                    let head = self.labels.len();
+                    // The first and the last entry differ first, so what they share is common to all.
+                    let last = &entries[end - 1].segments;
+                    let mut next = depth + 1;
+                    while next < segments.len() && next < last.len() {
+                        match (&segments[next], &last[next]) {
+                            (Segment::Literal(x), Segment::Literal(y)) if x == y => {
+                                self.labels.push(b'/');
+                                self.labels.extend_from_slice(x);
+                                next += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let child = self.add_node();
+                    self.edges.push(Edge { start: start as u32, head: head as u32, end: self.labels.len() as u32,
+                        child: child as u32 });
+                    jobs.push(Job { first: at, end, depth: next, node: child, pending });
+                }
+            }
+            at = end;
+        }
+        if pending > PENDING_LIMIT { return None; }
+        node.end = self.edges.len() as u32;
+        self.nodes[job.node] = node;
+        Some(())
+    }
+
+    /// The position of the winning entry.
+    pub(super) fn find(&self, method: &[u8], path: &[u8]) -> Option<usize> {
+        let root = self.roots.binary_search_by(|(known, _)| known.as_slice().cmp(&method)).ok()?;
+        self.search(self.roots[root].1, path)
+    }
+
+    /// Whether the path has a route for any method.
+    pub(super) fn has_path(&self, path: &[u8]) -> bool {
+        self.roots.iter().any(|(_, root)| self.search(*root, path).is_some())
+    }
+
+    /// The value of `Allow` for this path, empty without a route.
+    pub(super) fn allow(&self, path: &[u8]) -> Vec<u8> {
+        let mut allow = Vec::new();
+        for (method, root) in &self.roots {
+            if self.search(*root, path).is_none() { continue; }
+            if !allow.is_empty() { allow.extend_from_slice(b", "); }
+            allow.extend_from_slice(method);
+        }
+        allow
+    }
+
+    // Visits a node at most once, because a trie has one way to each node.
+    fn search(&self, root: u32, path: &[u8]) -> Option<usize> {
+        let mut pending = [(0, 0); PENDING_LIMIT];
+        let mut held = 0;
+        let mut node = &self.nodes[root as usize];
+        let mut start = 1;
+        loop {
+            let mut next = None;
+            if start > path.len() {
+                if node.entry != NONE { return Some(node.entry as usize); }
+            } else {
+                let end = segment_end(path, start);
+                if node.wild != NONE && start < path.len() {
+                    pending[held] = (node.wild, FOUND);
+                    held += 1;
+                }
+                if node.param != NONE && start < end {
+                    pending[held] = (node.param, end as u32 + 1);
+                    held += 1;
+                }
+                next = self.follow(node, path, start, end);
+            }
+            let (id, position) = match next {
+                Some(next) => next,
+                None => {
+                    if held == 0 { return None; }
+                    held -= 1;
+                    pending[held]
+                }
+            };
+            if position == FOUND { return Some(id as usize); }
+            node = &self.nodes[id as usize];
+            start = position as usize;
+        }
+    }
+
+    fn follow(&self, node: &Node, path: &[u8], start: usize, end: usize) -> Option<(u32, u32)> {
+        let edges = &self.edges[node.first as usize..node.end as usize];
+        let segment = &path[start..end];
+        let edge = edges.binary_search_by(|edge| self.labels[edge.start as usize..edge.head as usize].cmp(&segment)).ok()?;
+        let edge = &edges[edge];
+        let label = &self.labels[edge.start as usize..edge.end as usize];
+        let tail = &path[start..];
+        if !tail.starts_with(label) || (tail.len() > label.len() && tail[label.len()] != b'/') { return None; }
+        Some((edge.child, (start + label.len() + 1) as u32))
+    }
+}
