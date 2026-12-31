@@ -1283,7 +1283,10 @@ impl<'a> Pool<'a> {
         let deadline = outcome.and_then(|_| Instant::try_now()?.checked_add(drain_timeout)
             .ok_or(io::ErrorKind::InvalidInput.into()));
         // Wait for the workers that are accepting. The last owner closes the listener.
-        *self.arrivals.write().unwrap() = None;
+        let shared = self.arrivals.write().unwrap().take();
+        // The kernel may be looking at it for a worker that waits for reports, and would close it only when that
+        // worker returns. Without the registration nobody else holds it.
+        if let Some(listener) = shared { let _ = self.readiness.remove(listener.as_raw_fd()); }
         drop(accept);
         if let Ok(end) = &deadline { *gate = Some(*end); }
         deadline
