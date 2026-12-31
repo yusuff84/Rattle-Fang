@@ -1,17 +1,15 @@
 diff --git a/src/server.rt b/src/server.rt
-index 0f6b5364..9979324e 100644
+index 0f6b5364..ea8b245e 100644
 --- a/src/server.rt
 +++ b/src/server.rt
-@@ -357,6 +357,17 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
+@@ -357,6 +357,15 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
      })
  }
  
-+/// Measurement only (#815): the monotonic clock that the load generator reads.
-+fn trace_nanos() -> u64 {
-+    let mut bytes = [0u8; 16];
-+    assert!(linux::clock_gettime(1, &mut bytes) == 0);
-+    let [a, b, c, d, e, f, g, h, i, j, k, l, _, _, _, _] = bytes;
-+    u64::from_le_bytes([a, b, c, d, e, f, g, h]) * 1_000_000_000 + u32::from_le_bytes([i, j, k, l]) as u64
++/// Measurement only (#815): whole nanoseconds since `base`.
++fn trace_nanos(base: Instant) -> u64 {
++    let elapsed = base.elapsed();
++    elapsed.as_secs() * 1_000_000_000 + elapsed.subsec_nanos() as u64
 +}
 +
 +const TRACE_WORKERS: usize = 8192;
@@ -20,7 +18,7 @@ index 0f6b5364..9979324e 100644
  fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
      accept: F, poll: P, config: &ServerConfig, router: &Router, stop: &AtomicBool,
      limits: AdaptiveConfig, max_requests: usize) -> io::Result<()> {
-@@ -374,6 +385,12 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
+@@ -374,6 +383,13 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
      pool.enable_adaptive(limits.minimum_workers, limits.maximum_workers,
          thread::available_parallelism().ok().map(|cpus| cpus.get()));
      let pool_ref = &pool;
@@ -28,18 +26,19 @@ index 0f6b5364..9979324e 100644
 +    let mut entries = Vec::with_capacity(TRACE_WORKERS);
 +    for _ in 0..TRACE_WORKERS { entries.push(std::sync::atomic::AtomicU64::new(0)); }
 +    let entries = &entries;
++    let base = Instant::now();
 +    let mut spawned = 0usize;
 +    let mut ticks: Vec<[u64; 10]> = Vec::with_capacity(TRACE_TICKS);
      thread::scope(|scope| {
          let mut workers = Vec::new();
          for _ in 0..limits.minimum_workers {
-@@ -402,18 +419,28 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
+@@ -402,18 +418,28 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
                      index += 1;
                  }
              }
-+            let observing = trace_nanos();
++            let observing = trace_nanos(base);
              let Some(demand) = pool_ref.adaptive_demand() else { return Ok(()); };
-+            let observed = trace_nanos();
++            let observed = trace_nanos(base);
              let observed_watchers = demand.watchers;
 +            let mut entry = [observing, observed, demand.live as u64, demand.watchers as u64, demand.resting as u64,
 +                demand.ready as u64, 0, 0, spawned as u64, 0];
@@ -52,24 +51,24 @@ index 0f6b5364..9979324e 100644
                      if matches!(retry, Some(until) if now < until) { return Ok(()); }
                      // Unjoined handles also count against the configured maximum.
                      let count = pool_ref.reserve_growth(count.min(limits.maximum_workers.saturating_sub(workers.len())), observed_watchers);
-+                    entry[6] = trace_nanos();
++                    entry[6] = trace_nanos(base);
                      for index in 0..count {
 -                        match thread::Builder::new().spawn_scoped(scope, move || pool_ref.work(0)) {
 -                            Ok(worker) => workers.push(worker),
 +                        let number = spawned;
 +                        match thread::Builder::new().spawn_scoped(scope, move || {
-+                            if number < TRACE_WORKERS { entries[number].store(trace_nanos(), Ordering::Relaxed); }
++                            if number < TRACE_WORKERS { entries[number].store(trace_nanos(base), Ordering::Relaxed); }
 +                            pool_ref.work(0)
 +                        }) {
 +                            Ok(worker) => { spawned += 1; workers.push(worker) }
                              Err(_) => {
                                  // Keep serving with the workers already started. Do not retry
                                  // a refused batch on every admission tick.
-@@ -423,13 +450,20 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
+@@ -423,13 +449,21 @@ fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnM
                              }
                          }
                      }
-+                    entry[7] = trace_nanos();
++                    entry[7] = trace_nanos(base);
                  }
              }
 +            if kept && ticks.len() < TRACE_TICKS { ticks.push(entry); }
@@ -78,6 +77,7 @@ index 0f6b5364..9979324e 100644
          let result = deadline.and_then(|end| pool_ref.await_drain(end));
          pool_ref.close();
          for worker in workers { worker.join().unwrap(); }
++        eprintln!("BASE {:?}", base);
 +        for tick in &ticks {
 +            eprintln!("TICK {} {} {} {} {} {} {} {} {} {}", tick[0], tick[1], tick[2], tick[3], tick[4], tick[5],
 +                tick[6], tick[7], tick[8], tick[9]);

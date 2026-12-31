@@ -5,7 +5,7 @@ measure.py report OUTPUT...                 repeat the analysis from the kept ti
 
 A plan is a JSON object: {"cells": [{"placement", "wait_ms", "clients", "per_client"}], "arms": {name: [binary, mode]}, "blocks": n}.
 Each block runs every arm once in every cell, in an order that rotates and reverses, so no arm keeps a place."""
-import array, gzip, json, os, statistics, subprocess, sys, time
+import array, gzip, json, os, re, statistics, subprocess, sys, time
 from pathlib import Path
 
 QUIET_SECONDS, WARMUP = 3.0, 4
@@ -23,6 +23,12 @@ def counters():
         for keys, values in zip(lines[::2], lines[1::2]):
             found.update((key, int(value)) for key, value in zip(keys.split()[1:], values.split()[1:]) if key in COUNTERS)
     return found
+
+
+def clock_start(line):
+    """The raw monotonic time in the debug form of a Rattle Instant."""
+    seconds, nanos = re.search(r"tv_sec: (\d+), tv_nsec: (\d+)", line).groups()
+    return int(seconds) * 1_000_000_000 + int(nanos)
 
 
 def memory(pid):
@@ -48,10 +54,10 @@ def placement(name):
     return sum(cores[:half], []), sum(cores[half:], [])
 
 
-def phase(binaries, server, port, cell, per_client, cpus, output):
+def phase(binaries, server, port, base, cell, per_client, cpus, output):
     clock = (~server.pid << 3) | 2  # The CPU time of the whole server, with the threads that have ended.
     before, start = counters(), time.clock_gettime(clock)
-    text = subprocess.run([binaries / "load", str(port), str(cell["clients"]), str(per_client), output, *map(str, cpus)],
+    text = subprocess.run([binaries / "load", str(port), str(base), str(cell["clients"]), str(per_client), output, *map(str, cpus)],
                           check=True, capture_output=True, text=True, timeout=180).stdout
     result = json.loads(text)
     result["server_cpu_us"] = round((time.clock_gettime(clock) - start) * 1e6)
@@ -79,16 +85,17 @@ def measure(row, binaries, directory):
         server = subprocess.Popen(["taskset", "-c", ",".join(map(str, server_cpus)), binaries / binary, mode, str(cell["wait_ms"])],
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
         try:
-            port = int(server.stdout.readline().split()[1])
+            ready = server.stdout.readline().decode()
+            port, base = int(ready.split()[1]), clock_start(ready)
             time.sleep(0.3)
             row["memory"] = {"ready": memory(server.pid)}
             scratch = str(directory / "scratch.bin")
-            row["warmup"], _ = phase(binaries, server, port, cell, WARMUP, client_cpus, scratch)
-            row["burst"], burst = phase(binaries, server, port, cell, cell["per_client"], client_cpus, scratch)
+            row["warmup"], _ = phase(binaries, server, port, base, cell, WARMUP, client_cpus, scratch)
+            row["burst"], burst = phase(binaries, server, port, base, cell, cell["per_client"], client_cpus, scratch)
             row["memory"]["after"] = memory(server.pid)
             time.sleep(QUIET_SECONDS)
             row["memory"]["quiet"] = memory(server.pid)
-            row["reburst"], reburst = phase(binaries, server, port, cell, cell["per_client"], client_cpus, scratch)
+            row["reburst"], reburst = phase(binaries, server, port, base, cell, cell["per_client"], client_cpus, scratch)
             row["memory"]["reburst"] = memory(server.pid)
         finally:
             server.stdin.close()
@@ -122,13 +129,18 @@ def describe(result, columns, per_client):
 
 def growth(log, result, columns):
     """What the pool did while the slowest requests of the burst waited for a worker. Only the traced build writes these lines."""
-    ticks, enters = [], []
+    ticks, enters, base = [], [], 0
     for line in log.read_text().splitlines():
         words = line.split()
-        if words and words[0] == "TICK":
-            ticks.append([int(word) for word in words[1:]])
+        if words and words[0] == "BASE":
+            base = clock_start(line)
+        elif words and words[0] == "TICK":
+            values = [int(word) for word in words[1:]]
+            for place in (0, 1, 6, 7):
+                values[place] += base if values[place] else 0
+            ticks.append(values)
         elif words and words[0] == "ENTER":
-            enters.append(int(words[1]))
+            enters.append(base + int(words[1]))
     begin, end = result["start_ns"], result["end_ns"]
     ticks = [tick for tick in ticks if begin <= tick[0] <= end]
     grown = [tick for tick in ticks if tick[6]]

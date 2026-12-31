@@ -40,7 +40,7 @@ jobs:
           install -m 755 benchmarks/bazel-bin/reburst_server "$RUNNER_TEMP/bin/plain"
           cp "$RUNNER_TEMP/bin/plain" "$RUNNER_TEMP/bin/plain-copy"
           build traced benchmarks/reburst/trace.patch
-          sha256sum "$RUNNER_TEMP"/bin/* | tee "$RUNNER_TEMP/bin/SHA256SUMS"
+          (cd "$RUNNER_TEMP/bin" && sha256sum load plain plain-copy traced > SHA256SUMS && cat SHA256SUMS)
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: reburst-bin
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -o pipefail
           chmod +x "$RUNNER_TEMP"/bin/*
-          (cd "$RUNNER_TEMP/bin" && sed "s#$RUNNER_TEMP/bin/##" SHA256SUMS | sha256sum -c -)
+          (cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS)
           { lscpu; uname -a; cat /sys/kernel/mm/transparent_hugepage/enabled; } | tee "$RUNNER_TEMP/host.txt"
           sudo ip netns add side
           sudo ip -n side link set lo up

@@ -3,6 +3,7 @@
 // The server writes the times of its handler into the body, on the same monotonic clock.
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
 #include <sched.h>
@@ -27,6 +28,7 @@ static struct sample *samples;
 static int client_count, per_client, loop_count;
 static struct sockaddr_in address;
 static pthread_barrier_t barrier;
+static int64_t base;  // The start of the server, on this clock.
 
 static void fail(const char *what) { perror(what); exit(1); }
 
@@ -73,8 +75,8 @@ static int complete(struct client *c) {
     if (length > BODY || body[20] != ' ') { fputs("unexpected body\n", stderr); exit(1); }
     struct sample *s = &c->samples[c->done];
     s->received = now();
-    s->entered = strtoll(body, NULL, 10);
-    s->left = strtoll(body + 21, NULL, 10);
+    s->entered = base + strtoll(body, NULL, 10);
+    s->left = base + strtoll(body + 21, NULL, 10);
     if (s->sent > s->entered || s->entered > s->left || s->left > s->received) { fputs("times are out of order\n", stderr); exit(1); }
     return 1;
 }
@@ -128,10 +130,11 @@ static void *run(void *argument) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 6) { fputs("usage: load PORT CLIENTS REQUESTS_PER_CLIENT OUTPUT CPU...\n", stderr); return 2; }
-    client_count = atoi(argv[2]);
-    per_client = atoi(argv[3]);
-    loop_count = argc - 5;
+    if (argc < 7) { fputs("usage: load PORT SERVER_START_NS CLIENTS REQUESTS_PER_CLIENT OUTPUT CPU...\n", stderr); return 2; }
+    base = strtoll(argv[2], NULL, 10);
+    client_count = atoi(argv[3]);
+    per_client = atoi(argv[4]);
+    loop_count = argc - 6;
     if (client_count < 1 || per_client < 1) return 2;
     address = (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons((uint16_t)atoi(argv[1])), .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     size_t total = (size_t)client_count * (size_t)per_client;
@@ -142,9 +145,12 @@ int main(int argc, char **argv) {
     // A page fault inside the measurement would count as latency.
     memset(samples, 1, total * sizeof *samples);
     for (int i = 0; i < client_count; ++i) clients[i].samples = samples + (size_t)i * (size_t)per_client;
+    // Grow the descriptor table before there are threads. Growing a shared table waits for an RCU grace period (#799).
+    int high = fcntl(0, F_DUPFD_CLOEXEC, 2 * client_count + 64);
+    if (high < 0 || close(high)) fail("descriptor table");
     pthread_barrier_init(&barrier, NULL, (unsigned)loop_count + 1);
     for (int i = 0; i < loop_count; ++i) {
-        loops[i] = (struct loop){.index = i, .cpu = atoi(argv[5 + i])};
+        loops[i] = (struct loop){.index = i, .cpu = atoi(argv[6 + i])};
         if (pthread_create(&loops[i].thread, NULL, run, &loops[i])) fail("pthread_create");
     }
     struct rusage before, after;
@@ -154,7 +160,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < loop_count; ++i) pthread_join(loops[i].thread, NULL);
     int64_t end = now();
     getrusage(RUSAGE_SELF, &after);
-    FILE *file = fopen(argv[4], "wb");
+    FILE *file = fopen(argv[5], "wb");
     if (!file || fwrite(samples, sizeof *samples, total, file) != total || fclose(file)) fail("output");
     #define CPU_US(u) ((u.ru_utime.tv_sec + u.ru_stime.tv_sec) * 1000000L + u.ru_utime.tv_usec + u.ru_stime.tv_usec)
     printf("{\"start_ns\":%lld,\"end_ns\":%lld,\"client_cpu_us\":%ld}\n", (long long)start, (long long)end, CPU_US(after) - CPU_US(before));
