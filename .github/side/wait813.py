@@ -2,7 +2,13 @@
 
 Arguments: directory with the binaries, output directory, number of this runner.
 Every arm runs plain (process CPU only), sampled (on-CPU stacks of the server CPUs) and counted (system calls).
-The binaries are the same in all three modes, so plain against sampled and counted is the cost of the observer."""
+The binaries are the same in all three modes, so plain against sampled and counted is the cost of the observer.
+
+Rule for a candidate, fixed before its first run, on paired differences within one runner over plain samples:
+- wait1: CPU per request at least 10% lower, and lower on at least 7 of 8 runners.
+- wait20: CPU per request lower, and lower on at least 7 of 8 runners.
+- The median A/A difference of `same` against `fang` stays within 2% in every cell, or the run is not used.
+- none: CPU within the A/A range. P99, requests/s and peak RSS nowhere worse than the A/A range."""
 import collections, gzip, json, os, re, signal, subprocess, sys, time
 from pathlib import Path
 
@@ -13,9 +19,9 @@ HZ = 1999
 CALLS = ("timerfd_create", "timerfd_settime", "read", "close", "epoll_ctl", "epoll_wait", "epoll_pwait", "epoll_pwait2", "futex",
          "recvfrom", "sendto", "write", "writev", "accept4", "poll", "setsockopt", "fcntl", "shutdown")
 CELLS = {
-    "wait1": ("json", 256, dict(wait_ms=1, batch=16, requests=131072)),
+    "wait1": ("json", 256, dict(wait_ms=1, batch=16, requests=262144)),
     "wait20": ("json", 1024, dict(wait_ms=20, batch=64, requests=32768, rate=8000)),
-    "none": ("json", 256, dict(wait_ms=0, batch=16, requests=131072)),
+    "none": ("json", 256, dict(wait_ms=0, batch=16, requests=262144)),
 }
 plain_phase, mode = run.request_phase, "plain"
 FRAME = re.compile(r"^\s+[0-9a-f]+ (.+?)(?:\+0x[0-9a-f]+)?(?: \((.*)\))?$")
@@ -87,15 +93,16 @@ def main():
     places = run.placements(sorted(os.sched_getaffinity(0)))
     run.request_phase = observed_phase
     env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"], "LANG": "C"}
-    work = [(arm, kind) for kind in ("plain", "sampled", "counted") for arm in arms if kind == "plain" or arm != "same"]
-    turn = runner % len(work)
-    work = work[turn:] + work[:turn]
-    if runner % 2:
-        work.reverse()
+    turn = runner % len(arms)
+    order = arms[turn:] + arms[:turn]
+    # The second plain pass runs in the opposite order, so a slow drift of the machine cancels out.
+    work = [(arm, "plain") for arm in order]
+    work += [(arm, kind) for kind in ("sampled", "counted") for arm in order if arm != "same"]
+    work += [(arm, "plain") for arm in reversed(order)]
     with gzip.open(output / "samples.jsonl.gz", "wt") as out:
         for cell, (workload, clients, options) in CELLS.items():
-            for arm, mode in work:
-                options = dict(CELLS[cell][2], variant=f"{cell}-{mode}", stagger_ms=0, trace=False, extended_tail=True, cpus=places["split"])
+            for number, (arm, mode) in enumerate(work):
+                options = dict(CELLS[cell][2], variant=f"{cell}-{mode}-{number}", stagger_ms=0, trace=False, extended_tail=True, cpus=places["split"])
                 if arm != "axum":
                     options.update(workers=64)
                     if options["wait_ms"]:
