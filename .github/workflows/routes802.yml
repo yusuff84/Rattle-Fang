@@ -37,6 +37,7 @@ jobs:
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:routing_loopback_test //:group_example_test //:compose_example_test //:compose_serving_test //:request_log_example_test //:cors_example_test
   harness:
+    if: ${{ !contains(github.event.head_commit.message, '[many]') }}
     strategy:
       fail-fast: false
       matrix:
@@ -141,3 +142,31 @@ jobs:
         with:
           name: routes802-wire-${{ github.run_id }}
           path: ${{ runner.temp }}/keep
+  many:
+    if: ${{ contains(github.event.head_commit.message, '[many]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false}
+      - name: Fetch the harnesses of the two earlier runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dir="$RUNNER_TEMP/harness"; mkdir "$dir"
+          get() { gh run download "$1" --name "harness-$2" --dir "$RUNNER_TEMP/$3"; for kind in harness list; do cp "$RUNNER_TEMP/$3/$2.$kind" "$dir/$3.$kind"; done; }
+          get 53049155491 base base
+          get 53045258048 index moved
+          get 53049155491 index inplace
+          chmod 755 "$dir"/*.harness
+          sha256sum "$dir"/*.harness
+      - name: Measure
+        run: |
+          out="$RUNNER_TEMP/out"; mkdir "$out"
+          { lscpu; uname -r; sha256sum "$RUNNER_TEMP"/harness/*.harness; git rev-parse HEAD; } > "$out/host.txt"
+          time bash .github/side/routes/many.sh "$RUNNER_TEMP/harness" "$out"
+      - if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: routes802-many-${{ github.run_id }}
+          path: ${{ runner.temp }}/out
