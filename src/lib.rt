@@ -415,6 +415,18 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(held);
     match wire {
         Wire::Buffered(wire, next) => {
+            // The last response and the end of the stream can share a segment.
+            if matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream) {
+                let sent = match readiness::send_before_close(stream, &wire) {
+                    Ok(count) => count,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+                    Err(_) => return None,
+                };
+                if sent == wire.len() { return Some(Next::Close); }
+                let start = Instant::try_now().ok()?;
+                write_rest(stream, &wire, sent, false, || remaining(start, config.write_timeout, config.write_timeout))?;
+                return Some(if readiness::is_readable(stream) { Next::StagedClose } else { Next::Close });
+            }
             let reuse = send_response(stream, &wire, matches!(next, Next::Request), config)?;
             if reuse { return Some(Next::Request); }
             // Closing with unread bytes would reset the response.
