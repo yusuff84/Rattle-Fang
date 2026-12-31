@@ -22,6 +22,7 @@ const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
+const DONT_WAIT_OR_SIGNAL_YET: u32 = 0xc040;
 const PEEK_WITHOUT_WAITING: u32 = 0x42;
 const INTERRUPTED: isize = -4;
 
@@ -403,6 +404,18 @@ fn peek(stream: &TcpStream) -> io::Result<usize> {
 /// Send what the socket buffer takes now. `WouldBlock` means that it is full.
 pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL, None, 0))
+}
+
+/// Send like `send`, but let the kernel hold a last part that does not fill a segment. The end of the stream sends it.
+pub(super) fn send_last(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL_YET, None, 0))
+}
+
+/// Send a byte that stays unread. No look at the peer's socket shows it, like a byte that arrives after the last look.
+#[cfg(test)]
+pub(super) fn send_urgent(stream: &TcpStream) {
+    const URGENT: u32 = 1;
+    assert_eq!(linux::sendto(stream.as_raw_fd() as u32, b"x", URGENT, None, 0), 1);
 }
 
 #[test]

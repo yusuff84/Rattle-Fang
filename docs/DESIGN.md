@@ -316,6 +316,8 @@ When a persistent connection ends after any completed response write, Fang shuts
 
 A request with a `close` token in `Connection` is the last one that its client sends. After a complete buffered response to it, either server closes the socket at once unless more bytes have already arrived. Closing with unread bytes would reset the connection and could discard the response.
 
+The end of a connection usually shares a segment with the end of its last response, so the client wakes once for both. This applies to complete buffered responses. Fang lets the kernel hold the part of the response that does not fill a segment, and ends the stream at once. It does so even right before it closes the socket, because a close with unread bytes discards what the kernel still holds.
+
 ### Response metadata
 
 Fang emits fields in insertion order. Across all helpers, metadata is limited to 32 lines and 8,192 bytes, counting each `name: value` and CRLF but not the status line or framing. Failed additions leave the response unchanged.
