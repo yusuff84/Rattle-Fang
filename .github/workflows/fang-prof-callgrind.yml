@@ -1,0 +1,126 @@
+name: Executed work report
+
+# A diagnostic without a budget. It fails only when it cannot collect or read the counts.
+on:
+  pull_request:
+    paths:
+      - 'tools/fang-prof/callgrind_*.py'
+      - 'tools/fang-prof/test_callgrind_report.py'
+      - 'tools/fang-prof/elf_layout.py'
+      - '.github/workflows/fang-prof-callgrind.yml'
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Full commit hash of the baseline
+        type: string
+        required: true
+      candidate:
+        description: Full commit hash of the candidate
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  report:
+    name: Executed work report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # A pull request measures its own fixture twice, which shows how much the counts vary without a change.
+      BASELINE: ${{ inputs.baseline || github.event.pull_request.head.sha }}
+      CANDIDATE: ${{ inputs.candidate || github.event.pull_request.head.sha }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Require full commit hashes
+        run: '[[ "$BASELINE" =~ ^[0-9a-f]{40}$ && "$CANDIDATE" =~ ^[0-9a-f]{40}$ ]]'
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Test the collector and the report
+        run: python3 -I tools/fang-prof/test_callgrind_report.py
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.BASELINE }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: env.CANDIDATE != env.BASELINE
+        with:
+          ref: ${{ env.CANDIDATE }}
+          path: candidate
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Restore the standard library proofs checked on master
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/rattle-proofs
+          key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
+      - name: Let Bazel reuse the restored proofs
+        if: github.event_name == 'pull_request'
+        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the proof-enabled O3 fixture of each revision
+        run: |
+          mkdir "$RUNNER_TEMP/executed-work"
+          for side in baseline candidate; do
+            if [[ -d "$side" ]]; then
+              cd "$GITHUB_WORKSPACE/$side/tools/fang-prof"
+              test "$(git rev-parse HEAD)" = "$([[ $side == baseline ]] && echo "$BASELINE" || echo "$CANDIDATE")"
+              test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+              bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:profile_fixture
+              install -m 755 bazel-bin/profile_fixture "$RUNNER_TEMP/$side-server"
+              cd "$GITHUB_WORKSPACE"
+            else
+              cp "$RUNNER_TEMP/baseline-server" "$RUNNER_TEMP/$side-server"
+            fi
+          done
+          printf '{"baseline": "%s", "candidate": "%s"}\n' "$BASELINE" "$CANDIDATE" > "$RUNNER_TEMP/executed-work/revisions.json"
+          sha256sum "$RUNNER_TEMP"/*-server
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+          valgrind --version
+      - name: Collect and compare
+        run: |
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          {
+            printf 'POST /buffer HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16384\r\n\r\n'
+            head -c 16384 /dev/zero | tr '\0' b
+          } > "$RUNNER_TEMP/buffer-request"
+          cd "$RUNNER_TEMP/executed-work"
+          for workload in fast buffer; do
+            source=(--path /fast)
+            if [[ "$workload" == buffer ]]; then source=(--request "$RUNNER_TEMP/buffer-request"); fi
+            for side in baseline candidate; do
+              python3 -I "$GITHUB_WORKSPACE/tools/fang-prof/callgrind_collect.py" --server "$RUNNER_TEMP/$side-server" \
+                --loader "$RUNNER_TEMP/loader" "${source[@]}" --name "$workload" --output "$workload-$side"
+              python3 -I "$GITHUB_WORKSPACE/tools/fang-prof/callgrind_report.py" report "$workload-$side" \
+                --output "$workload-$side-report"
+            done
+            python3 -I "$GITHUB_WORKSPACE/tools/fang-prof/callgrind_report.py" compare "$workload-baseline" "$workload-candidate" \
+              --output "$workload-comparison"
+            cat "$workload-candidate-report/callgrind-report.md" "$workload-comparison/callgrind-comparison.md" >> "$GITHUB_STEP_SUMMARY"
+          done
+      # The original profiles, images and logs let another reader compute the reports again.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: executed-work-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/executed-work
+          if-no-files-found: error
+          retention-days: 30
