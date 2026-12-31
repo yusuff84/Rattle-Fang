@@ -26,6 +26,7 @@ SLOW = {
 }
 REPETITIONS = {50: 6, 65: 8, 80: 12}  # P99 varies more at high load.
 SLOW_REPETITIONS = 8
+SIZES = {"slow": 2 * run.RATE_REQUESTS, "new": run.RATE_REQUESTS // 2, "busy": run.RATE_REQUESTS // 2}  # Slow work is rare. The other two serve fewer requests per second.
 
 
 def cells(part):
@@ -42,7 +43,7 @@ def cells(part):
 
 def servers(part, cell):
     """Each server and its copy. Axum has no comparable handler that blocks, so the cells with slow handlers compare the versions of Fang only."""
-    names = [name for name in SERVERS[part] if not (cell.group == "slow" and name == "axum")]
+    names = [name for name in SERVERS[part] if not (cell.group == "slow" and name == "axum") and not (cell.group == "capacity" and cell.side and name not in CALIBRATED)]
     return [arm for name in names for arm in (name, f"{name}-copy")]
 
 
@@ -162,7 +163,8 @@ def options(part, cell, places, variant, smoke, **rest):
         plain = run.rate_options(places, "shared", variant, **rest)
     else:
         plain = apart.options(places, 1 if part == "one" else 2, variant, cell.clients, **rest)
-    requests = min(run.RATE_REQUESTS * (2 if cell.group == "slow" else 1), cell.clients * apart.MAX_REQUESTS_PER_CLIENT)
+    size = "busy" if cell.side == "neighbor" else "new" if cell.mode == NEW else cell.group
+    requests = min(SIZES.get(size, run.RATE_REQUESTS), cell.clients * apart.MAX_REQUESTS_PER_CLIENT)
     if smoke:
         requests //= 8
     return dict(plain, spin=cell.polls, requests=requests, batch=1 if cell.mode == NEW else run.RATE_BATCH)
