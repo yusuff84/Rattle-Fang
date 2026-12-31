@@ -1,0 +1,108 @@
+name: Chunked body reads (diagnostics, #801)
+
+on:
+  push:
+    branches: [measure/801-chunked]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: measure-801-chunked
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        side: [base, change]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      BASE: 82565bd0
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - if: matrix.side == 'base'
+        run: |
+          git fetch -q https://github.com/hvckfy/Rattle-Fang master
+          git checkout "$BASE" -- src
+          git diff --stat "$BASE" -- src
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: server
+        with:
+          path: server
+          key: chunked-801-${{ matrix.side }}-${{ hashFiles('src/**', 'benchmarks/*.rt', 'benchmarks/*.bazel') }}
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        if: steps.server.outputs.cache-hit != 'true'
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the proof-enabled O3 server
+        if: steps.server.outputs.cache-hit != 'true'
+        working-directory: benchmarks
+        run: |
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          mkdir ../server
+          install -m 755 bazel-bin/fang_server "../server/${{ matrix.side }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: server-${{ matrix.side }}
+          path: server
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - run: |
+          bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
+            //:protocol_test //tests:exchange_loopback_test
+
+  compare:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [1, 2]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: server-*
+          merge-multiple: true
+          path: servers
+      - run: |
+          chmod +x servers/*
+          gcc -O2 -Wall -Wextra -Werror -pthread -o servers/upload diag801/upload.c
+          ulimit -Sn 8192
+          sudo sysctl -w net.netfilter.nf_conntrack_max=1048576
+          mkdir out
+          { sha256sum servers/*; uname -a; lscpu; } > out/host.txt
+          python3 diag801/chunked.py --first change=servers/change --second base=servers/base --client servers/upload \
+            --output out --clients 1,16 --repetitions 16 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: compare-${{ matrix.host }}
+          path: out
