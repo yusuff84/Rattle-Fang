@@ -1099,7 +1099,10 @@ def compare(workload, mode, clients, samples, target):
     }
 
 
-CLIENT_VERSION_PREFIX = "fang-http-client 1 linux epoll "
+# Version 1 enlarged its descriptor table while its threads opened sockets, and counted that wait as latency of their first requests.
+CLIENT_VERSION_PREFIX = "fang-http-client 2 linux epoll "
+# Saved results of version 1 stay valid evidence of their own runs.
+SAVED_CLIENT_VERSION_PREFIXES = ("fang-http-client 1 linux epoll ", CLIENT_VERSION_PREFIX)
 
 
 def metadata(cpus, binaries, output, *, historical_go_client=False):

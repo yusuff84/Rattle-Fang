@@ -557,7 +557,7 @@ class FangOnlyTests(unittest.TestCase):
     def test_fang_only_metadata_never_queries_foreign_binaries_or_rustc(self):
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.subprocess.run") as run, \
-                patch("run.subprocess.check_output", return_value="fang-http-client 1 linux epoll test\n") as output, \
+                patch("run.subprocess.check_output", return_value="fang-http-client 2 linux epoll test\n") as output, \
                 patch("run.platform.uname") as uname, \
                 patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
             uname.return_value._asdict.return_value = {"system": "Linux"}
@@ -576,16 +576,17 @@ class FangOnlyTests(unittest.TestCase):
     def test_only_go_images_are_examined_by_go(self):
         with tempfile.TemporaryDirectory() as temp, \
                 patch("run.subprocess.run") as run, \
-                patch("run.subprocess.check_output", return_value="fang-http-client 1 linux epoll test\n") as output, \
+                patch("run.subprocess.check_output", return_value="fang-http-client 2 linux epoll test\n") as output, \
                 patch("run.platform.uname") as uname, \
                 patch.dict("run.os.environ", {"RATTLE_COMMIT": "test"}):
             uname.return_value._asdict.return_value = {"system": "Linux"}
             native = {"client": Path(temp) / "client", "gin": Path(temp) / "gin"}
             metadata([0, 1], native, Path(temp))
             self.assertEqual(run.call_args.args[0], ["go", "version", "-m", native["gin"]])
-            output.return_value = "old\n"
-            with self.assertRaisesRegex(ValueError, "client version"):
-                metadata([0, 1], native, Path(temp))
+            for outdated in ("old\n", "fang-http-client 1 linux epoll test\n"):
+                output.return_value = outdated
+                with self.subTest(version=outdated), self.assertRaisesRegex(ValueError, "client version"):
+                    metadata([0, 1], native, Path(temp))
             result = metadata([0, 1], {"client": native["client"]}, Path(temp), historical_go_client=True)
             self.assertEqual(run.call_args.args[0], ["go", "version", "-m", native["client"]])
             self.assertNotIn("client_version", result)
