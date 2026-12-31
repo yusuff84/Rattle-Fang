@@ -9,8 +9,8 @@ use std::time::Duration;
 fn main() -> io::Result<()> {
     let mut app = App::new();
     app.get(b"/health", |_, _| Response::text("ok"))?;
-    app.get(b"/middle", |_, _| Response::new(fang::Status::Ok, vec![b'x'; 4096]).ok_or("invalid response"))?;
-    app.get(b"/larger", |_, _| Response::new(fang::Status::Ok, vec![b'x'; 40000]).ok_or("invalid response"))?;
+    app.get(b"/middle", |_, _| Response::new(fang::Status::Ok, vec![b'x'; 4096]).ok_or(fang::ApplicationError::Internal))?;
+    app.get(b"/larger", |_, _| Response::new(fang::Status::Ok, vec![b'x'; 40000]).ok_or(fang::ApplicationError::Internal))?;
     app.get(b"/nobody", |_, _| Ok(Response::no_content()))?;
     let router = app.into_router()?;
     let server = Http2Server::bind("127.0.0.1:0", Http2Config { connections: 64, workers: 4, drain_timeout: Duration::from_secs(2) })?;
