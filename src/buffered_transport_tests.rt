@@ -40,6 +40,73 @@ fn chunked_fills_preserve_the_body_and_following_request_at_the_limit() {
     check_chunked_fills(2048, b"401", 0);
     // An odd first span must not determine later capacity doublings.
     check_chunked_fills(2051, b"404", 913);
+    // The rest of a long chunk is read straight into the body, also when each read returns little.
+    check_chunked_fills(9000, b"1f29", 0);
+}
+
+/// Answers each read with all that fits, and records the space that each read offers.
+struct Eager<'a> {
+    input: &'a [u8],
+    offset: usize,
+    spaces: Vec<usize>,
+}
+
+impl BufferedHttpTransport for Eager<'_> {
+    fn read_with_timeout(&mut self, data: &mut [u8], _: Duration) -> io::Result<usize> {
+        let count = data.len().min(self.input.len() - self.offset);
+        data[..count].copy_from_slice(&self.input[self.offset..self.offset + count]);
+        self.offset += count;
+        self.spaces.push(data.len());
+        Ok(count)
+    }
+
+    fn write_with_timeout(&mut self, _: &[u8], _: Duration) -> io::Result<usize> { Err(io::ErrorKind::Unsupported.into()) }
+}
+
+#[test]
+fn long_chunks_are_read_into_the_reserved_body() {
+    use crate::{read_body, read_head, BodyBudget, Input, Progress, Reservation};
+    use std::cell::Cell;
+
+    let mut wire = b"POST / HTTP/1.1\r\nHost:x\r\nTransfer-Encoding: chunked\r\n\r\n4000\r\n".to_vec();
+    let head_size = wire.len();
+    for i in 0..16384 { wire.push((i % 251) as u8); }
+    wire.extend_from_slice(b"\r\n0\r\n\r\nGET");
+    // The size of the budget, the bytes that arrive, the reads that are allowed, and whether the body is complete.
+    for (bytes, arrived, allowed, complete) in [
+        (16384, wire.len(), 100, true), (16383, wire.len(), 100, false),
+        (16384, head_size + 9000, 100, false), (16384, wire.len(), 5, false),
+    ] {
+        let mut stream = Eager { input: &wire[..arrived], offset: 0, spaces: Vec::new() };
+        let mut input = Input { bytes: [0; 1024], next: 0, end: 0, seen: None };
+        let mut start = None;
+        let config = ServerConfig { request_body_limit: 16384, ..ServerConfig::default() };
+        let budget = BodyBudget::new(bytes);
+        let mut held = Reservation::new(Some(&budget));
+        let reads = Cell::new(0);
+        let may_read = || { reads.set(reads.get() + 1); reads.get() <= allowed };
+        let (head, decision) = read_head(&mut stream, &mut input, &mut start, true, &config, may_read, false).unwrap();
+        let result = read_body(&mut stream, &mut input, &mut start, &config, &mut held,
+            || { reads.set(reads.get() + 1); reads.get() <= allowed }, &head, decision);
+        if complete {
+            let Some(Progress::Complete(_, request)) = result else { panic!("missing chunked request") };
+            assert_eq!(request.body(), &wire[head_size..head_size + 16384]);
+            assert_eq!(request.body.capacity(), 16384);
+            // Without the direct reads, 17 fills of 1,024 bytes would be necessary.
+            assert!(stream.spaces.len() <= 9);
+            // The bytes after the message stay in the input buffer.
+            assert_eq!(&input.bytes[input.next..input.end], b"GET");
+        } else if bytes < 16384 {
+            assert!(matches!(result, Some(Progress::Busy(false))));
+            // No read ends after the reservation, except the fill that shows that more payload comes.
+            assert!(stream.offset <= head_size + 8192 + 1024);
+        } else {
+            assert!(result.is_none());
+            assert!(stream.spaces.len() <= allowed);
+        }
+        drop(held);
+        assert_eq!(budget.left(), bytes);
+    }
 }
 
 fn check_chunked_fills(limit: usize, second: &[u8], first: usize) {
