@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 04a4d702a06905967dae40ac8f187588f2f7f08f
+          ref: 25532a2cffe8ea1bd5aa1fbfb90403fd38b40534
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -52,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 04a4d702a06905967dae40ac8f187588f2f7f08f
+          ref: 25532a2cffe8ea1bd5aa1fbfb90403fd38b40534
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
