@@ -16,7 +16,7 @@ pub use self::multipart::{MultipartEvent, MultipartStream, MultipartStreamError}
 pub use self::ranges::ByteRange;
 
 use self::framing::{Coding, Field, Fields, Name, Verdict};
-use self::head_lines::{Lines, Step};
+use self::head_lines::{HEADER_LIMIT, Lines, Step};
 use self::whitespace::ows;
 pub(crate) use self::whitespace::trim_ows;
 use crate::{hex, ApplicationError, InputError, InputErrorKind, JsonError, JsonLimits, JsonObject, JsonRecordError,
@@ -31,6 +31,8 @@ use std::time::{Duration, Instant};
 
 pub(super) use self::head_lines::LINE_LIMIT;
 pub(crate) use self::unsigned::parse_u64;
+/// The first capacity of `Request::head`. Heads without cookies or proxy fields usually fit.
+const HEAD_CAPACITY: usize = 512;
 const PAIR_LIMIT: usize = 32;
 const COOKIE_LIMIT: usize = 64;
 const METADATA_LINES: usize = 32;
@@ -87,16 +89,46 @@ impl Signal {
     }
 }
 
+/// One field in `Request::head`: its name, then its value. An HTTP/1 head has at most `HEAD_LIMIT` bytes, so every
+/// position fits.
+#[derive(Clone, Copy)]
+struct FieldRange { name: u16, value: u16, end: u16 }
+
+/// The fields of a request in wire order.
+enum RequestFields {
+    /// HTTP/1 fields, which lie in `Request::head`.
+    Ranges(Vec<FieldRange>),
+    /// HTTP/2 fields, as the HPACK decoder made them.
+    Owned(Vec<(Vec<u8>, Vec<u8>)>),
+}
+
+/// Borrows each field of a request as a name and a value.
+struct FieldPairs<'a> { request: &'a Request, next: usize }
+
+impl<'a> Iterator for FieldPairs<'a> {
+    type Item = (&'a [u8], &'a [u8]);
+
+    fn next(&mut self) -> Option<(&'a [u8], &'a [u8])> {
+        let request = self.request;
+        let field = request.field(self.next)?;
+        self.next += 1;
+        Some(field)
+    }
+}
+
 /// Read-only request data borrowed by middleware and route handlers.
 pub struct Request {
     signal: Signal,
     peer: Option<SocketAddr>,
     pub(super) client: Option<IpAddr>,
-    method: Vec<u8>,
-    target: Vec<u8>,
+    /// The method, then the target, then the names and values that `RequestFields::Ranges` locates.
+    head: Vec<u8>,
+    method_end: usize,
+    target_end: usize,
+    /// The length of the path in the target.
     path_end: usize,
     pub(super) captures: Vec<(Vec<u8>, usize, usize)>,
-    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    fields: RequestFields,
     pub(super) body: Vec<u8>,
     pub(super) upgrade: bool,
     pub(super) http2: Option<Box<crate::Http2Context>>,
@@ -108,7 +140,7 @@ impl Request {
     pub(super) fn permits_reuse(&self, version: Version) -> bool {
         if self.upgrade { return false; }
         let mut reuse = matches!(version, Version::V11);
-        for (name, value) in &self.headers {
+        for (name, value) in self.fields() {
             if !name.eq_ignore_ascii_case(b"Connection") { continue; }
             for option in value.split(|b| *b == b',') {
                 let option = trim_ows(option);
@@ -122,7 +154,7 @@ impl Request {
 
     /// Whether the client announced that it sends nothing after this request.
     pub(super) fn is_last(&self) -> bool {
-        for (name, value) in &self.headers {
+        for (name, value) in self.fields() {
             if !name.eq_ignore_ascii_case(b"Connection") { continue; }
             for option in value.split(|b| *b == b',') {
                 if trim_ows(option).eq_ignore_ascii_case(b"close") { return true; }
@@ -132,9 +164,55 @@ impl Request {
     }
 
     fn from_line(method: &[u8], target: &[u8]) -> Self {
+        let mut head = Vec::with_capacity(HEAD_CAPACITY);
+        head.extend_from_bytes(method);
+        Self::from_parts(head, target, RequestFields::Ranges(Vec::with_capacity(HEADER_LIMIT)))
+    }
+
+    /// `head` holds the method.
+    fn from_parts(mut head: Vec<u8>, target: &[u8], fields: RequestFields) -> Self {
         let path_end = target.iter().position(|b| *b == b'?').unwrap_or(target.len());
-        Self { signal: Signal::default(), peer: None, client: None, method: method.to_vec(), target: target.to_vec(), path_end, captures: Vec::new(),
-            headers: Vec::new(), body: Vec::new(), upgrade: false, http2: None }
+        let method_end = head.len();
+        head.extend_from_bytes(target);
+        let target_end = head.len();
+        Self { signal: Signal::default(), peer: None, client: None, head, method_end, target_end, path_end,
+            captures: Vec::new(), fields, body: Vec::new(), upgrade: false, http2: None }
+    }
+
+    /// Append one field after the others.
+    fn push_field(&mut self, name: &[u8], value: &[u8]) {
+        match &mut self.fields {
+            RequestFields::Ranges(ranges) => {
+                let start = self.head.len();
+                let middle = start + name.len();
+                self.head.extend_from_bytes(name);
+                self.head.extend_from_bytes(value);
+                ranges.push(FieldRange { name: start as u16, value: middle as u16, end: (middle + value.len()) as u16 });
+            }
+            RequestFields::Owned(fields) => fields.push((name.to_vec(), value.to_vec())),
+        }
+    }
+
+    fn field(&self, index: usize) -> Option<(&[u8], &[u8])> {
+        match &self.fields {
+            RequestFields::Ranges(ranges) => {
+                let range = ranges.get(index)?;
+                let value = range.value as usize;
+                Some((&self.head[range.name as usize..value], &self.head[value..range.end as usize]))
+            }
+            RequestFields::Owned(fields) => {
+                let (name, value) = fields.get(index)?;
+                Some((name.as_slice(), value.as_slice()))
+            }
+        }
+    }
+
+    fn fields(&self) -> FieldPairs<'_> { FieldPairs { request: self, next: 0 } }
+
+    #[cfg(test)]
+    fn clear_fields(&mut self) {
+        self.head.truncate(self.target_end);
+        self.fields = RequestFields::Ranges(Vec::new());
     }
 
     /// Internal transport bridge: HTTP/2 validates all field semantics and
@@ -142,9 +220,8 @@ impl Request {
     /// uses this constructor, and pseudo-fields never enter ordinary headers.
     pub(super) fn from_http2_parts(method: Vec<u8>, target: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>,
         body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
-        let path_end = target.iter().position(|byte| *byte == b'?').unwrap_or(target.len());
-        let mut request = Self { signal: Signal::default(), peer: None, client: None, method, target, path_end,
-            captures: Vec::new(), headers, body, upgrade: false, http2: None };
+        let mut request = Self::from_parts(method, &target, RequestFields::Owned(headers));
+        request.body = body;
         request.set_peer(peer);
         request
     }
@@ -205,14 +282,17 @@ impl Request {
     /// Borrow validated initial HTTP/2 headers (not pseudo-fields or trailers).
     /// Host and Cookie use the documented normalized HTTP/2 mapping.
     pub fn http2_headers(&self) -> Option<&[(Vec<u8>, Vec<u8>)]> {
-        if self.http2.is_some() { Some(self.headers.as_slice()) } else { None }
+        match &self.fields {
+            RequestFields::Owned(fields) if self.http2.is_some() => Some(fields.as_slice()),
+            _ => None,
+        }
     }
 
     /// Return the original validated method token.
-    pub fn method(&self) -> &[u8] { &self.method }
+    pub fn method(&self) -> &[u8] { &self.head[..self.method_end] }
 
     /// Return the path bytes before the first literal query delimiter.
-    pub fn path(&self) -> &[u8] { &self.target[..self.path_end] }
+    pub fn path(&self) -> &[u8] { &self.target()[..self.path_end] }
 
     /// Borrow a winning pattern's raw path capture by case-sensitive name.
     pub fn param(&self, name: &[u8]) -> Option<&[u8]> {
@@ -236,7 +316,7 @@ impl Request {
     }
 
     /// Return the original validated origin-form target, including any query.
-    pub fn target(&self) -> &[u8] { &self.target }
+    pub fn target(&self) -> &[u8] { &self.head[self.method_end..self.target_end] }
 
     /// Borrow request body bytes. Chunked framing is decoded; absent or zero length yields an empty slice.
     pub fn body(&self) -> &[u8] { &self.body }
@@ -289,10 +369,10 @@ impl Request {
 
     fn has_media_type(&self, expected: &[u8]) -> bool {
         let mut found = false;
-        for (name, value) in &self.headers {
+        for (name, value) in self.fields() {
             if !name.eq_ignore_ascii_case(b"content-type") { continue; }
             let suffix = b"; charset=utf-8";
-            let media = if value.ends_with(suffix) { &value[..value.len() - suffix.len()] } else { value.as_slice() };
+            let media = if value.ends_with(suffix) { &value[..value.len() - suffix.len()] } else { value };
             if found || !media.eq_ignore_ascii_case(expected) { return false; }
             found = true;
         }
@@ -326,8 +406,8 @@ impl Request {
     /// Borrow the first matching value in wire order, including an empty value.
     /// Names ignore ASCII case. Use `unique_header` for singleton fields.
     pub fn header(&self, name: &[u8]) -> Option<&[u8]> {
-        for (field, value) in &self.headers {
-            if field.eq_ignore_ascii_case(name) { return Some(value.as_slice()); }
+        for (field, value) in self.fields() {
+            if field.eq_ignore_ascii_case(name) { return Some(value); }
         }
         None
     }
@@ -336,10 +416,10 @@ impl Request {
     /// A second occurrence is an error even when both values are identical.
     pub fn unique_header(&self, name: &[u8]) -> Result<Option<&[u8]>, RequestError> {
         let mut found = None;
-        for (field, value) in &self.headers {
+        for (field, value) in self.fields() {
             if field.eq_ignore_ascii_case(name) {
                 if found.is_some() { return Err("repeated header"); }
-                found = Some(value.as_slice());
+                found = Some(value);
             }
         }
         Ok(found)
@@ -351,8 +431,8 @@ impl Request {
     /// Borrow each matching field in wire order, without splitting comma lists.
     pub fn header_values<'a>(&'a self, name: &[u8]) -> Vec<&'a [u8]> {
         let mut values = Vec::new();
-        for (field, value) in &self.headers {
-            if field.eq_ignore_ascii_case(name) { values.push(value.as_slice()); }
+        for (field, value) in self.fields() {
+            if field.eq_ignore_ascii_case(name) { values.push(value); }
         }
         values
     }
@@ -372,9 +452,9 @@ impl Request {
         if method != b"GET" && method != b"HEAD" { return Ok(false); }
         let current = validators::parse_entity_tag(entity_tag).ok_or("invalid entity tag")?;
         let mut condition = validators::IfNoneMatch::new(current);
-        for (field, value) in &self.headers {
+        for (field, value) in self.fields() {
             if field.eq_ignore_ascii_case(b"If-None-Match") {
-                condition.observe(value.as_slice());
+                condition.observe(value);
             }
         }
         Ok(condition.decision() == validators::MatchDecision::Matched)
@@ -388,14 +468,14 @@ impl Request {
     /// This opt-in query does not read data or modify response metadata.
     pub fn byte_range(&self, length: u64, strong_etag: &[u8]) -> ByteRange {
         if self.method() != b"GET" { return ByteRange::Full; }
-        ranges::select(&self.headers, length, strong_etag)
+        ranges::select(self, length, strong_etag)
     }
 
     /// Borrow at most 64 ordered name and value pairs from all `Cookie` fields.
     /// Names are case-sensitive and can repeat. Values are raw, including any quotes.
     pub fn cookies(&self) -> Result<Vec<(&[u8], &[u8])>, RequestError> {
         let mut cookies = Vec::new();
-        for (field, value) in &self.headers {
+        for (field, value) in self.fields() {
             if !field.eq_ignore_ascii_case(b"Cookie") { continue; }
             for pair in value.split(|b| *b == b';') {
                 let pair = trim_ows(pair);
@@ -409,7 +489,8 @@ impl Request {
 
     /// Borrow the query after the first `?`, including an explicitly empty query.
     pub fn raw_query(&self) -> Option<&[u8]> {
-        if self.path_end == self.target.len() { None } else { Some(&self.target[self.path_end + 1..]) }
+        let target = self.target();
+        if self.path_end == target.len() { None } else { Some(&target[self.path_end + 1..]) }
     }
 
     /// Decode ordered form-style pairs without changing the routing target.
@@ -1560,7 +1641,7 @@ pub(super) fn valid_host(value: &[u8]) -> bool {
 }
 
 impl Fields {
-    fn accept(&mut self, line: &[u8], headers: &mut Vec<(Vec<u8>, Vec<u8>)>, routed: bool, version: Version,
+    fn accept(&mut self, line: &[u8], request: &mut Request, routed: bool, version: Version,
         allow_upgrade: bool, expectation: &mut Expectation) -> bool {
         let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
         let name = &line[..colon];
@@ -1582,7 +1663,7 @@ impl Fields {
                 if matches!(*expectation, Expectation::Absent) && matches!(version, Version::V11)
                     && value.eq_ignore_ascii_case(b"100-continue") {
                     *expectation = Expectation::Continue;
-                    headers.push((name.to_vec(), value.to_vec()));
+                    request.push_field(name, value);
                 } else {
                     *expectation = Expectation::Refuse;
                 }
@@ -1592,7 +1673,7 @@ impl Fields {
             Name::Other => Field::Other,
         };
         if !self.admit(field, routed, matches!(version, Version::V11), allow_upgrade) { return false; }
-        headers.push((name.to_vec(), trim_ows(value).to_vec()));
+        request.push_field(name, trim_ows(value));
         true
     }
 }
@@ -1671,7 +1752,7 @@ impl Head {
             }
             Step::Field => {
                 let Some((version, request)) = self.request.as_mut() else { return self.reject() };
-                if !self.fields.accept(&self.line, &mut request.headers, self.routed, *version,
+                if !self.fields.accept(&self.line, request, self.routed, *version,
                     self.allow_upgrade, &mut self.expectation) {
                     return self.reject();
                 }
@@ -2212,7 +2293,7 @@ fn every_head_of_up_to_three_fields_follows_the_framing_rules() {
                                 }
                                 Progress::Complete(version, request) => {
                                     assert_eq!(matches!(version, Version::V11), http11);
-                                    assert_eq!(request.headers.len(), count);
+                                    assert_eq!(request.fields().count(), count);
                                     Ruling::Complete { upgrade: request.upgrade, chunked: head.chunked(),
                                         length: head.length() }
                                 }
@@ -2256,8 +2337,8 @@ fn framing_rules_follow_exact_field_names_in_any_letter_case() {
                 Progress::Reject(false) => assert!(refused),
                 Progress::Complete(_, request) => {
                     assert!(!refused);
-                    assert_eq!(request.headers[1].0.as_slice(), name);
-                    assert_eq!(request.headers[1].1.as_slice(), b"-");
+                    assert_eq!(request.field(1).unwrap().0, name);
+                    assert_eq!(request.field(1).unwrap().1, b"-");
                 }
                 _ => panic!("the head is rejected or complete"),
             }
@@ -2293,10 +2374,9 @@ fn admitted_fields_keep_their_order_spelling_and_inner_whitespace() {
     let Progress::Complete(_, request) = progress else { panic!("expected a request") };
     let fields: &[(&[u8], &[u8])] = &[(b"hOsT", b"a"), (b"X-One", b"1  2"), (b"cOnTeNt-LeNgTh", b"0003"),
         (b"x-two", b""), (b"Transfer", b"chunked")];
-    assert_eq!(request.headers.len(), fields.len());
+    assert_eq!(request.fields().count(), fields.len());
     for index in 0..fields.len() {
-        assert_eq!(request.headers[index].0.as_slice(), fields[index].0);
-        assert_eq!(request.headers[index].1.as_slice(), fields[index].1);
+        assert_eq!(request.field(index), Some(fields[index]));
     }
     assert!(!head.chunked());
     assert_eq!(head.length(), 3);
@@ -2387,7 +2467,7 @@ fn outcome(decided: &(usize, Progress)) -> (usize, usize, Option<(Vec<u8>, Vec<(
     let (kind, request) = match &decided.1 {
         Progress::More => (0, None),
         Progress::Complete(version, request) => (if matches!(version, Version::V11) { 1 } else { 2 },
-            Some((request.target().to_vec(), request.headers.clone()))),
+            Some((request.target().to_vec(), request.fields().map(|(name, value)| (name.to_vec(), value.to_vec())).collect()))),
         Progress::Reject(head) => (if *head { 3 } else { 4 }, None),
         _ => (5, None),
     };
@@ -2450,10 +2530,10 @@ fn every_short_run_of_line_bytes_follows_the_line_rules() {
                     }
                     (Some((token, Some(fields))), Progress::Complete(Version::V10, request)) => {
                         assert_eq!(at, starts[token], "{:?}", wire);
-                        assert_eq!(request.headers.len(), fields.len());
-                        for (header, &content) in request.headers.iter().zip(&fields) {
-                            assert_eq!(header.0.as_slice(), b"x");
-                            assert_eq!(header.1, b"x:".repeat(content - 1));
+                        assert_eq!(request.fields().count(), fields.len());
+                        for (header, &content) in request.fields().zip(&fields) {
+                            assert_eq!(header.0, b"x");
+                            assert_eq!(header.1, b"x:".repeat(content - 1).as_slice());
                         }
                         if fields.len() == 2 { two_fields += 1; }
                     }
@@ -2483,7 +2563,7 @@ fn head_limits_count_every_byte() {
         if extra == 0 {
             assert_eq!(at, head_lines::HEAD_LIMIT - 1);
             let Progress::Complete(_, request) = decision else { panic!("expected the largest head") };
-            assert_eq!(request.headers[0].1.len(), head_lines::HEAD_LIMIT - 4 - b"GET / HTTP/1.0\r\nX:".len());
+            assert_eq!(request.field(0).unwrap().1.len(), head_lines::HEAD_LIMIT - 4 - b"GET / HTTP/1.0\r\nX:".len());
         } else {
             assert_eq!(at, head_lines::HEAD_LIMIT);
             assert!(matches!(decision, Progress::Reject(false)));
@@ -2509,7 +2589,7 @@ fn head_limits_count_every_byte() {
         if extra == 0 {
             assert_eq!(at, fields_end + 1);
             let Progress::Complete(_, request) = decision else { panic!("expected the most fields") };
-            assert_eq!(request.headers.len(), head_lines::HEADER_LIMIT);
+            assert_eq!(request.fields().count(), head_lines::HEADER_LIMIT);
         } else {
             assert_eq!(at, fields_end - 1);
             assert!(matches!(decision, Progress::Reject(false)));
@@ -2546,9 +2626,9 @@ fn every_non_delimiter_byte_is_checked_in_a_target_and_a_field_value() {
             match decide(&wire) {
                 (at, Progress::Complete(Version::V10, request)) if allowed => {
                     assert_eq!(at, wire.len() - 1);
-                    assert_eq!(request.headers.len(), 1);
+                    assert_eq!(request.fields().count(), 1);
                     let trimmed: &[u8] = if value.len() == 1 && (byte == b' ' || byte == b'\t') { b"" } else { value };
-                    assert_eq!(request.headers[0].1.as_slice(), trimmed);
+                    assert_eq!(request.field(0).unwrap().1, trimmed);
                 }
                 (at, Progress::Reject(false)) if !allowed => assert_eq!(at, wire.len() - 3),
                 _ => panic!("unexpected field decision for {:?}", wire),
@@ -2612,7 +2692,7 @@ fn field_value_bytes() {
         let mut fields = Fields::new();
         let line = [b'X', b':', b'a', byte, b'z'];
         let mut expectation = Expectation::Disabled;
-        assert_eq!(fields.accept(&line, &mut Vec::new(), false, Version::V10, false, &mut expectation),
+        assert_eq!(fields.accept(&line, &mut Request::from_line(b"GET", b"/"), false, Version::V10, false, &mut expectation),
             byte == 9 || (byte >= 32 && byte < 127));
     }
     assert!(matches!(parse(b"GET / HTTP/1.1\r\nHost: \texample.test\t \r\nContent-Length: \t00 \t\r\n\r\n"),
@@ -2955,7 +3035,7 @@ fn explicit_json_request_limits_preserve_media_grammar_and_default() {
     request.body.resize(limits.max_bytes() - 2, b'x');
     request.body.extend_from_slice(b"\"}");
     assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
-    request.headers.push((b"Content-Type".to_vec(), b"application/json; charset=utf-8".to_vec()));
+    request.push_field(b"Content-Type", b"application/json; charset=utf-8");
     assert!(matches!(request.json(), Err(JsonError::TooLarge)));
     assert!(request.json_tree().is_err());
     assert!(matches!(request.json_object(), Err(JsonRecordError::Document)));
@@ -2965,11 +3045,12 @@ fn explicit_json_request_limits_preserve_media_grammar_and_default() {
     let tree = request.json_tree_with_limits(limits).unwrap();
     assert_eq!(tree.root().field("text").unwrap().string().unwrap(), value);
     assert!(matches!(request.json_with_limits(JsonLimits::new(limits.max_bytes() - 1).unwrap()), Err(JsonError::TooLarge)));
-    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    request.push_field(b"content-type", b"application/json");
     assert!(matches!(request.json_with_limits(limits), Err(JsonError::MediaType)));
     assert!(matches!(request.json_object_with_limits(limits), Err(JsonRecordError::Document)));
     assert!(request.json_tree_with_limits(limits).is_err());
-    request.headers.pop();
+    request.clear_fields();
+    request.push_field(b"Content-Type", b"application/json; charset=utf-8");
     request.body = b"\"\\ud800\"".to_vec();
     assert!(matches!(request.json_with_limits(limits), Err(JsonError::Invalid)));
     assert!(request.json_tree_with_limits(limits).is_err());
@@ -3063,23 +3144,23 @@ fn form_pairs_require_one_matching_media_type() {
     assert_eq!(pairs[2].0.as_slice(), b"bare");
     assert!(pairs[2].1.is_empty());
     assert_eq!(pairs[3].1.as_slice(), b"a=b");
-    req.headers.push((b"Content-Type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    req.push_field(b"Content-Type", b"application/x-www-form-urlencoded");
     assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
-    req.headers.clear();
+    req.clear_fields();
     assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
     let invalid: &[&[u8]] = &[b"", b"application/json", b"application/x-www-form-urlencoded; charset=UTF-8",
         b"application/x-www-form-urlencoded;charset=utf-8", b"application/x-www-form-urlencoded, application/x-www-form-urlencoded"];
     for &value in invalid {
-        req.headers.push((b"content-type".to_vec(), value.to_vec()));
+        req.push_field(b"content-type", value);
         assert_eq!(req.form_pairs().err(), Some(INVALID_FORM));
-        req.headers.clear();
+        req.clear_fields();
     }
 }
 
 #[test]
 fn form_body_rejects_invalid_pairs_without_partial_results() {
     let mut req = Request::from_line(b"POST", b"/");
-    req.headers.push((b"content-type".to_vec(), b"application/x-www-form-urlencoded".to_vec()));
+    req.push_field(b"content-type", b"application/x-www-form-urlencoded");
     let invalid: &[&[u8]] = &[b"ok&=empty", b"ok&bad=%", b"ok&bad=%GG", b"ok&%00", b"ok&bad=%7F", b"ok&\x1f", b"ok&v=\x7f"];
     for &body in invalid {
         req.body = body.to_vec();
@@ -3435,7 +3516,7 @@ fn indexed_json_preserves_document_errors_after_index_exhaustion() {
     for _ in 1..8191 { request.body.extend_from_slice(b",0"); }
     request.body.push(b']');
     assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
-    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    request.push_field(b"Content-Type", b"application/json");
     assert_eq!(request.indexed_json(limits).unwrap().root().items().unwrap().len(), 8191);
     request.body.pop();
     request.body.extend_from_slice(b",0]");
@@ -3456,14 +3537,14 @@ fn indexed_json_preserves_document_errors_after_index_exhaustion() {
     let tree = request.indexed_json(limits).unwrap();
     let params = tree.root().field("params").unwrap();
     assert!(matches!(params.field("name"), Err(e) if e.kind() == InputErrorKind::Duplicate));
-    request.headers.push((b"content-type".to_vec(), b"application/json".to_vec()));
+    request.push_field(b"content-type", b"application/json");
     assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::MediaType))));
 }
 
 #[test]
 fn indexed_json_validates_the_first_unindexed_member_and_all_its_parents() {
     let mut request = Request::from_line(b"POST", b"/");
-    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    request.push_field(b"Content-Type", b"application/json");
     let limits = JsonLimits::standard();
     // Object, array, 8,189 numbers and a final object occupy exactly 8,192
     // nodes. Its first member is the first value that cannot be indexed.
@@ -3502,7 +3583,7 @@ fn indexed_json_validates_the_first_unindexed_member_and_all_its_parents() {
     assert!(matches!(request.indexed_json(limits), Err(JsonIndexError::Document(JsonError::Invalid))));
     let short = JsonLimits::new(request.body.len() - 1).unwrap();
     assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::TooLarge))));
-    request.headers.clear();
+    request.clear_fields();
     assert!(matches!(request.indexed_json(short), Err(JsonIndexError::Document(JsonError::MediaType))));
 }
 
@@ -3522,7 +3603,7 @@ fn upload_text(object: crate::JsonValue<'_>) -> Result<Vec<u8>, InputErrorKind> 
 #[test]
 fn indexed_json_keeps_alias_presence_and_duplicate_precedence() {
     let mut request = Request::from_line(b"POST", b"/");
-    request.headers.push((b"Content-Type".to_vec(), b"application/json".to_vec()));
+    request.push_field(b"Content-Type", b"application/json");
     let cases: &[(&[u8], InputErrorKind)] = &[
         (br#"{"data":false,"raw":null}"#, InputErrorKind::Duplicate),
         (br#"{"raw":0,"d\u0061ta":"x"}"#, InputErrorKind::Duplicate),

@@ -1,5 +1,5 @@
 //! A single window over an application-selected identity representation.
-use super::{QueryIntegerError, parse_u64, trim_ows, validators};
+use super::{QueryIntegerError, Request, parse_u64, trim_ows, validators};
 
 const FIELD_BYTES: usize = 8192;
 const TAG_BYTES: usize = 256;
@@ -47,16 +47,16 @@ fn window(field: &[u8], length: u64) -> ByteRange {
 
 // Borrow at most two values from the admitted request. A second occurrence
 // of either field invalidates the selection even when the values agree.
-pub(super) fn select(headers: &[(Vec<u8>, Vec<u8>)], length: u64, tag: &[u8]) -> ByteRange {
+pub(super) fn select(request: &Request, length: u64, tag: &[u8]) -> ByteRange {
     let mut range = None;
     let mut condition = None;
-    for (name, value) in headers {
+    for (name, value) in request.fields() {
         if name.eq_ignore_ascii_case(b"Range") {
             if range.is_some() || value.len() > FIELD_BYTES { return ByteRange::Full; }
-            range = Some(value.as_slice());
+            range = Some(value);
         } else if name.eq_ignore_ascii_case(b"If-Range") {
             if condition.is_some() || value.len() > FIELD_BYTES { return ByteRange::Full; }
-            condition = Some(value.as_slice());
+            condition = Some(value);
         }
     }
     let Some(field) = range else { return ByteRange::Full; };
@@ -148,22 +148,24 @@ mod tests {
         let mut req = Request::from_line(b"GET", b"/");
         let mut range = b"bytes=0-".to_vec();
         range.resize(FIELD_BYTES, b' ');
-        req.headers.push((b"Range".to_vec(), range));
         let mut tag = vec![b'a'; TAG_BYTES];
         tag[0] = b'"';
         tag[TAG_BYTES - 1] = b'"';
         let mut condition = tag.clone();
         condition.resize(FIELD_BYTES, b'\t');
-        req.headers.push((b"If-Range".to_vec(), condition));
-        assert_eq!(req.byte_range(2, &tag), Partial { start: 0, bytes: 2 });
-        req.headers[0].1.push(b' ');
-        assert_eq!(req.byte_range(2, &tag), Full);
-        req.headers[0].1 = b"bytes=0-".to_vec();
-        req.headers[1].1.push(b' ');
-        assert_eq!(req.byte_range(2, &tag), Full);
+        let mut select = |range: &[u8], condition: &[u8], tag: &[u8]| {
+            req.clear_fields();
+            req.push_field(b"Range", range);
+            req.push_field(b"If-Range", condition);
+            req.byte_range(2, tag)
+        };
+        assert_eq!(select(&range, &condition, &tag), Partial { start: 0, bytes: 2 });
+        range.push(b' ');
+        assert_eq!(select(&range, &condition, &tag), Full);
+        condition.push(b' ');
+        assert_eq!(select(b"bytes=0-", &condition, &tag), Full);
         tag[TAG_BYTES - 1] = b'a';
         tag.push(b'"');
-        req.headers[1].1 = tag.clone();
-        assert_eq!(req.byte_range(2, &tag), Full);
+        assert_eq!(select(b"bytes=0-", &tag, &tag), Full);
     }
 }
