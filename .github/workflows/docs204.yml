@@ -1,0 +1,86 @@
+name: Documentation of both steps with the final fix of 780
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    name: docs (${{ matrix.head.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        head:
+          - { name: first, sha: ff73a92a6ef04b4aa7dd415e97cdf209f347f65d }
+          - { name: both, sha: 2b7cc873ffdff2eea423d7276940ab975e194d27 }
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: ${{ matrix.head.sha }}
+      - name: Check path and fragment fixtures
+        if: always()
+        run: python3 -I scripts/test-check-docs.py
+      - name: Check reference fixtures
+        if: always()
+        run: python3 -I scripts/test-check-doc-references.py
+      - name: Check CI change classification fixtures
+        if: always()
+        run: python3 -I scripts/test-classify-ci-changes.py
+      - name: Check exact affected codec and optional dependency fixtures
+        if: always()
+        run: python3 -I scripts/test-ci-impact.py
+      - name: Check offline CI timing fixtures
+        if: always()
+        run: python3 -I scripts/test-ci-timing.py
+      - name: Check trusted cache policy and graph fixtures without credentials
+        if: always()
+        run: python3 -I scripts/ci-standard-proof-cache.py fixtures
+      - name: Check source package version fixtures
+        if: always()
+        run: python3 -I scripts/test-package-source.py
+      - name: Check changelog structure fixtures
+        if: always()
+        run: python3 -I scripts/test-check-changelog.py
+      - name: Validate Markdown
+        if: always()
+        run: python3 -I scripts/check-docs.py
+      - name: Reject references to branches
+        if: always()
+        run: python3 -I scripts/check-doc-references.py
+      - name: Validate the changelog
+        if: always()
+        run: python3 -I scripts/check-changelog.py
+  site:
+    runs-on: ubuntu-24.04
+    name: site (${{ matrix.head.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        head:
+          - { name: first, sha: ff73a92a6ef04b4aa7dd415e97cdf209f347f65d }
+          - { name: both, sha: 2b7cc873ffdff2eea423d7276940ab975e194d27 }
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.head.sha }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24.24.0
+      - name: Install locked site dependencies
+        run: npm ci --no-audit --no-fund
+        working-directory: site
+      - name: Check link, page and figure fixtures
+        run: npm test
+        working-directory: site
+      - name: Build and verify the site
+        run: npm run build
+        working-directory: site
