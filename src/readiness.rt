@@ -22,6 +22,7 @@ const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
+const DONT_WAIT_OR_SIGNAL_YET: u32 = 0xc040;
 const PEEK_WITHOUT_WAITING: u32 = 0x42;
 const INTERRUPTED: isize = -4;
 
@@ -403,6 +404,11 @@ fn peek(stream: &TcpStream) -> io::Result<usize> {
 /// Send what the socket buffer takes now. `WouldBlock` means that it is full.
 pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL, None, 0))
+}
+
+/// Send like `send`, but let the kernel hold what does not fill a segment until the stream ends, for at most 200 ms.
+pub(super) fn send_last(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL_YET, None, 0))
 }
 
 #[test]

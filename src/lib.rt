@@ -333,13 +333,18 @@ fn exchange_bounded<F: Fn() -> bool>(mut stream: TcpStream, peer: Option<SocketA
         match exchange_message(&mut stream, &mut input, peer, start, service, config, None, index != 0,
             index + 1 < max_requests, &may_continue, &|| index == 0 || may_continue()) {
             Some(Next::Request) => wrote = true,
-            Some(Next::Close) => return result,
+            Some(Next::Close) => {
+                // A close alone would drop the held response if more bytes have arrived.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                return result;
+            }
             Some(Next::StagedClose) => { wrote = true; break; }
             Some(Next::Upgrade(_, _)) | Some(Next::Deferred(_)) | Some(Next::Completion(_)) => return None,
             None => { result = None; break; }
         }
     }
     if wrote && max_requests > 1 { staged_close(&mut stream, config, &mut input.bytes)?; }
+    if wrote && max_requests == 1 { let _ = stream.shutdown(std::net::Shutdown::Write); }
     result
 }
 
@@ -415,11 +420,10 @@ fn exchange_message_mode<F: Fn() -> bool, G: Fn() -> bool>(stream: &mut TcpStrea
     drop(held);
     match wire {
         Wire::Buffered(wire, next) => {
-            let reuse = send_response(stream, &wire, matches!(next, Next::Request), config)?;
-            if reuse { return Some(Next::Request); }
-            // Closing with unread bytes would reset the response.
-            let may_close = matches!(next, Next::Close) && input.next == input.end && !readiness::is_readable(stream);
-            Some(if may_close { Next::Close } else { Next::StagedClose })
+            let has_rest = input.next != input.end;
+            if !matches!(next, Next::Request) { return send_last(stream, &wire, next, has_rest, config); }
+            let reuse = send_response(stream, &wire, true, config)?;
+            Some(if reuse { Next::Request } else { Next::StagedClose })
         }
         Wire::Stream(head, is_head, producer) => send_stream(stream, &head, is_head, producer, config),
         Wire::Upgrade(head, handler) => Some(Next::Upgrade(head, handler)),
@@ -621,6 +625,25 @@ fn discard_unread<F: FnMut() -> Option<Instant>>(stream: &mut TcpStream, start: 
         }
     }
     Some(())
+}
+
+/// Send the last response of a connection. The kernel may hold its end, so that the end of the stream can share the
+/// segment. So the caller ends the stream at once.
+// Not inlined, so that it stays out of the exchange loop of an ordinary request.
+#[inline(never)]
+fn send_last(stream: &mut TcpStream, wire: &[u8], next: Next, has_rest: bool, config: &ServerConfig) -> Option<Next> {
+    let sent = match readiness::send_last(stream, wire) {
+        Ok(count) => count,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => 0,
+        Err(_) => return None,
+    };
+    if sent != wire.len() {
+        let start = Instant::try_now().ok()?;
+        write_rest(stream, wire, sent, false, || remaining(start, config.write_timeout, config.write_timeout))?;
+    }
+    // Closing with unread bytes would reset the response.
+    let may_close = matches!(next, Next::Close) && !has_rest && !readiness::is_readable(stream);
+    Some(if may_close { Next::Close } else { Next::StagedClose })
 }
 
 /// Send a response whose write budget starts now. The result is that of `write_response`.
