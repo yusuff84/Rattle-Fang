@@ -4,6 +4,7 @@ on:
     branches: ['bench/802-**']
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -35,7 +36,11 @@ jobs:
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:routing_loopback_test //:group_example_test //:compose_example_test //:compose_serving_test //:request_log_example_test //:cors_example_test
-  measure:
+  harness:
+    strategy:
+      fail-fast: false
+      matrix:
+        role: [base, index]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -52,19 +57,37 @@ jobs:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
       - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
-      - name: Build the proof-enabled O3 harnesses of both revisions
+      - name: Build the proof-enabled O3 harness
+        env:
+          ROLE: ${{ matrix.role }}
         run: |
           git fetch -q https://github.com/hvckfy/Rattle-Fang.git master
-          for role in base index; do
-            tree="$RUNNER_TEMP/$role"
-            if [ $role = base ]; then git worktree add -q --detach "$tree" "$BASE"; else git worktree add -q --detach "$tree" HEAD; fi
-            bash .github/side/routes/prepare.sh "$tree" $role
-            (cd "$tree" && bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:route_bench
-             ls bazel-bin | head -50
-             install -m 755 bazel-bin/route_bench_harness "$RUNNER_TEMP/$role.harness"
-             install -m 644 bazel-bin/fang.tests.test-list "$RUNNER_TEMP/$role.list"
-             bazel shutdown)
-          done
+          guard="$PWD/.github/side/routes/guarded.sh"
+          tree="$RUNNER_TEMP/tree"
+          if [ "$ROLE" = base ]; then git worktree add -q --detach "$tree" "$BASE"; else git worktree add -q --detach "$tree" HEAD; fi
+          bash .github/side/routes/prepare.sh "$tree" "$ROLE"
+          cd "$tree"
+          bash "$guard" bazel build --jobs=2 --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:route_bench
+          mkdir "$RUNNER_TEMP/built"
+          install -m 755 bazel-bin/route_bench_harness "$RUNNER_TEMP/built/$ROLE.harness"
+          install -m 644 bazel-bin/fang.tests.test-list "$RUNNER_TEMP/built/$ROLE.list"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: harness-${{ matrix.role }}
+          path: ${{ runner.temp }}/built
+  measure:
+    needs: harness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {persist-credentials: false, fetch-depth: 0}
+      - name: Fetch both harnesses
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for role in base index; do gh run download "$GITHUB_RUN_ID" --name "harness-$role" --dir "$RUNNER_TEMP"; done
+          chmod 755 "$RUNNER_TEMP"/*.harness
       - name: Measure
         run: |
           out="$RUNNER_TEMP/out"; mkdir "$out"
@@ -102,7 +125,7 @@ jobs:
             tree="$RUNNER_TEMP/$role"
             if [ $role = base ]; then git worktree add -q --detach "$tree" "$BASE"; else git worktree add -q --detach "$tree" HEAD; fi
             python3 .github/side/routes/wire.py server benchmarks/fang_server.rt "$tree/benchmarks/fang_server.rt"
-            (cd "$tree/benchmarks" && bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+            (cd "$tree/benchmarks" && bash "$GITHUB_WORKSPACE/.github/side/routes/guarded.sh" bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
              install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/$role.server"; bazel shutdown)
           done
       - name: Measure
