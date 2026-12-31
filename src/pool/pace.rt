@@ -45,6 +45,11 @@ const COUNT_NANOS: u64 = 10_000_000;
 /// cannot take the next one. If the workers call in advance, another one wakes up for it and often gets the CPU at
 /// once.
 const MANY_ON_ONE_CPU: u32 = 100;
+/// While the workers call on demand, one of them takes report after report. If it is busy for more than this share
+/// of the time, another one joins it, and so on up to the number of CPUs. They stay until fewer of them would be
+/// busy for less than the second share. Otherwise reports would wait for one worker although a CPU is free.
+const FULL_PERCENT: u64 = 85;
+const SPARE_PERCENT: u64 = 70;
 /// A handler that takes this long is slow: requests that arrive meanwhile should not wait for its end.
 const SLOW_NANOS: u64 = 10_000;
 /// The pool counts slow requests for this many kinds, a power of two.
@@ -192,6 +197,10 @@ pub(super) struct Pace {
     /// Reports that came during a step since the last count, without the calls that the workers
     /// had to make anyway.
     overlaps: u32,
+    /// For how long the workers were busy since the last count, all together.
+    busy: u64,
+    /// How many of them take report after report while they call on demand.
+    regulars: usize,
     /// When the next count is due.
     next_count: u64,
     /// When calls on demand begin or have begun. While few reports come during a step, they never do.
@@ -219,8 +228,8 @@ impl Pace {
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0, advance: 0, surprised: 0,
-            taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
+            overlaps: 0, busy: 0, regulars: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
 
@@ -279,10 +288,20 @@ impl Pace {
 
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
-        if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
+        self.share_work((now - self.next_count).saturating_add(COUNT_NANOS));
+        if self.overlaps < many_overlaps(self.cpus) || self.regulars > 1 { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
         self.next_count = now.saturating_add(COUNT_NANOS);
+    }
+
+    /// Choose how many workers take report after report, after they were busy in this time.
+    fn share_work(&mut self, time: u64) {
+        let busy = mem::take(&mut self.busy);
+        let workers = self.regulars as u64;
+        let time = time / 100;
+        if busy > (time * FULL_PERCENT).saturating_mul(workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
+        else if busy < (time * SPARE_PERCENT).saturating_mul(workers - 1) { self.regulars -= 1; }
     }
 
     /// Count a worker that needs a CPU, once in each round.
@@ -296,6 +315,7 @@ impl Pace {
     fn come_back(&mut self, worker: &mut OnDemand) {
         if worker.only_looks { return; }
         self.activate(worker);
+        self.busy = self.busy.saturating_add(mem::take(&mut worker.worked));
         // In advance, each of these connections would have woken another worker.
         self.overlaps = self.overlaps.saturating_add(worker.more);
         worker.more = 0;
@@ -453,6 +473,8 @@ pub(super) struct OnDemand {
     began: u64,
     /// When it was done with the one before, or with this one after its step.
     done: u64,
+    /// How long its last step took, until the pool has counted it.
+    worked: u64,
     /// When it went on after its last break: it has waited for a report or let others run.
     resumed: u64,
     /// When it last let others run or had no need to, because they were not too many. This stands still while it
@@ -479,8 +501,8 @@ pub(super) struct OnDemand {
 impl OnDemand {
     fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
-            epoch, now: 0, began: 0, done: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos, streak: 0,
-            more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
+            epoch, now: 0, began: 0, done: 0, worked: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos,
+            streak: 0, more: 0, only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
         }
     }
 
@@ -552,6 +574,7 @@ impl Worker for OnDemand {
     fn only_looks(&self) -> bool { self.only_looks }
     fn begin(&mut self) {
         self.began = self.now;
+        self.worked = 0;
         if self.began.saturating_sub(self.done) >= PAUSE_NANOS { self.resumed = self.began; }
         self.only_looks = false;
     }
@@ -584,6 +607,7 @@ impl Worker for OnDemand {
     fn finish(&mut self, now: Option<Instant>) {
         self.set_now(now);
         self.done = self.now;
+        self.worked = self.done.saturating_sub(self.began);
         self.was_long = self.done.saturating_sub(self.began) >= LONG_NANOS * (1 + u64::from(self.more));
         // If it finds the next report while enough others wait, a slow handler delays nobody.
         self.is_timed = false;
