@@ -38,6 +38,22 @@ def one(lines=2, growth=4000, frames=("work", "a"), other=0):
     return {"functions": functions, "other_growth": other, "calls": list(zip(frames, frames[1:]))}
 
 
+def profile(*costs, calls):
+    """A Callgrind profile with one call from `work` to `a` for each request. A cost is (function, address, count)."""
+    lines = ["# callgrind format", "version: 1", "creator: callgrind-3.22.0", "cmd: loader server", "part: 1", "",
+             "positions: instr line", "events: Ir", ""]
+    for function, address, count in costs:
+        lines += [f"fn=({len(lines)}) {function}", f"{address:#x} 0 {count}"]
+    lines += [f"fn=({len(lines)}) work", f"cfn=({len(lines) + 1}) a", f"calls={calls} 0", f"0x1000 0 {calls}", "",
+              f"totals: {sum(count for *_, count in costs)}"]
+    return "\n".join(lines) + "\n"
+
+
+def requests(key):
+    """The number of requests of a profile, from its file name."""
+    return int(key.split("-")[1])
+
+
 def record(plaintext=None, encoded=None):
     """A record as it is read from a file."""
     details = {"plaintext": plaintext or [one(frames=("work", "text"))] * 3, "json": encoded or [one(frames=("work", "encode"))] * 3}
@@ -201,9 +217,7 @@ class Evidence(unittest.TestCase):
             server = root / "server"
             server.write_bytes(b"\x7fELF\x00")
             for key in diagnostic.PROFILES:
-                count = int(key.split("-")[1])
-                (root / key).write_text("positions: instr line\nevents: Ir\nfn=(1) work\n"
-                                        f"0x1000 0 {count}\ncfn=(2) a\ncalls={count} 0\n0x1000 0 {count}\n")
+                (root / key).write_text(profile(("work", 0x1000, requests(key)), calls=requests(key)))
             result = diagnostic.measure(server, root)
             self.assertEqual(result["functions"]["work"], dict(size=1, frame=8, call_sites=0))
             # Even a self-consistent substitution with a fresh digest must not pass same-run replay.
@@ -216,11 +230,53 @@ class Evidence(unittest.TestCase):
             command = ["diagnostic.py", "report", str(path), "--server", str(server)]
             with mock.patch.object(sys, "argv", command), self.assertRaisesRegex(ValueError, "same-run inputs"):
                 diagnostic.main()
-            profile = root / diagnostic.PROFILES[-1]
-            profile.write_text(profile.read_text().replace("0x1000", "0x1200"))
+            last = root / diagnostic.PROFILES[-1]
+            last.write_text(last.read_text().replace("0x1000", "0x1200"))
             mixed = diagnostic.measure(server, root)
             self.assertEqual(mixed["functions"]["work"], {**diagnostic.UNKNOWN, "frame": 16})
             self.assertTrue(diagnostic.consistent(mixed))
+
+    def measure(self, listing, change=lambda key, text: text, extra=()):
+        """Measure profiles in which `work` runs for each request. `extra` has more costs for every profile."""
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(diagnostic.subprocess, "check_output",
+                                                                   return_value=listing.encode()):
+            root = Path(tmp)
+            (root / "server").write_bytes(b"\x7fELF\x00")
+            for key in diagnostic.PROFILES:
+                text = profile(("work", 0x1000, requests(key)), *extra, calls=requests(key))
+                (root / key).write_text(change(key, text))
+            return diagnostic.measure(root / "server", root)
+
+    def test_an_explicit_zero_equals_an_absent_counter(self):
+        late = disassembly((0x1000, "work", [(5, "call   1100 <a>"), (3, "sub    %rax,%rsp")]), (0x1100, "a", [(1, "ret")]))
+        repeated = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")]), (0x1200, "work", [(1, "ret")]))
+        for listing, address in ((late, 0x1005), (repeated, 0x1200)):
+            with self.subTest(address=address):
+                absent = self.measure(listing)
+                zero = self.measure(listing, extra=[("work", address, 0), ("sweep", 0x3000, 0)])
+                self.assertEqual(absent["functions"]["work"]["frame"], 8)
+                self.assertIsNotNone(absent["functions"]["work"]["size"])
+                for part in ("functions", "workloads"):
+                    self.assertEqual(zero[part], absent[part])
+                # The same address with a count is evidence, so the zero is what makes them equal.
+                self.assertNotEqual(self.measure(listing, extra=[("work", address, 1)])["functions"], absent["functions"])
+
+    def test_an_incomplete_or_foreign_profile_gives_no_record(self):
+        listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")]))
+        self.assertTrue(diagnostic.consistent(self.measure(listing)))
+        changes = {
+            "no total": lambda text: text[:text.index("totals:")],
+            "two totals": lambda text: text + text[text.index("totals:"):],
+            "another cost": lambda text: text.replace("0x1000 0 ", "0x1000 0 1", 1),
+            "no command": lambda text: text.replace("cmd: ", "desc: "),
+            "another command": lambda text: text.replace("loader server", "loader other"),
+            "another Callgrind": lambda text: text.replace("callgrind-3.22.0", "callgrind-3.23.0"),
+        }
+        for name, change in changes.items():
+            for damaged in (diagnostic.PROFILES[0], diagnostic.PROFILES[-1]):
+                error = "different commands" if name in ("another command", "another Callgrind") else "incomplete"
+                with self.subTest(name, damaged=damaged), self.assertRaisesRegex(ValueError, error):
+                    self.measure(listing, lambda key, text: change(text) if key == damaged else text)
 
     def test_the_same_input_bytes_are_required_including_the_source_profiles(self):
         listing = disassembly((0x1000, "work", [(1, "ret")]), (0x1100, "a", [(1, "ret")])).encode()
@@ -230,9 +286,7 @@ class Evidence(unittest.TestCase):
             server = root / "server"
             server.write_bytes(b"\x7fELF\x00")
             for key in diagnostic.PROFILES:
-                count = int(key.split("-")[1])
-                (root / key).write_text("positions: instr line\nevents: Ir\nfn=(1) work\n"
-                                        f"0x1000 0 {count}\ncfn=(2) a\ncalls={count} 0\n0x1000 0 {count}\n")
+                (root / key).write_text(profile(("work", 0x1000, requests(key)), calls=requests(key)))
             result = diagnostic.measure(server, root)
             self.assertTrue(diagnostic.consistent(result))
             inputs = result["inputs"]

@@ -25,6 +25,8 @@ UNKNOWN = {"frame": None, "size": None, "call_sites": None}
 INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\t([0-9a-f ]+)\t(\S.*)$")
 # A function that aligned its stack loads the earlier pointer back.
 RESTORE = re.compile(r"movq?\s+(?:0x[0-9a-f]+)?\(%rsp\),\s*%rsp")
+# Header lines of a Callgrind profile that all profiles of one measurement share.
+HEADER = re.compile(r"^(?:version|creator|cmd): .+$", re.MULTILINE)
 PROFILES = tuple(f"{name}-{count}-{index}.callgrind"
                  for name in hot_path.WORKLOADS for count in (hot_path.LOW, hot_path.HIGH)
                  for index in range(hot_path.REPETITIONS))
@@ -154,8 +156,19 @@ def parse_code(text, observed=None):
     return result
 
 
+def parse_profile(text):
+    """The counts of one complete profile, and its header lines."""
+    counts = hot_path.parse_counts(text)
+    # Callgrind leaves out counters that are zero. Only its total shows that nothing else is missing.
+    totals = re.findall(r"^totals: (\d+)\s*$", text, re.MULTILINE)
+    header = tuple(HEADER.findall(text))
+    if len(header) != 3 or [int(total) for total in totals] != [sum(counts[0].values())]:
+        raise ValueError("the Callgrind profile is incomplete")
+    return counts, header
+
+
 def growth(low, high):
-    """The signed difference for every key of either profile."""
+    """The signed difference for every key of either profile. A counter that a complete profile leaves out is zero."""
     return {key: high.get(key, 0) - low.get(key, 0) for key in {*low, *high}}
 
 
@@ -286,7 +299,7 @@ def measure(server, profiles):
             return hashlib.file_digest(source, "sha256").hexdigest()
 
     inputs = {"elf": elf()}
-    observed = defaultdict(set)
+    observed, headers = defaultdict(set), set()
 
     def decode(name, data):
         inputs[name] = hashlib.sha256(data).hexdigest()
@@ -294,9 +307,12 @@ def measure(server, profiles):
 
     def counts(name, requests, repetition):
         key = f"{name}-{requests}-{repetition}.callgrind"
-        profile = hot_path.parse_counts(decode(key, (profiles / key).read_bytes()))
-        for function, pc in profile[0]:
-            observed[function].add(pc)
+        profile, header = parse_profile(decode(key, (profiles / key).read_bytes()))
+        headers.add(header)
+        for (function, pc), count in profile[0].items():
+            # An explicit zero is the same evidence as an absent counter: the instruction did not run.
+            if count:
+                observed[function].add(pc)
         return profile
 
     # Do not let objdump abbreviate runs of zeroes inside a symbol.
@@ -306,6 +322,8 @@ def measure(server, profiles):
     listing = decode("disassembly", data)
     details = {name: [detail(counts(name, hot_path.LOW, repetition), counts(name, hot_path.HIGH, repetition))
                       for repetition in range(hot_path.REPETITIONS)] for name in hot_path.WORKLOADS}
+    if len(headers) != 1:
+        raise ValueError("the profiles come from different commands or Callgrind versions")
     return build(details, parse_code(listing, observed), inputs)
 
 
