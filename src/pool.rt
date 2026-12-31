@@ -633,7 +633,7 @@ impl<'a> Pool<'a> {
             let Some(next) = next else { return self.finish(lease) };
             match next {
                 Next::Request => { lease.connection.served = served + 1; followup = true; }
-                Next::Close => { lease.connection.served = served + 1; return self.release(lease); }
+                Next::Close => { lease.connection.served = served + 1; return self.end(lease); }
                 Next::StagedClose => { lease.connection.served = served + 1; return self.finish(lease); }
                 Next::Upgrade(head, handler) => {
                     lease.connection.served = served + 1;
@@ -1011,9 +1011,7 @@ impl<'a> Pool<'a> {
         // dropped and the slot retired. Do not nest the ledger and room locks.
         let session = if upgraded { connection.session.take() } else { None };
         let pending = if deferred { connection.deferred.take() } else { None };
-        // The kernel may be looking at this socket for a worker that waits for reports. It would then close the
-        // socket only when that worker returns. Without the registration nobody else holds the socket.
-        if connection.registered { let _ = self.readiness.remove(connection.stream.as_raw_fd()); }
+        self.unwatch(&mut connection);
         drop(connection);
         let upgrade_permit = match session {
             Some(session) => {
@@ -1052,6 +1050,24 @@ impl<'a> Pool<'a> {
         slot.turn != identity::EXHAUSTED
     }
 
+    /// End the reports about a connection. The kernel may be looking at its socket for a worker that waits for reports.
+    /// It would then close the socket only when that worker returns. Without the registration nobody else holds it.
+    fn unwatch(&self, connection: &mut Connection) {
+        if mem::replace(&mut connection.registered, false) {
+            let _ = self.readiness.remove(connection.stream.as_raw_fd());
+        }
+    }
+
+    /// Close a connection right after its last response. The kernel may still hold the end of that response, so that it
+    /// can share a segment with the end of the stream.
+    fn end(&self, mut lease: Lease) {
+        // This comes first, because the end of the stream would wake a worker that waits for reports.
+        self.unwatch(&mut lease.connection);
+        // A close alone drops what the kernel holds if there are unread bytes.
+        let _ = lease.connection.stream.shutdown(Shutdown::Write);
+        self.release(lease);
+    }
+
     /// End a connection without waiting for its peer.
     fn finish(&self, mut lease: Lease) {
         if lease.connection.deferred.is_some() { return self.release(lease); }
@@ -1059,7 +1075,9 @@ impl<'a> Pool<'a> {
             if !self.may_continue() { session.session.abort(&lease.connection.stream, &WebSocketError::Stopped); }
             return self.release(lease);
         }
-        if !self.lingers(&lease.connection) { return self.release(lease); }
+        if !self.lingers(&lease.connection) {
+            return if lease.connection.served == 0 { self.release(lease) } else { self.end(lease) };
+        }
         let Lease { index, turn, connection } = lease;
         let parted = part(connection);
         let reusable = self.retire(index, turn);

@@ -52,6 +52,31 @@ fn source_pair() -> (TcpStream, TcpStream) {
 fn input() -> Input { Input { bytes: [0; 1024], next: 0, end: 0, seen: None } }
 
 #[test]
+fn a_worker_delivers_the_last_response_despite_an_unread_byte() {
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let cases: &[(usize, &[u8])] = &[
+        (1, b"GET / HTTP/1.1\r\nHost:x\r\n\r\n"),
+        (2, b"GET / HTTP/1.1\r\nHost:x\r\nConnection: close\r\n\r\n"),
+    ];
+    let expected = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 10\r\n\r\nNot Found\n";
+    for &(max_requests, request) in cases {
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        client.write_all(request).unwrap();
+        readiness::send_urgent(&client);
+        let pool = Pool::new(1, Service::Exact(&[], &[]), &config, &stop, max_requests).unwrap();
+        pool.admit(stream, None, Instant::now());
+        assert!(pool.step(&mut input()));
+        assert!(pool.is_empty());
+        let mut wire = vec![0; expected.len()];
+        client.read_exact(&mut wire).unwrap();
+        assert_eq!(wire.as_slice(), expected);
+    }
+}
+
+#[test]
 fn a_connection_loses_its_registration_before_its_socket_closes() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
