@@ -22,10 +22,9 @@ const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
+const DONT_WAIT_OR_SIGNAL_YET: u32 = 0xc040;
 const PEEK_WITHOUT_WAITING: u32 = 0x42;
 const INTERRUPTED: isize = -4;
-const TCP: u32 = 6;
-const TCP_INFO: u32 = 11;
 
 /// Reported to every current and later waiter after `ring`.
 pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
@@ -34,8 +33,6 @@ pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
 pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 /// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
 pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
-/// `look_for_many` takes at most so many reports.
-pub(super) const MANY_REPORTS: usize = 16;
 
 /// Descriptors that report readability to one waiter at a time.
 ///
@@ -69,9 +66,6 @@ impl Readiness {
     pub(super) fn add_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {
         self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
     }
-
-    /// Register a socket whose bytes are of no interest yet. Only a failure reports.
-    pub(super) fn add_silent(&self, fd: RawFd, token: u64) -> io::Result<()> { self.register(fd, ONE_SHOT, token) }
 
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
@@ -132,18 +126,6 @@ impl Readiness {
 
     /// Take the oldest report if there is one now.
     pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
-
-    /// Take the oldest reports that there are now, and return how many. Whoever waits does not see them.
-    pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
-        let mut events = [0; 12 * MANY_REPORTS];
-        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, MANY_REPORTS as u32, 0);
-        if answer == INTERRUPTED { return Ok(0); }
-        let count = checked(answer)?;
-        let bytes: &[u8] = &events;
-        let (events, _) = bytes.as_chunks::<12>();
-        for (report, &event) in reports.iter_mut().zip(events).take(count) { *report = mark(decode(event)); }
-        Ok(count)
-    }
 
     fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {
         let mut event = [0; 12];
@@ -358,49 +340,6 @@ fn reusable_wake_remains_readable_across_drain_rearm_race() {
     assert_eq!(readiness.wait_for(1).unwrap(), None);
 }
 
-#[test]
-fn the_oldest_reports_can_be_taken_together() {
-    let readiness = Readiness::new().unwrap();
-    let mut reports = [0; MANY_REPORTS];
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 0);
-    let count = MANY_REPORTS + 2;
-    let mut sources = Vec::new();
-    for token in 0..count {
-        let source = Wake::new().unwrap();
-        readiness.add_lasting(source.fd(), token as u64).unwrap();
-        sources.push(source);
-    }
-    // The order is that of the events, not that of the registrations.
-    for token in 0..count { sources[count - 1 - token].ring().unwrap(); }
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), MANY_REPORTS);
-    for index in 0..MANY_REPORTS { assert_eq!(reports[index], (count - 1 - index) as u64); }
-    // Nobody else gets these.
-    assert_eq!(readiness.wait().unwrap(), Some(1));
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 1);
-    assert_eq!(reports[0], 0);
-    assert_eq!(readiness.look().unwrap(), None);
-    assert!(broken().look_for_many(&mut reports).is_err());
-}
-
-#[test]
-fn a_listener_tells_how_many_connections_wait() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    assert_eq!(count_waiting(&listener), Some(0));
-    let start = std::time::Instant::now();
-    let mut clients = Vec::new();
-    while clients.len() < 2 {
-        clients.push(TcpStream::connect(listener.local_addr().unwrap()).unwrap());
-        // The last packet of a handshake can arrive after the client has gone on.
-        while count_waiting(&listener) != Some(clients.len()) {
-            assert!(start.elapsed() < std::time::Duration::from_secs(5));
-        }
-    }
-    let _accepted = listener.accept().unwrap();
-    assert_eq!(count_waiting(&listener), Some(1));
-    assert_eq!(linux::shutdown(listener.as_raw_fd() as u32, 0), 0);
-    assert_eq!(count_waiting(&listener), None);
-}
-
 /// Pinned Linux x86-64 `epoll_event`: packed interest, then the caller's token.
 fn encode(interest: u32, token: u64) -> [u8; 12] {
     let [a, b, c, d] = interest.to_le_bytes();
@@ -446,17 +385,6 @@ pub(super) fn receive(stream: &TcpStream, buffer: &mut [u8]) -> io::Result<usize
     checked(linux::recvfrom_no_address(stream.as_raw_fd() as u32, buffer, DONT_WAIT, 0))
 }
 
-/// The number of connections that wait to be accepted. None means that the kernel does not tell.
-pub(super) fn count_waiting(listener: &TcpListener) -> Option<usize> {
-    let mut info = [0; 512];
-    let mut size = [0, 2, 0, 0];
-    checked(linux::getsockopt_tcp_info(listener.as_raw_fd() as u32, TCP, TCP_INFO, &mut info, &mut size)).ok()?;
-    // Pinned Linux x86-64 `tcp_info`: a listener has the length of its queue at 24 and the limit at 28.
-    let limit = u32::from_le_bytes([info[28], info[29], info[30], info[31]]);
-    if limit == 0 { return None; }
-    Some(u32::from_le_bytes([info[24], info[25], info[26], info[27]]) as usize)
-}
-
 /// Whether bytes, a close or an error is waiting to be received.
 pub(super) fn is_readable(stream: &TcpStream) -> bool {
     match peek(stream) {
@@ -476,6 +404,11 @@ fn peek(stream: &TcpStream) -> io::Result<usize> {
 /// Send what the socket buffer takes now. `WouldBlock` means that it is full.
 pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL, None, 0))
+}
+
+/// Send like `send`, but let the kernel hold what does not fill a segment until the stream ends, for at most 200 ms.
+pub(super) fn send_last(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
+    checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL_YET, None, 0))
 }
 
 #[test]
