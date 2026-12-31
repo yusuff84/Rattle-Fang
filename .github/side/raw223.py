@@ -39,23 +39,27 @@ def scheduled(times, rate):
 def one(job):
     """All repetitions of one cell with one server on one runner."""
     runner, cell, server, paths, rate = job
-    rows, kept, whole, parts, total = [], [], [], [], []
+    rows, kept, whole, parts, total, first, last = [], [], [], [], [], [], []
     for path in paths:
         times = read(path)
         latency = sum(times[name] for name in WAITS)
-        open_ones = times["wire_ns"][times["dial_ns"] == 0]
+        opened = times["dial_ns"].reshape(CLIENTS, -1) > 0  # The first request of a connection that the client opens during the measurement.
+        closing = np.zeros_like(opened)
+        closing[:, :-1] = opened[:, 1:]  # The last request of a connection before the client opens the next one.
+        open_ones, first_ones, last_ones = (times["wire_ns"][mask.reshape(-1)] for mask in (~opened, opened, closing & ~opened))
         ordered, wire, all_ones, receive = np.sort(open_ones), np.sort(times["wire_ns"]), np.sort(latency), np.sort(times["receive_ns"])
         due = scheduled(times, rate)
         rows.append(dict(kind="raw", runner=runner, cell=cell, server=server, repetition=int(path.name.split("-")[1]), count=len(latency), least=int(min(times[name].min() for name in WAITS)),
                          kept_p50_us=at(ordered, 500), kept_p99_us=at(ordered, 990), server_p50_us=at(wire, 500), server_p95_us=at(wire, 950), server_p99_us=at(wire, 990),
                          **{"server_p99.9_us": at(wire, 999)}, latency_p50_us=at(all_ones, 500), latency_p95_us=at(all_ones, 950), latency_p99_us=at(all_ones, 990),
-                         **{"latency_p99.9_us": at(all_ones, 999)}, receive_p99_us=at(receive, 990), scheduled_p99_us=at(np.sort(due), 990)))
-        kept.append(open_ones); whole.append(due); total.append(latency)
+                         **{"latency_p99.9_us": at(all_ones, 999)}, receive_p99_us=at(receive, 990), scheduled_p99_us=at(np.sort(due), 990),
+                         first_p50_us=at(np.sort(first_ones), 500), first_p99_us=at(np.sort(first_ones), 990), last_p99_us=at(np.sort(last_ones), 990)))
+        kept.append(open_ones); whole.append(due); total.append(latency); first.append(first_ones); last.append(last_ones)
         slow = latency >= all_ones[(len(latency) * 990 + 999) // 1000 - 1]
         parts.append([float(times[name][slow].mean()) / 1000 for name in WAITS])
-    kept, whole, total = np.sort(np.concatenate(kept)), np.sort(np.concatenate(whole)), np.sort(np.concatenate(total))
+    kept, whole, total, first, last = (np.sort(np.concatenate(part)) for part in (kept, whole, total, first, last))
     pooled = dict(kind="pooled", runner=runner, cell=cell, server=server, repetitions=len(paths))
-    for name, values in (("kept", kept), ("scheduled", whole), ("latency", total)):
+    for name, values in (("kept", kept), ("scheduled", whole), ("latency", total), ("first", first), ("last", last)):
         pooled[name] = dict(count=len(values), p50=at(values, 500), p99=at(values, 990), p999=at(values, 999), p9999=round(float(values[-(-len(values) * 9999 // 10000) - 1]) / 1000, 3),
                             over={limit: int((values > limit * 1000).sum()) for limit in (100, 200, 500, 1000, 5000)})
     pooled["slowest"] = {name: round(sum(part[number] for part in parts) / len(parts), 3) for number, name in enumerate(WAITS)}
