@@ -1,0 +1,63 @@
+name: Profile the server at the same rate
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  profile:
+    name: profile (${{ matrix.sample }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-225-*
+          merge-multiple: true
+          run-id: 53046331717
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-827-*
+          merge-multiple: true
+          run-id: 53044366677
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-tools
+          run-id: 52822715621
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tools
+      - name: Install perf for this kernel
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "linux-tools-$(uname -r)" > /dev/null || sudo apt-get install -y -qq linux-tools-generic > /dev/null
+          perf --version || sudo ln -sf "$(ls /usr/lib/linux-tools/*/perf | tail -1)" /usr/local/bin/perf
+          sudo sysctl -q kernel.kptr_restrict=0 kernel.perf_event_paranoid=-1 kernel.perf_event_max_sample_rate=20000
+          perf --version
+          sudo perf stat -e syscalls:sys_enter_futex,context-switches -- sleep 0.1 2>&1 | tail -8
+      - name: Measure in a separate network namespace
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          for name in release both crew; do install -m 755 "$RUNNER_TEMP/built/$name" "$RUNNER_TEMP/built/slow-$name" "$RUNNER_TEMP/bin/"; done
+          install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/tools/client" "$RUNNER_TEMP/bin/"
+          sha256sum "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r; lscpu -e=CPU,CORE,SOCKET,CACHE
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/profile231.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out/samples" two ${{ matrix.sample }}
