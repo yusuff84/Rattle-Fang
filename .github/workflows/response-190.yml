@@ -4,6 +4,7 @@ on:
     branches: [measure/190-response]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: response-190
   cancel-in-progress: true
@@ -14,13 +15,55 @@ defaults:
   run:
     shell: bash
 jobs:
-  counts:
+  timing:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
+    env:
+      RATTLE_COMMIT: 3237c1496bb7566637d2bacf51c67d8c984d4e56
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          fetch-depth: 0
+          persist-credentials: false
+      - name: Take the servers whose wire bytes and instructions were compared
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download 53042233571 --repo "$GITHUB_REPOSITORY" --name servers --dir "$RUNNER_TEMP/bin"
+          chmod 755 "$RUNNER_TEMP/bin/"*
+          sha256sum "$RUNNER_TEMP/bin/"*
+          bazel --version
+          lscpu
+      - name: Run the balanced samples in an isolated loopback namespace
+        run: |
+          mkdir -p "$RUNNER_TEMP/out"
+          soft_limit=$(ulimit -Sn)
+          if [[ "$soft_limit" != unlimited && "$soft_limit" -lt 8192 ]]; then ulimit -Sn 8192; fi
+          sudo ip netns add controlled
+          sudo ip -n controlled link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/controlled --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/controlled.py measure \
+              --base "$BASE" --head "$CANDIDATE" --bin-dir "$RUNNER_TEMP/bin" --output "$RUNNER_TEMP/out" \
+              2>&1 | tee "$RUNNER_TEMP/out/harness.log"
+      - name: Publish the summary
+        if: always()
+        run: cat "$RUNNER_TEMP/out/summary.md" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: timing
+          path: |
+            ${{ runner.temp }}/out/controlled-results.json
+            ${{ runner.temp }}/out/summary.md
+            ${{ runner.temp }}/out/harness.log
+          retention-days: 90
+  budget:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ env.CANDIDATE }}
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -28,36 +71,14 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Build both servers with proofs, O3 and the same extended routes
+      - name: Build the unmodified benchmark server of the candidate
+        working-directory: benchmarks
         run: |
-          mkdir -p "$RUNNER_TEMP/bin"
-          tree="$RUNNER_TEMP/revision"
-          git worktree add --detach "$tree" HEAD
-          for revision in "$BASE" "$CANDIDATE"; do
-            git -C "$tree" checkout --force --detach "$revision"
-            cp benchmarks/fang_server.rt "$tree/benchmarks/fang_server.rt"
-            (cd "$tree/benchmarks"
-             bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
-             install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/bin/$revision")
-          done
-          bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client"
-          sha256sum "$RUNNER_TEMP/bin/"*
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: servers
-          path: ${{ runner.temp }}/bin/
-          retention-days: 14
-      - name: Compare the wire bytes
-        run: python3 -I benchmarks/response/wire.py "$RUNNER_TEMP/bin/$BASE" "$RUNNER_TEMP/bin/$CANDIDATE" | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Count instructions and allocator calls
-        if: ${{ !cancelled() }}
+          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/fang_server"
+      - name: Check the official budget
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq valgrind
-          gcc -O1 -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
-          python3 -I benchmarks/response/counts.py "$RUNNER_TEMP/bin/$BASE" "$RUNNER_TEMP/bin/$CANDIDATE" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/counts" | tee -a "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        if: always()
-        with:
-          name: counts
-          path: ${{ runner.temp }}/counts/
-          retention-days: 90
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/fang_server" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/hot-path"
+          python3 -I tools/hot-path/hot_path.py check "$RUNNER_TEMP/hot-path/result.json" tools/hot-path/budget.json | tee -a "$GITHUB_STEP_SUMMARY"

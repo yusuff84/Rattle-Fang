@@ -30,7 +30,7 @@ REPETITIONS = 16
 REQUESTS = run.LATENCY_REQUESTS
 METRICS = {
     "requests_per_second": "Req/s", "server_cpu_us_per_request": "Server CPU/req",
-    "client_cpu_us_per_request": "Client CPU/req", "p50_ms": "P50", "p95_ms": "P95", "p99_ms": "P99",
+    "client_cpu_us_per_request": "Client CPU/req", "p50_ms": "P50", "p95_ms": "P95", "p99_ms": "P99", "p99.9_ms": "P99.9",
     "server_peak_rss_mib": "Peak RSS",
 }
 # Chosen before any run: the change of head against base over all cells, one value per repetition. A higher
@@ -160,6 +160,7 @@ def analyze(row, cpus):
     measurement = row["measurement"]
     window = measurement["server_cpu_window"]
     metrics = run.latency_metrics(row)
+    metrics["p99.9_ms"] = measurement["latency_ms"]["p99.9"]
     # The requests alone. The recorded windows also cover the client's start and its report, which use little CPU.
     available = (measurement["elapsed_seconds"] or 0) * cpus
     if available > 0:
