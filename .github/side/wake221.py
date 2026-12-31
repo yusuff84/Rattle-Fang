@@ -30,6 +30,7 @@ WAITS, STOP_NS = ("coming", "late", "nobody", "stopped", "busy"), 50_000
 # The parts of a request on the wire, in order. Their sum is the time from the send of the client to the end of its check.
 STAGES = ("send", "claim", "serve", "return", "read", "check")
 FEATURES = Path("/sys/kernel/debug/sched/features")
+TIMES = ("blocked_ns", "late_ns", "dial_ns", "wire_ns", "receive_ns", "rest_ns")
 tracer = None  # The path of the tracer while a sample is traced.
 plain_phase = run.request_phase
 
@@ -302,7 +303,34 @@ def store(logs, folder, name):
             file.write((logs / part).read_bytes())
 
 
-def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=None):
+def store_times(raw, folder, name):
+    """Keep the times of every request, client after client. A column holds one signed 64-bit number for each request: first the lowest byte of all numbers, then
+    the next byte of all, and so on, because this compresses well. The sum of the columns is `latency_ns`, the time from the due time to
+    the end of the check. The last column is what the others leave of it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with gzip.open(folder / f"{name}.times.gz", "wb", 6) as file:
+        file.write(json.dumps(dict(columns=TIMES, count=len(raw["wire_ns"]), clients=CLIENTS, type="int64, byte planes from the lowest")).encode() + b"\n")
+        for name in TIMES:
+            values = raw[name] if name != "rest_ns" else [whole - sum(parts) for whole, *parts in zip(raw["latency_ns"], *(raw[part] for part in TIMES[:-1]))]
+            data = array.array("q", values).tobytes()
+            for place in range(8):
+                file.write(data[place::8])
+
+
+def read_times(path):
+    with gzip.open(path) as file:
+        head = json.loads(file.readline())
+        found = {}
+        for name in head["columns"]:
+            planes = file.read(8 * head["count"])
+            data = bytearray(len(planes))
+            for place in range(8):
+                data[place::8] = planes[place * head["count"]:(place + 1) * head["count"]]
+            found[name] = array.array("q", bytes(data)).tolist()
+    return found
+
+
+def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=None, times=None):
     global tracer
     fresh = output / "server"  # A file that stays keeps the same memory pages for the whole job, and so gives one server a small advantage.
     shutil.copyfile(binaries[arm], fresh)
@@ -325,6 +353,8 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env, traced, keep=
             kept = sorted(time for time, dial in zip(raw["wire_ns"], raw["dial_ns"]) if not dial)
             result.update(kept_p50_us=at(kept, 500), kept_p99_us=at(kept, 990), late_p99_us=round(1000 * load["late_p99_ms"], 3),
                           rate_met=load["rate_met"], client_limits=load["client_limits"], client_cpu_share=round(load["client_cpu_share"], 4))
+            if times:
+                store_times(raw, output.parent / "raw" / "times", times)
             if traced:
                 result["trace"] = analyze(raw, json.loads((logs / "tracer.json").read_text()), list(RECORD.iter_unpack((logs / "requests.bin").read_bytes())),
                                           list(STEP.iter_unpack((logs / "steps.bin").read_bytes())), diagnostic["rate"], diagnostic["cpus"]["server"])
@@ -386,8 +416,9 @@ def main():
             for arm, always, traced in balanced(treatments, runner * repetitions + repetition + number):
                 set_search(always)
                 kind = f"{'traced' if traced else 'plain'}-{'always' if always else 'usual'}-{cell}"
+                name = f"{cell}-{repetition}-{arm}{'-always' if always else ''}"
                 row = take(arm, cell, repetition, options(kind, polls, offered_share=share, rate=int(capacity * share / 100)),
-                           binaries, output, env, traced, keep=f"{cell}-{repetition}-{arm}{'-always' if always else ''}" if repetition == 1 and arm != "same" else None)
+                           binaries, output, env, traced, keep=name if traced and repetition == 1 and arm != "same" else None, times=None if traced else name)
                 failed += row["status"] != "passed"
                 print(json.dumps(dict(kind="sample", search="always" if always else "usual", **row)), flush=True)
             set_search(False)
