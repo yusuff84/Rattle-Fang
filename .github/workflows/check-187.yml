@@ -1,0 +1,32 @@
+name: Check request heads
+on:
+  push:
+    branches: [measure/187-head]
+    paths: ['check187/**', '.github/workflows/check-187.yml']
+permissions:
+  contents: read
+concurrency:
+  group: check-187
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - id: at
+        run: echo "revision=$(cat check187/revision)" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          ref: ${{ steps.at.outputs.revision }}
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - run: |
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false \
+            --test_output=errors //:protocol_test //tests:exchange_loopback_test
