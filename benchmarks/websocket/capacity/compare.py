@@ -78,7 +78,7 @@ def main():
     parser.add_argument("--repetitions", type=int, default=2)
     parser.add_argument("--warm", type=int, default=300)
     parser.add_argument("--measure", type=int, default=1500)
-    parser.add_argument("--rates", type=int, nargs="*", default=[40000, 80000, 120000])
+    parser.add_argument("--rates", type=int, nargs="*", default=[40000, 80000, 120000, 160000])
     parser.add_argument("--budgets", nargs="*", default=["split_2_2", "shared"])
     options = parser.parse_args()
     binaries = {name: getattr(options, name).resolve() for name in (*ARMS, "native", "client")}
@@ -129,7 +129,7 @@ def main():
                         if row["Status"] != "passed":
                             failures.append(f"{name}: {row.get('Error')}")
                             continue
-                        for phase in row["Phases"]:
+                        for phase in row["Metrics"]["Phases"]:
                             if phase["Name"] in CLOSED and phase["ServerCPUFraction"] is not None:
                                 done = phase["Success"]
                                 cells.setdefault((budget, "Go client, " + phase["Name"], sessions, arm), []).append({
