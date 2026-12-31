@@ -1,0 +1,118 @@
+use super::PENDING_LIMIT;
+use super::super::{Router, RouterBuilder, INDEX_MIN_ROUTES};
+use crate::cors::Cors;
+use crate::protocol::Response;
+use crate::testing::exchange;
+
+const METHODS: [&[u8]; 4] = [b"GET", b"POST", b"DELETE", b"get"];
+const PATTERN_PARTS: [&[u8]; 8] = [b"a", b"b", b"ab", b"a.", b"", b":x", b":y", b"*z"];
+const PATH_PARTS: [&[u8]; 7] = [b"a", b"b", b"ab", b"a.", b"", b"c", b"%2F"];
+
+// A fixed linear congruential sequence, so that a failure repeats.
+struct Choices(u64);
+
+impl Choices {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((self.0 >> 33) % limit as u64) as usize
+    }
+}
+
+fn add(builder: &mut RouterBuilder, method: &[u8], pattern: &[u8], id: usize) -> bool {
+    let handler = move |request: &crate::protocol::Request, _: &mut crate::RequestValues| {
+        let mut body = id.to_string().into_bytes();
+        for name in [b"x".as_slice(), b"y", b"z"] {
+            body.push(b' ');
+            if let Some(value) = request.param(name) { body.extend_from_slice(value); }
+        }
+        if id % 7 == 0 { return Err(crate::ApplicationError::Conflict); }
+        Response::text(core::str::from_utf8(&body).unwrap())
+    };
+    builder.add_pattern_with_context(method, pattern, handler, &[]).is_ok()
+}
+
+fn random_table(choices: &mut Choices, routes: usize) -> Router {
+    let mut builder = RouterBuilder::new(&[]);
+    builder.enable_cors(Cors::new().allow_origin(b"https://example.test").unwrap());
+    let mut id = 0;
+    while id < routes {
+        let mut pattern = Vec::new();
+        for _ in 0..1 + choices.below(5) {
+            pattern.push(b'/');
+            pattern.extend_from_slice(PATTERN_PARTS[choices.below(PATTERN_PARTS.len())]);
+        }
+        // An invalid or repeated pattern leaves the table unchanged.
+        if add(&mut builder, METHODS[choices.below(METHODS.len())], &pattern, id) { id += 1; }
+    }
+    builder.build().unwrap()
+}
+
+fn wire(method: &[u8], path: &[u8]) -> Vec<u8> {
+    let mut wire = method.to_vec();
+    wire.push(b' ');
+    wire.extend_from_slice(path);
+    wire.extend_from_slice(b"?a=/b HTTP/1.1\r\nHost: x\r\n");
+    if method == b"OPTIONS" {
+        wire.extend_from_slice(b"Origin: https://example.test\r\nAccess-Control-Request-Method: GET\r\n");
+    }
+    wire.extend_from_slice(b"\r\n");
+    wire
+}
+
+#[test]
+fn generated_tables_answer_like_the_scan() {
+    let mut choices = Choices(802);
+    let mut statuses = [0; 5];
+    for table in 0..40 {
+        let mut router = random_table(&mut choices, INDEX_MIN_ROUTES + table * 3);
+        let requests: Vec<Vec<u8>> = (0..200).map(|_| {
+            let mut path = Vec::new();
+            for _ in 0..1 + choices.below(6) {
+                path.push(b'/');
+                path.extend_from_slice(PATH_PARTS[choices.below(PATH_PARTS.len())]);
+            }
+            let methods = [b"GET".as_slice(), b"POST", b"DELETE", b"get", b"HEAD", b"OPTIONS"];
+            wire(methods[choices.below(methods.len())], &path)
+        }).collect();
+        assert!(router.index.is_some());
+        let indexed: Vec<Vec<u8>> = requests.iter().map(|request| exchange(&router, request).unwrap()).collect();
+        router.index = None;
+        for (request, response) in requests.iter().zip(indexed.iter()) {
+            assert_eq!(exchange(&router, request).unwrap(), *response);
+            let status: &[u8] = &response[9..12];
+            for (seen, known) in statuses.iter_mut().zip([b"200".as_slice(), b"204", b"404", b"405", b"409"].iter()) {
+                if status == *known { *seen += 1; }
+            }
+        }
+    }
+    // Every kind of answer took part in the comparison.
+    assert!(statuses.iter().all(|seen| *seen > 100));
+}
+
+#[test]
+fn small_and_deeply_ambiguous_tables_have_no_index() {
+    for (routes, indexed) in [(INDEX_MIN_ROUTES - 1, false), (INDEX_MIN_ROUTES, true)] {
+        assert_eq!(random_table(&mut Choices(1), routes).index.is_some(), indexed);
+    }
+    // Each level holds back one parameter, and the last node one wildcard.
+    for (levels, indexed) in [(PENDING_LIMIT - 1, true), (PENDING_LIMIT, false)] {
+        let mut builder = RouterBuilder::new(&[]);
+        let mut prefix = Vec::new();
+        for level in 0..levels {
+            let mut pattern = prefix.as_slice().to_vec();
+            pattern.extend_from_slice(b"/:x/end");
+            assert!(add(&mut builder, b"GET", &pattern, level * 7 + 1));
+            prefix.extend_from_slice(b"/a");
+        }
+        let mut wild = prefix.as_slice().to_vec();
+        wild.extend_from_slice(b"/*z");
+        assert!(add(&mut builder, b"GET", &wild, 2));
+        let router = builder.build().unwrap();
+        assert_eq!(router.index.is_some(), indexed);
+        // The search gives up every deeper alternative before the first parameter matches.
+        assert!(exchange(&router, &wire(b"GET", b"/a/end")).unwrap().ends_with(b"1 a  "));
+        prefix.extend_from_slice(b"/tail");
+        assert!(exchange(&router, &wire(b"GET", &prefix)).unwrap().ends_with(b"2   tail"));
+        assert!(exchange(&router, &wire(b"GET", b"/a/a/other")).unwrap().starts_with(b"HTTP/1.1 404"));
+    }
+}

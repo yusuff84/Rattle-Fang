@@ -7,6 +7,9 @@ use crate::request_log::{RequestLogDraft, RequestLogEvent, RequestLogRoute, Requ
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
+mod index;
+use index::Index;
+
 /// An application failure label. Fang never serializes this label.
 pub type RequestError = &'static str;
 
@@ -612,7 +615,7 @@ impl RouterBuilder {
     /// Reject configurations whose combined distinct method list exceeds 2048 bytes.
     pub fn build(mut self) -> Result<Router, RequestError> {
         let mut routes = self.entries;
-        routes.sort_unstable_by(|a, b| a.0.method.as_slice().cmp(&b.0.method.as_slice()));
+        routes.sort_unstable_by(|a, b| index::table_order(&a.0, &b.0));
         let mut entries = Vec::with_capacity(routes.len());
         let mut route_policies = Vec::with_capacity(routes.len());
         let mut log_patterns = self.request_log.as_ref().map(|_| Vec::with_capacity(routes.len()));
@@ -633,7 +636,8 @@ impl RouterBuilder {
         let has_readers = entries.iter().any(|entry| matches!(entry.handler, Handler::Reading(_, _)));
         let next_request_id = if self.request_id { Some(AtomicUsize::new(1)) } else { None };
         let websocket = entries.iter().any(|entry| entry.websocket);
-        Ok(Router { entries, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
+        let index = if entries.len() < INDEX_MIN_ROUTES { None } else { Index::build(&entries) };
+        Ok(Router { entries, index, route_policies, has_readers, websocket, global: self.middleware, policies: self.policies, nosniff: self.nosniff,
             referrer_policy: self.referrer_policy, cors: self.cors, proxies: self.proxies, next_request_id,
             request_log: match (self.request_log, log_patterns) {
                 (Some(sink), Some(patterns)) => Some((sink, patterns)), _ => None,
@@ -641,9 +645,14 @@ impl RouterBuilder {
     }
 }
 
-/// Immutable, reusable flat route table.
+// A scan is faster for a small table.
+const INDEX_MIN_ROUTES: usize = 16;
+
+/// Immutable, reusable route table.
 pub struct Router {
     entries: Vec<Entry>,
+    // Without an index, each lookup scans the entries.
+    index: Option<Index>,
     // The module error policy of each entry, by index. Only the callback-error path reads it.
     route_policies: Vec<Option<ErrorPolicy>>,
     websocket: bool,
@@ -733,6 +742,7 @@ impl Router {
     /// On callback errors, recover the same immutable route index for both
     /// error policy and protected fields. Ordinary dispatch carries no index.
     fn error_route(&self, request: &Request) -> Option<usize> {
+        if let Some(index) = &self.index { return index.find(request.method(), request.path()); }
         let mut winner: Option<usize> = None;
         for index in 0..self.entries.len() {
             let entry = &self.entries[index];
@@ -744,6 +754,9 @@ impl Router {
     }
 
     fn winner(&self, request: &Request) -> Option<&Entry> {
+        if let Some(index) = &self.index {
+            return index.find(request.method(), request.path()).map(|i| &self.entries[i]);
+        }
         let mut winner: Option<&Entry> = None;
         for entry in &self.entries {
             if entry.method.as_slice() == request.method() && entry.matches(request.path(), None) {
@@ -751,6 +764,14 @@ impl Router {
             }
         }
         winner
+    }
+
+    // Whether the path has a route for any method.
+    fn has_path(&self, request: &Request) -> bool {
+        match &self.index {
+            Some(index) => index.has_path(request.path()),
+            None => self.entries.iter().any(|entry| entry.matches(request.path(), None)),
+        }
     }
 
     // Look up binary routes only in the opt-in readiness driver. Their
@@ -930,7 +951,7 @@ impl Router {
     #[inline(never)]
     fn answer_preflight(&self, request: &Request) -> Result<Option<Response>, ApplicationError> {
         let Some(policy) = &self.cors else { return Ok(None); };
-        if !self.entries.iter().any(|entry| entry.matches(request.path(), None)) { return Ok(None); }
+        if !self.has_path(request) { return Ok(None); }
         let mut response = policy.preflight(request).map_err(|_| ApplicationError::Internal)?;
         self.add_security_fields(&mut protocol::ResponsePolicy::new(&mut response))?;
         Ok(Some(response))
@@ -959,17 +980,23 @@ impl Router {
         Ok(DispatchOutcome::Response(Outcome::Terminal(response)))
     }
 
-    #[inline(never)]
-    fn answer_unmatched(&self, request: &Request, response_limit: usize) -> Result<DispatchOutcome, ApplicationError> {
+    fn allow(&self, path: &[u8]) -> Vec<u8> {
+        if let Some(index) = &self.index { return index.allow(path); }
         let mut allow = Vec::new();
         let mut last: &[u8] = &[];
         for entry in &self.entries {
-            if last != entry.method.as_slice() && entry.matches(request.path(), None) {
+            if last != entry.method.as_slice() && entry.matches(path, None) {
                 if !allow.is_empty() { allow.extend_from_slice(b", "); }
                 last = entry.method.as_slice();
                 allow.extend_from_slice(last);
             }
         }
+        allow
+    }
+
+    #[inline(never)]
+    fn answer_unmatched(&self, request: &Request, response_limit: usize) -> Result<DispatchOutcome, ApplicationError> {
+        let allow = self.allow(request.path());
         let (stock, policy) = if allow.is_empty() {
             (not_found()?, self.policies.not_found)
         } else {
