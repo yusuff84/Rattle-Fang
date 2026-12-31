@@ -66,6 +66,11 @@ impl Readiness {
         self.register(fd, READABLE | PEER_CLOSED | EVERY_ARRIVAL, token | LASTING_TOKEN)
     }
 
+    /// Register a timer that is set again after each report, which needs no call here.
+    pub(super) fn add_timer(&self, fd: RawFd, token: u64) -> io::Result<()> {
+        self.register(fd, READABLE | EVERY_ARRIVAL, token)
+    }
+
     fn register(&self, fd: RawFd, interest: u32, token: u64) -> io::Result<()> {
         let event = encode(interest, token);
         let answer = linux::epoll_ctl_add(self.events.as_raw_fd() as u32, CONTROL_ADD, fd as u32, Some(&event));

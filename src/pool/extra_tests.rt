@@ -87,7 +87,7 @@ fn failed_reply_start_refunds_before_any_wait_is_published() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.enable_deferred(1);
+    pool.enable_deferred(1).unwrap();
     pool.enable_websockets(1);
     let (mut client, lease) = claimed(&pool, &listener);
     let (_peer, source) = source_pair();
@@ -120,7 +120,7 @@ fn failed_add_and_failed_arm_refund_and_remove_the_actual_wait_registration() {
         let config = ServerConfig::default();
         let stop = AtomicBool::new(false);
         let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
-        pool.enable_deferred(1);
+        pool.enable_deferred(1).unwrap();
         pool.enable_websockets(1);
         let (mut client, lease) = claimed(&pool, &listener);
         if fail_first_add {
@@ -164,7 +164,7 @@ fn actual_legacy_wait_and_upgrade_share_one_allowance_and_adaptive_has_no_defer(
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.enable_deferred(1);
+    pool.enable_deferred(1).unwrap();
     pool.enable_websockets(1);
     let (mut waiting, first) = claimed(&pool, &listener);
     let (_peer, source) = source_pair();
@@ -208,7 +208,7 @@ fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() 
         let config = ServerConfig::default();
         let stop = AtomicBool::new(false);
         let mut pool = Pool::new(2, Service::Fixed, &config, &stop, 1).unwrap();
-        pool.enable_deferred(1);
+        pool.enable_deferred(1).unwrap();
         pool.enable_websockets(1);
         let (mut client, lease) = claimed(&pool, &listener);
         let index = lease.index;
@@ -268,4 +268,64 @@ fn ready_and_cancel_orders_refund_once_and_callback_does_not_hold_wait_permit() 
         assert!(pool.is_empty());
         assert_eq!(pool.extra_counts(), (0, 0, false));
     }
+}
+
+fn timed_reply<F: FnOnce() -> Result<Vec<u8>, crate::ApplicationError> + Send + Sync + 'static>(delay: Duration, resume: F) -> Box<Reply> {
+    Box::new(Reply { version: Version::V10, is_head: false, response: crate::Response::text("").unwrap(),
+        plan: Box::new(Plan::After(delay, Box::new(resume))), reuse: false, may_close: false })
+}
+
+#[test]
+fn a_cancelled_or_slow_timed_wait_delays_no_other_one() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let config = ServerConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
+    pool.enable_deferred(3).unwrap();
+    let called = Arc::new(AtomicBool::new(false));
+    let callback = called.clone();
+    let (mut cancelled, first) = claimed(&pool, &listener);
+    let index = first.index;
+    pool.suspend(first, &mut input(), timed_reply(Duration::from_millis(1), move || {
+        callback.store(true, Ordering::Release);
+        Ok(b"unexpected".to_vec())
+    }));
+    // The peer's end wins against the timer, which is set for this wait.
+    let turn = pool.slots[index].lock().unwrap().turn;
+    let lease = pool.claim(identity::pack(index, turn, false).unwrap()).unwrap();
+    pool.release(lease);
+    assert_unanswered(&mut cancelled);
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let resume = Arc::new(AtomicBool::new(false));
+    let entered_by_callback = entered.clone();
+    let resume_by_callback = resume.clone();
+    let (mut slow, second) = claimed(&pool, &listener);
+    pool.suspend(second, &mut input(), timed_reply(Duration::from_millis(2), move || {
+        entered_by_callback.store(true, Ordering::Release);
+        wait_for_test_flag(&resume_by_callback);
+        Ok(b"slow".to_vec())
+    }));
+    let (mut quick, third) = claimed(&pool, &listener);
+    pool.suspend(third, &mut input(), timed_reply(Duration::from_millis(3), || Ok(b"quick".to_vec())));
+    assert_eq!(pool.extra_counts(), (2, 0, false));
+    let pool_ref = &pool;
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || while !entered.load(Ordering::Acquire) { assert!(pool_ref.step(&mut input())); });
+        let start = Instant::now();
+        while pool.extra_counts() != (0, 0, false) {
+            assert!(start.elapsed() < Duration::from_secs(5), "a wait was not resumed");
+            if pool.extra_counts() == (1, 0, false) { assert!(pool.step(&mut input())); }
+        }
+        let mut wire = Vec::new();
+        quick.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"quick"));
+        resume.store(true, Ordering::Release);
+        worker.join().unwrap();
+        wire.clear();
+        slow.read_to_end(&mut wire).unwrap();
+        assert!(wire.starts_with(b"HTTP/1.0 200 OK\r\n") && wire.ends_with(b"slow"));
+    });
+    assert!(!called.load(Ordering::Acquire));
+    assert!(pool.is_empty());
 }

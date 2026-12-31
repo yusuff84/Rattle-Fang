@@ -6,6 +6,7 @@
 use crate::body_budget::BodyBudget;
 use crate::readiness::{self, AdmissionWait, Readiness, BELL, ENDED_TOKEN, LASTING_TOKEN};
 use crate::server::{CompletionConfig, ServerConfig};
+use crate::suspend::{Source, WaitTimer};
 use crate::protocol::CompletionFields;
 use crate::ApplicationError;
 use crate::worker_policy::Demand;
@@ -35,6 +36,8 @@ const DEFERRED_TOKEN: u64 = 0x8000_0000;
 /// All marker bits are clear, so readiness::mark returns it unchanged,
 /// including on HUP or ERR. Not a slot, deferred event or permanent bell.
 const LISTENER_HINT: u64 = 0x1000_0000;
+/// The report of the timer for deferred responses. Like the hint, it names no slot.
+const WAIT_TIMER: u64 = 0x0800_0000;
 
 mod identity;
 mod extra_budget;
@@ -223,6 +226,7 @@ pub(super) struct Pool<'a> {
     defer_limit: usize,
     /// Only allocated before serving when either extra-owner kind is enabled.
     extra: Option<ExtraBudget>,
+    wait_timer: Option<WaitTimer>,
 }
 
 impl<'a> Pool<'a> {
@@ -255,6 +259,7 @@ impl<'a> Pool<'a> {
             upgrade_limit: 0,
             defer_limit: 0,
             extra: None,
+            wait_timer: None,
         })
     }
 
@@ -335,9 +340,13 @@ impl<'a> Pool<'a> {
     }
 
     /// Suspended continuations share the extra slot budget with upgraded connections.
-    pub(super) fn enable_deferred(&mut self, limit: usize) {
+    pub(super) fn enable_deferred(&mut self, limit: usize) -> io::Result<()> {
+        let timer = WaitTimer::new(self.slots.len())?;
+        self.readiness.add_timer(timer.fd(), WAIT_TIMER)?;
+        self.wait_timer = Some(timer);
         self.defer_limit = limit;
         self.enable_extra(limit);
+        Ok(())
     }
 
     /// Set all-three owner limits only before any worker or other issuer.
@@ -429,15 +438,30 @@ impl<'a> Pool<'a> {
                         else if completion { self.resume_completion(lease, input); }
                         else { self.resume_deferred(lease, input); }
                     } else { self.serve(lease, input); }
-                }
+                } else if token == WAIT_TIMER { return self.resume_due(input); }
             }
             Ok(None) => (),
-            Err(error) => {
-                *self.failure.lock().unwrap() = Some(error);
-                // Admission may be blocked indefinitely even when no clients remain.
-                if let Some(wait) = self.admission_wait { wait.notify_failure(); }
-                return false;
-            }
+            Err(error) => return self.fail(error),
+        }
+        true
+    }
+
+    /// Report that a worker can no longer wait, and end this worker.
+    fn fail(&self, error: io::Error) -> bool {
+        *self.failure.lock().unwrap() = Some(error);
+        // Admission may be blocked indefinitely even when no clients remain.
+        if let Some(wait) = self.admission_wait { wait.notify_failure(); }
+        false
+    }
+
+    /// Resume the earliest due wait. Another worker gets the report about the next one.
+    fn resume_due(&self, input: &mut Input) -> bool {
+        let Some(timer) = &self.wait_timer else { return true; };
+        match timer.take() {
+            // The wait may have ended since. Then the claim refuses its old turn.
+            Ok(Some(token)) => if let Some(lease) = self.claim(token) { self.resume_deferred(lease, input); },
+            Ok(None) => (),
+            Err(error) => return self.fail(error),
         }
         true
     }
@@ -663,7 +687,7 @@ impl<'a> Pool<'a> {
     }
 
     /// Keep the connection, unread bounded receive-buffer suffix, and owned
-    /// continuation in one slot. Both descriptors receive one-shot tokens.
+    /// continuation in one slot. The socket and a readable source receive one-shot tokens.
     fn suspend(&self, mut lease: Lease, input: &mut Input, reply: Box<crate::suspend::Reply>) {
         let version = reply.version;
         let is_head = reply.is_head;
@@ -680,7 +704,7 @@ impl<'a> Pool<'a> {
                 return self.reject_deferred(lease, version, is_head);
             }
         };
-        let source = active.fd();
+        let source = active.source();
         let buffered = input.bytes[input.next..input.end].to_vec();
         input.next = 0;
         input.end = 0;
@@ -689,8 +713,12 @@ impl<'a> Pool<'a> {
         let mut slot = self.slots[lease.index].lock().unwrap();
         lease.turn = turn;
         slot.turn = lease.turn;
-        let armed = !self.closed.load(Ordering::Acquire)
-            && self.readiness.add(source, wait_token).is_ok();
+        // The slot stays locked until the connection is parked, so an early report finds it.
+        let armed = !self.closed.load(Ordering::Acquire) && match (source, &self.wait_timer) {
+            (Source::Socket(fd), _) => self.readiness.add(fd, wait_token).is_ok(),
+            (Source::Timer(due), Some(timer)) => timer.insert(lease.index, wait_token, due, start).is_ok(),
+            (Source::Timer(_), None) => false,
+        };
         if armed {
             if let Some(pending) = &mut lease.connection.deferred {
                 if let Pending::Legacy(pending) = &mut **pending { pending.registered = true; }
@@ -705,9 +733,19 @@ impl<'a> Pool<'a> {
         self.release(lease);
     }
 
-    fn remove_wait(&self, pending: &Suspended) {
-        if pending.registered && pending.active.is_socket() {
-            let _ = self.readiness.remove(pending.active.fd());
+    /// A caller may retain another handle to the same socket description. Its
+    /// registration cannot be left behind when this owner's descriptor closes.
+    fn remove_source(&self, pending: &Suspended) {
+        if let Source::Socket(fd) = pending.active.source() {
+            if pending.registered { let _ = self.readiness.remove(fd); }
+        }
+    }
+
+    /// End a wait that nobody resumes.
+    fn cancel_wait(&self, index: usize, turn: u32, pending: &Suspended) {
+        self.remove_source(pending);
+        if let (Source::Timer(_), Some(timer)) = (pending.active.source(), &self.wait_timer) {
+            if let Some(token) = identity::pack(index, turn, true) { timer.remove(index, token); }
         }
     }
 
@@ -726,7 +764,7 @@ impl<'a> Pool<'a> {
         };
         // The legacy reserve covers preparation/wait, not an executing callback.
         let refunded = pending.permit.is_kind(ExtraKind::Deferred) && pending.permit.return_charge();
-        self.remove_wait(&pending);
+        self.remove_source(&pending);
         if !refunded { drop(pending); return self.release(lease); }
         // Ignore the other descriptor's report after taking this continuation.
         {
@@ -999,7 +1037,7 @@ impl<'a> Pool<'a> {
         let mut removed = true;
         if let Some(pending) = &mut connection.deferred {
             match &mut **pending {
-                Pending::Legacy(pending) => self.remove_wait(pending),
+                Pending::Legacy(pending) => self.cancel_wait(index, turn, pending),
                 Pending::Completion(pending) => {
                     let source = pending.reply.owner.receiver.fd();
                     removed = self.detach_completion(pending, source);
@@ -1502,7 +1540,7 @@ fn suspend_refuses_before_reserving_the_terminal_turn() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.enable_deferred(1);
+    pool.enable_deferred(1).unwrap();
     pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 1;
     let (mut client, stream) = requested(&listener);
     pool.admit(stream, None, Instant::now());
@@ -1538,7 +1576,7 @@ fn deferred_source_at_last_live_turn_retires_without_invoking_callback() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
-    pool.enable_deferred(1);
+    pool.enable_deferred(1).unwrap();
     pool.slots[0].lock().unwrap().turn = identity::EXHAUSTED - 2;
     let (mut client, stream) = requested(&listener);
     pool.admit(stream, None, Instant::now());

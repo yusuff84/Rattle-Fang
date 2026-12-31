@@ -1,6 +1,7 @@
 //! One-shot owned continuation: timer or readable socket, then one bounded response.
 //!
-//! The wait descriptor is owned by a parked connection, not by a sleeping worker.
+//! A parked connection owns the wait, not a sleeping worker. A readable source brings
+//! its own descriptor. All timed waits of a listener share one kernel timer.
 
 use crate::context::ApplicationError;
 use crate::protocol::{self, Response, Version};
@@ -9,6 +10,7 @@ use std::io;
 use std::net::TcpStream;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::linux;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_WAIT_SECONDS: u64 = 60;
@@ -49,8 +51,118 @@ pub(super) fn arm_timer(descriptor: &OwnedFd, delay: Duration) -> io::Result<()>
     Ok(())
 }
 
+const ABSENT: usize = usize::MAX;
+
+/// The kernel timer of all timed waits. It is set for the earliest one only.
+///
+/// Whoever takes its report takes one due wait and sets the timer again for the next,
+/// so a slow callback delays no other wait. Setting the timer also clears the report.
+pub(super) struct WaitTimer {
+    descriptor: OwnedFd,
+    queue: Mutex<WaitQueue>,
+}
+
+/// A binary heap by due time that also knows where the wait of each slot is. A connection
+/// has at most one wait and a cancelled wait leaves at once, so the slots bound its size.
+struct WaitQueue {
+    heap: Vec<Due>,
+    /// The position in the heap for each slot, or `ABSENT`.
+    places: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Due {
+    at: Instant,
+    index: usize,
+    token: u64,
+}
+
+impl WaitTimer {
+    pub(super) fn new(slots: usize) -> io::Result<Self> {
+        let queue = WaitQueue { heap: Vec::new(), places: vec![ABSENT; slots] };
+        Ok(Self { descriptor: timer(Duration::ZERO)?, queue: Mutex::new(queue) })
+    }
+
+    pub(super) fn fd(&self) -> RawFd { self.descriptor.as_raw_fd() }
+
+    /// Add the wait of a slot. `now` may be a little old: the timer then reports later, never earlier.
+    pub(super) fn insert(&self, index: usize, token: u64, at: Instant, now: Instant) -> io::Result<()> {
+        let mut queue = self.queue.lock().unwrap();
+        queue.insert(Due { at, index, token });
+        if queue.places[index] != 0 { return Ok(()); }
+        let armed = self.arm(at, now);
+        if armed.is_err() { queue.remove(index, token); }
+        armed
+    }
+
+    /// Forget a wait that ends before its report. A wait that was already taken is not here.
+    pub(super) fn remove(&self, index: usize, token: u64) { self.queue.lock().unwrap().remove(index, token); }
+
+    /// Take the token of the earliest due wait and set the timer for the one after it.
+    pub(super) fn take(&self) -> io::Result<Option<u64>> {
+        let mut queue = self.queue.lock().unwrap();
+        let now = Instant::try_now()?;
+        let due = queue.heap.first().copied().filter(|first| first.at <= now);
+        if let Some(due) = due { queue.remove(due.index, due.token); }
+        if let Some(next) = queue.heap.first() { self.arm(next.at, now)?; }
+        Ok(due.map(|due| due.token))
+    }
+
+    fn arm(&self, at: Instant, now: Instant) -> io::Result<()> {
+        // Zero would switch the timer off, and a wait that is already due has to report too.
+        let left = at.checked_duration_since(now).unwrap_or(Duration::ZERO);
+        arm_timer(&self.descriptor, left.max(Duration::from_nanos(1)))
+    }
+}
+
+impl WaitQueue {
+    fn insert(&mut self, due: Due) {
+        self.places[due.index] = self.heap.len();
+        self.heap.push(due);
+        self.rise(self.heap.len() - 1);
+    }
+
+    fn remove(&mut self, index: usize, token: u64) {
+        let place = self.places[index];
+        if place == ABSENT || self.heap[place].token != token { return; }
+        self.places[index] = ABSENT;
+        let last = self.heap.len() - 1;
+        self.heap.swap_remove(place);
+        if place == last { return; }
+        self.places[self.heap[place].index] = place;
+        self.rise(place);
+        self.sink(place);
+    }
+
+    fn rise(&mut self, mut place: usize) {
+        while place > 0 {
+            let parent = (place - 1) / 2;
+            if self.heap[parent].at <= self.heap[place].at { return; }
+            self.exchange(parent, place);
+            place = parent;
+        }
+    }
+
+    fn sink(&mut self, mut place: usize) {
+        loop {
+            let mut child = 2 * place + 1;
+            if child >= self.heap.len() { return; }
+            if child + 1 < self.heap.len() && self.heap[child + 1].at < self.heap[child].at { child += 1; }
+            if self.heap[place].at <= self.heap[child].at { return; }
+            self.exchange(place, child);
+            place = child;
+        }
+    }
+
+    fn exchange(&mut self, a: usize, b: usize) {
+        self.heap.swap(a, b);
+        self.places[self.heap[a].index] = a;
+        self.places[self.heap[b].index] = b;
+    }
+}
+
 enum ActiveWait {
-    After(OwnedFd, Resume),
+    After(Instant, Resume),
     Readable(TcpStream, ReadResume),
 }
 
@@ -78,9 +190,9 @@ impl Reply {
     pub(super) fn start(self, now: Instant, read_timeout: Duration) -> io::Result<Active> {
         let (wait, duration) = match *self.plan {
             Plan::After(delay, resume) => {
-                let fd = timer(delay)?;
-                // Allow a bounded scheduling grace after the kernel timer becomes ready.
-                (ActiveWait::After(fd, resume), delay + read_timeout.min(Duration::from_secs(MAX_WAIT_SECONDS)))
+                let due = now.checked_add(delay).ok_or(io::ErrorKind::InvalidInput)?;
+                // Allow a bounded scheduling grace after the wait is due.
+                (ActiveWait::After(due, resume), delay + read_timeout.min(Duration::from_secs(MAX_WAIT_SECONDS)))
             }
             Plan::Readable(stream, timeout, resume) => {
                 stream.set_nonblocking(true)?;
@@ -93,17 +205,19 @@ impl Reply {
     }
 }
 
+/// What ends a wait.
+pub(super) enum Source {
+    Timer(Instant),
+    Socket(RawFd),
+}
+
 impl Active {
-    pub(super) fn fd(&self) -> RawFd {
+    pub(super) fn source(&self) -> Source {
         match &self.wait {
-            ActiveWait::After(fd, _) => fd.as_raw_fd(),
-            ActiveWait::Readable(stream, _) => stream.as_raw_fd(),
+            ActiveWait::After(due, _) => Source::Timer(*due),
+            ActiveWait::Readable(stream, _) => Source::Socket(stream.as_raw_fd()),
         }
     }
-
-    // A caller may retain another handle to the same socket description. Its
-    // epoll registration cannot be left behind when this owner's descriptor closes.
-    pub(super) fn is_socket(&self) -> bool { matches!(&self.wait, ActiveWait::Readable(_, _)) }
 
     pub(super) fn expired(&self, now: Instant) -> bool { now >= self.deadline }
 
@@ -113,12 +227,7 @@ impl Active {
         if self.expired(now) { return None; }
         let Active { version, is_head, mut response, wait, reuse, may_close, .. } = self;
         let result = match wait {
-            ActiveWait::After(fd, resume) => {
-                let mut expirations = [0u8; 8];
-                if checked(linux::read(fd.as_raw_fd() as u32, &mut expirations)).ok() != Some(8)
-                    || u64::from_le_bytes(expirations) == 0 { return None; }
-                resume()
-            }
+            ActiveWait::After(_, resume) => resume(),
             ActiveWait::Readable(stream, resume) => resume(stream),
         };
         let body = match result {
@@ -133,4 +242,65 @@ impl Active {
         let method: &[u8] = if is_head { b"HEAD" } else { b"GET" };
         Some((protocol::handler_response(version, &response, method, reuse)?, reuse, may_close))
     }
+}
+
+#[cfg(test)]
+fn reported(timer: &WaitTimer) -> bool {
+    let mut expirations = [0; 8];
+    linux::read(timer.fd() as u32, &mut expirations) == 8
+}
+
+#[test]
+fn the_wait_queue_matches_a_plain_list_after_any_removal() {
+    const SLOTS: usize = 13;
+    let mut queue = WaitQueue { heap: Vec::new(), places: vec![ABSENT; SLOTS] };
+    let mut plain: Vec<Due> = Vec::new();
+    let start = Instant::now();
+    let mut random = 1u32;
+    for step in 0..4000u64 {
+        random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+        let index = (random >> 16) as usize % SLOTS;
+        let known = plain.iter().position(|due| due.index == index);
+        if let Some(place) = known {
+            // The token of an earlier wait of this slot removes nothing.
+            queue.remove(index, u64::MAX);
+            assert_eq!(queue.heap.len(), plain.len());
+            queue.remove(index, plain.swap_remove(place).token);
+        } else {
+            let due = Due { at: start + Duration::from_nanos((random >> 8) as u64 % 8), index, token: step };
+            queue.insert(due);
+            plain.push(due);
+        }
+        assert_eq!(queue.heap.len(), plain.len());
+        assert!(queue.heap.first().map(|due| due.at) == plain.iter().map(|due| due.at).min());
+        for due in &plain { assert_eq!(queue.heap[queue.places[due.index]].token, due.token); }
+        assert_eq!(queue.places.iter().filter(|place| **place != ABSENT).count(), plain.len());
+    }
+}
+
+#[test]
+fn one_timer_reports_each_due_wait_once_and_no_removed_or_early_one() {
+    let timer = WaitTimer::new(4).unwrap();
+    let start = Instant::now();
+    let later = start + Duration::from_secs(60);
+    timer.insert(0, 10, later, start).unwrap();
+    assert!(!reported(&timer));
+    assert_eq!(timer.take().unwrap(), None);
+    // Earlier waits set the timer again, also when they are already due.
+    timer.insert(1, 11, start, start).unwrap();
+    timer.insert(2, 12, start, start).unwrap();
+    timer.insert(3, 13, start, start).unwrap();
+    timer.remove(2, 12);
+    let mut taken = Vec::new();
+    for _ in 0..2 {
+        while !reported(&timer) { std::thread::sleep(Duration::from_millis(1)); }
+        taken.push(timer.take().unwrap().unwrap());
+    }
+    taken.sort();
+    assert_eq!(taken, vec![11, 13]);
+    assert_eq!(timer.take().unwrap(), None);
+    timer.remove(0, 10);
+    assert!(timer.queue.lock().unwrap().heap.is_empty());
+    std::thread::sleep(Duration::from_millis(2));
+    assert!(!reported(&timer));
 }
