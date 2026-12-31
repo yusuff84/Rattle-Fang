@@ -155,4 +155,5 @@ def main():
         raise SystemExit("some samples failed")
 
 
-main()
+if __name__ == "__main__":
+    main()
