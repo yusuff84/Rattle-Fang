@@ -4,6 +4,7 @@ on:
     branches: [measure/815-reburst]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: reburst-815
   cancel-in-progress: true
@@ -14,6 +15,9 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      matrix:
+        server: [demand, demand-traced]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -24,29 +28,70 @@ jobs:
           sources: 'true'
           swap-gb: '16'
           cache-proofs: 'false'
-      - name: Build the load generator
+      - name: Test the changed library
+        if: matrix.server == 'demand'
         run: |
-          mkdir "$RUNNER_TEMP/bin"
-          cc -std=c11 -D_GNU_SOURCE -O3 -Wall -Wextra -Werror -pthread benchmarks/reburst/load.c -o "$RUNNER_TEMP/bin/load"
-      - name: Build the proof-enabled O3 servers
+          git apply benchmarks/reburst/demand.patch
+          bazel --batch test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors //:protocol_test
+          git checkout -- src
+      - name: Build the proof-enabled O3 server
         run: |
-          build() {
-            git apply $2
-            (cd benchmarks && bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:reburst_server)
-            install -m 755 benchmarks/bazel-bin/reburst_server "$RUNNER_TEMP/bin/$1"
-            git checkout -- src
-          }
+          git apply benchmarks/reburst/demand.patch
+          if [[ "${{ matrix.server }}" == demand-traced ]]; then git apply benchmarks/reburst/trace.patch; fi
           (cd benchmarks && bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:reburst_server)
-          install -m 755 benchmarks/bazel-bin/reburst_server "$RUNNER_TEMP/bin/plain"
-          cp "$RUNNER_TEMP/bin/plain" "$RUNNER_TEMP/bin/plain-copy"
-          build traced benchmarks/reburst/trace.patch
-          (cd "$RUNNER_TEMP/bin" && sha256sum load plain plain-copy traced > SHA256SUMS && cat SHA256SUMS)
+          mkdir "$RUNNER_TEMP/bin"
+          install -m 755 benchmarks/bazel-bin/reburst_server "$RUNNER_TEMP/bin/${{ matrix.server }}"
+          sha256sum "$RUNNER_TEMP/bin/${{ matrix.server }}"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: reburst-bin
+          name: bin-${{ matrix.server }}
           path: ${{ runner.temp }}/bin/
-  measure:
+  candidate:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [1, 2]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: reburst-bin
+          # Master at f4a8a45a and the load generator, built with the proofs in this run.
+          run-id: 53039032321
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/bin
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: bin-demand*
+          merge-multiple: true
+          path: ${{ runner.temp }}/bin
+      - name: Measure in a separate network namespace
+        run: |
+          set -o pipefail
+          chmod +x "$RUNNER_TEMP"/bin/*
+          (cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS && sha256sum *)
+          { lscpu; uname -a; cat /sys/kernel/mm/transparent_hugepage/enabled; } | tee "$RUNNER_TEMP/host.txt"
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/reburst/measure.py run benchmarks/reburst/plans/candidate.json "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" |
+            tee "$RUNNER_TEMP/summary.md"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - if: ${{ always() }}
+        run: mv "$RUNNER_TEMP/host.txt" "$RUNNER_TEMP/summary.md" "$RUNNER_TEMP/out/" || true
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: ${{ always() }}
+        with:
+          name: raw-candidate-${{ matrix.host }}
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: ignore
+  workers:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -56,18 +101,21 @@ jobs:
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: reburst-bin
+          # Master at f4a8a45a and the load generator, built with the proofs in this run.
+          run-id: 53039032321
+          github-token: ${{ github.token }}
           path: ${{ runner.temp }}/bin
       - name: Measure in a separate network namespace
         run: |
           set -o pipefail
           chmod +x "$RUNNER_TEMP"/bin/*
-          (cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS)
+          (cd "$RUNNER_TEMP/bin" && sha256sum -c SHA256SUMS && sha256sum *)
           { lscpu; uname -a; cat /sys/kernel/mm/transparent_hugepage/enabled; } | tee "$RUNNER_TEMP/host.txt"
           sudo ip netns add side
           sudo ip -n side link set lo up
           sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
             nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/reburst/measure.py run benchmarks/reburst/plans/pilot.json "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" |
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/reburst/measure.py run benchmarks/reburst/plans/workers.json "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" |
             tee "$RUNNER_TEMP/summary.md"
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ always() }}
@@ -75,6 +123,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}
         with:
-          name: reburst-raw
+          name: raw-workers
           path: ${{ runner.temp }}/out/
           if-no-files-found: ignore

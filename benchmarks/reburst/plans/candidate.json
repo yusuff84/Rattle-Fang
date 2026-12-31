@@ -1,0 +1,20 @@
+{
+  "blocks": 4,
+  "arms": {
+    "fixed-1024": ["plain", "1024"],
+    "adaptive": ["plain", "adaptive"],
+    "adaptive-copy": ["plain-copy", "adaptive"],
+    "candidate": ["demand", "adaptive"],
+    "candidate-traced": ["demand-traced", "adaptive"]
+  },
+  "cells": [
+    {"placement": "shared", "wait_ms": 20, "clients": 1024, "per_client": 64},
+    {"placement": "split", "wait_ms": 20, "clients": 1024, "per_client": 64},
+    {"placement": "shared", "wait_ms": 100, "clients": 1024, "per_client": 16},
+    {"placement": "shared", "wait_ms": 1, "clients": 1024, "per_client": 16},
+    {"placement": "shared", "wait_ms": 0, "clients": 1024, "per_client": 64},
+    {"placement": "shared", "wait_ms": 20, "clients": 256, "per_client": 64},
+    {"placement": "shared", "wait_ms": 1, "clients": 256, "per_client": 64},
+    {"placement": "shared", "wait_ms": 20, "clients": 64, "per_client": 256}
+  ]
+}

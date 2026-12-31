@@ -1,0 +1,15 @@
+{
+  "blocks": 3,
+  "arms": {
+    "fixed-64": ["plain", "64"],
+    "fixed-256": ["plain", "256"],
+    "fixed-512": ["plain", "512"],
+    "fixed-768": ["plain", "768"],
+    "fixed-1024": ["plain", "1024"],
+    "fixed-1024-copy": ["plain-copy", "1024"]
+  },
+  "cells": [
+    {"placement": "shared", "wait_ms": 0, "clients": 1024, "per_client": 64},
+    {"placement": "shared", "wait_ms": 20, "clients": 1024, "per_client": 64}
+  ]
+}

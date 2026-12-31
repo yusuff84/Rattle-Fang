@@ -1,0 +1,41 @@
+diff --git a/src/worker_policy.rt b/src/worker_policy.rt
+index 31bc2efb..5ec708a5 100644
+--- a/src/worker_policy.rt
++++ b/src/worker_policy.rt
+@@ -39,9 +39,10 @@ impl ScalePolicy {
+     }
+ 
+     /// Grow only when there is no resting worker and observed ready work exceeds
+-    /// watcher capacity. A batch cannot exceed unmet demand or the current worker
+-    /// count, bounding a single growth step. Retire only resting workers after
+-    /// a sustained quiet interval; readiness watchers are not retired.
++    /// watcher capacity. One step covers all unmet demand up to the maximum, because
++    /// every further step lets ready requests wait for another admission tick.
++    /// Retire only resting workers after a sustained quiet interval; readiness
++    /// watchers are not retired.
+     pub(super) fn decide(&mut self, now: Instant, demand: Demand) -> ScaleDecision {
+         let Demand { live, watchers, resting, ready } = demand;
+         if live < self.minimum || live > self.maximum || watchers > live || resting > live - watchers {
+@@ -51,7 +52,7 @@ impl ScalePolicy {
+         if ready != 0 {
+             self.quiet_since = None;
+             if resting == 0 && ready > watchers && live < self.maximum {
+-                return ScaleDecision::Grow(ready.saturating_sub(watchers).min(live).min(self.maximum - live));
++                return ScaleDecision::Grow(ready.saturating_sub(watchers).min(self.maximum - live));
+             }
+             return ScaleDecision::Hold;
+         }
+@@ -85,10 +86,11 @@ fn grows_only_under_observed_pressure_and_within_bounds() {
+     assert!(matches!(policy.decide(now, demand(64, 0, 0, 0)), ScaleDecision::Hold));
+     assert!(matches!(policy.decide(now, demand(64, 1, 0, 1)), ScaleDecision::Hold));
+     assert!(matches!(policy.decide(now, demand(64, 2, 0, 3)), ScaleDecision::Grow(1)));
+-    assert!(matches!(policy.decide(now, demand(64, 1, 0, 100)), ScaleDecision::Grow(64)));
++    assert!(matches!(policy.decide(now, demand(64, 1, 0, 100)), ScaleDecision::Grow(99)));
+     assert!(matches!(policy.decide(now, demand(64, 0, 1, 100)), ScaleDecision::Hold));
+     assert!(matches!(policy.decide(now, demand(64, 0, 0, 3)), ScaleDecision::Grow(3)));
+-    assert!(matches!(policy.decide(now, demand(64, 0, 0, 100)), ScaleDecision::Grow(64)));
++    assert!(matches!(policy.decide(now, demand(64, 0, 0, 100)), ScaleDecision::Grow(100)));
++    assert!(matches!(policy.decide(now, demand(64, 0, 0, 2000)), ScaleDecision::Grow(960)));
+     assert!(matches!(policy.decide(now, demand(1000, 0, 0, 1000)), ScaleDecision::Grow(24)));
+     assert!(matches!(policy.decide(now, demand(1024, 0, 0, 1000)), ScaleDecision::Hold));
+ }
