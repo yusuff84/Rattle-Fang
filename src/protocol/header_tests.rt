@@ -293,15 +293,18 @@ fn changed_heads_decide_like_the_reference() {
         b"Content-Length: 1\r\n", b"Transfer-Encoding: chunked\r\n", b"Upgrade: websocket\r\n", b"Expect: 100-continue\r\n"];
     let heads = sample_heads();
     let (mut complete, mut refused) = (0, 0);
-    for _ in 0..20000 {
+    for round in 0..20000 {
         let mut wire = heads[numbers.below(heads.len())].clone();
-        for _ in 0..1 + numbers.below(3) {
+        // Most changes spoil a head, so every other round adds a letter to it, which most places allow.
+        let letter = round % 2 == 0;
+        for _ in 0..if letter { 1 } else { 1 + numbers.below(3) } {
             let at = numbers.below(wire.len() + 1);
             let rest = wire[at..].to_vec();
             wire.truncate(at);
             // Insert a piece, replace one byte by it, or only leave the byte out.
-            let change = numbers.below(3);
-            if change != 2 { wire.extend_from_slice(pieces[numbers.below(pieces.len())]); }
+            let change = if letter { 0 } else { numbers.below(3) };
+            if letter { wire.push(b'a'); }
+            else if change != 2 { wire.extend_from_slice(pieces[numbers.below(pieces.len())]); }
             let skipped = if change == 0 { 0 } else { rest.len().min(1) };
             wire.extend_from_slice(&rest[skipped..]);
         }
@@ -317,7 +320,7 @@ fn changed_heads_decide_like_the_reference() {
         let second = first + numbers.below(wire.len() + 1 - first);
         agree(&wire, &[first, second, wire.len()], mode, &expected);
     }
-    assert!(complete > 1000 && refused > 1000);
+    assert!(complete > 1000 && refused > 1000, "{} heads complete and {} refused", complete, refused);
 }
 
 #[test]
