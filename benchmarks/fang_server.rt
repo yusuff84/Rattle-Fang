@@ -85,6 +85,19 @@ fn main() -> io::Result<()> {
         app.get(b"/none", |_, _| tagged(Status::NoContent))?;
         app.get(b"/reset", |_, _| tagged(Status::ResetContent))?;
         app.get(b"/unmodified", |_, _| tagged(Status::NotModified))?;
+        app.head(b"/plaintext", |_, _| Response::text("Hello, World!"))?;
+        app.head(b"/body64k", |_, _| filled(65536))?;
+        app.head(b"/dense", |_, _| dense())?;
+        app.head(b"/none", |_, _| tagged(Status::NoContent))?;
+        app.head(b"/reset", |_, _| tagged(Status::ResetContent))?;
+        app.head(b"/unmodified", |_, _| tagged(Status::NotModified))?;
+        app.head(b"/failure", |_, _| Err(ApplicationError::Internal))?;
+        app.head(b"/moved", |_, _| Response::redirect(b"/plaintext").ok_or(ApplicationError::Internal))?;
+        app.head(b"/selected", |_, _| {
+            let mut response = Response::text("")?;
+            response.head_length(65536).map_err(|_| ApplicationError::Internal)?;
+            Ok(response)
+        })?;
         app.get(b"/failure", |_, _| Err(ApplicationError::Internal))?;
         app.get(b"/moved", |_, _| Response::redirect(b"/plaintext").ok_or(ApplicationError::Internal))?;
     } else if deferred {

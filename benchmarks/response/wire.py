@@ -1,7 +1,7 @@
 """Compare the raw responses of two servers byte for byte, and some of them with bytes written down here."""
 import socket, subprocess, sys
 
-ROUTES = ("plaintext", "json", "body1k", "body16k", "body64k", "dense", "none", "reset", "unmodified", "failure", "moved", "missing")
+ROUTES = ("plaintext", "json", "body1k", "body16k", "body64k", "dense", "none", "reset", "unmodified", "failure", "moved", "selected", "missing")
 
 
 def requests():
@@ -48,6 +48,13 @@ dense = text + b"".join(b"X-Field-%02d: %s\r\n" % (i, b"v" * 96) for i in range(
 known = {
     b"GET /plaintext HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", 13, text) + b"Hello, World!",
     b"HEAD /plaintext HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", None, text),
+    b"HEAD /body64k HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", None, text),
+    b"HEAD /selected HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", 65536, text),
+    b"HEAD /dense HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", None, dense),
+    b"HEAD /reset HTTP/1.1\r\nHost: x\r\n\r\n": head(b"205 Reset Content", None, b'ETag: "a"\r\n'),
+    b"HEAD /json HTTP/1.1\r\nHost: x\r\n\r\n": head(b"405 Method Not Allowed", None, b"Allow: GET\r\n"),
+    b"GET /plaintext HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n":
+        b"HTTP/1.0 200 OK\r\nConnection: keep-alive\r\n" + text + b"Content-Length: 13\r\n\r\nHello, World!",
     b"GET /body64k HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", 65536, text) + b"x" * 65536,
     b"GET /dense HTTP/1.1\r\nHost: x\r\n\r\n": head(b"200 OK", 13, dense) + b"x" * 13,
     b"GET /none HTTP/1.1\r\nHost: x\r\n\r\n": head(b"204 No Content", None, b'ETag: "a"\r\n'),
@@ -60,6 +67,7 @@ different = [wire for wire, a, b in zip(sent, base, candidate) if a != b]
 wrong = [wire for wire, b in zip(sent, candidate) if wire in known and known[wire] != b]
 silent = [wire for wire, a in zip(sent, base) if not a]
 print(f"{len(sent)} requests, {len(different)} different, {len(wrong)} of {len(known)} against known bytes wrong, {len(silent)} without an answer")
-for wire in different + wrong + silent:
-    print(wire)
+for wire, a, b in zip(sent, base, candidate):
+    if wire in different + wrong + silent:
+        print(wire, a[:400], b[:400])
 sys.exit(bool(different or wrong))
