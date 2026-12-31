@@ -135,26 +135,32 @@ class Timeline:
         spans = {cpu: [] for cpu in cpus}  # When a server thread is on this CPU.
         since = {cpu: 0 for cpu in cpus}
 
-        def wait(start, end):
+        self.long = {}  # The long waits for a CPU: how many, and how long in all, by the reason why the thread was ready.
+
+        def wait(start, end, why):
             long = end - start >= STOP_NS
+            if long and end < 1 << 63:
+                count, whole = self.long.get(why, (0, 0))
+                self.long[why] = count + 1, whole + end - start
             changes.extend(((start, 0, 0, not long, long), (end, 0, 0, -(not long), -long)))
 
         for time, thread, before, cpu, kind, still in steps:
             if kind != RUNS:
                 if thread not in ready and thread not in now.values():
-                    ready[thread] = time
+                    ready[thread] = time, ("client", "server", "others")[kind - WOKEN_BY_CLIENT]
                 continue
             old = now[cpu]
             if old > OTHERS:
                 spans[cpu].append((since[cpu], time))
             now[cpu], since[cpu] = thread, time
             if thread in ready:
-                wait(ready.pop(thread), time)
+                start, why = ready.pop(thread)
+                wait(start, time, why)
             if before > OTHERS and still and before not in ready:
-                ready[before] = time
+                ready[before] = time, "interrupted"
             changes.append((time, (thread == IDLE) - (old == IDLE), (thread == OTHERS) - (old == OTHERS), 0, 0))
-        for time in ready.values():
-            wait(time, 1 << 63)
+        for start, why in ready.values():
+            wait(start, 1 << 63, why)
         self.stops = []
         for cpu in cpus:
             if now[cpu] > OTHERS:
@@ -178,6 +184,9 @@ class Timeline:
             self.times.append(time)
             self.state.append(state)
             self.sums.append(tuple(sums))
+
+    def at(self, time):
+        return WAITS[self.state[bisect.bisect_right(self.times, time) - 1]]
 
     def until(self, time):
         place = bisect.bisect_right(self.times, time) - 1
@@ -248,6 +257,13 @@ def analyze(raw, counters, records, steps, rate, cpus):
     result["whole_run"] = {name: round(value / (last - first), 4) for name, value in zip(WAITS, timeline.between(first, last))}
     result["stops"] = dict(count=len(timeline.stops), share=round(sum(end - start for start, end in timeline.stops) / (last - first) / len(cpus), 5),
                            longest_us=max((end - start for start, end in timeline.stops), default=0) / 1000)
+    result["long_waits"] = {why: dict(count=count, share=round(whole / (last - first), 4)) for why, (count, whole) in timeline.long.items()}
+    # In which state the requests arrive, how often the arrival wakes a thread, and how long they then wait for their read.
+    arrivals = {state: [0, 0, 0] for state in WAITS}
+    for row in kept:
+        part = arrivals[timeline.at(row["record"][ARRIVED])]
+        part[0], part[1], part[2] = part[0] + 1, part[1] + bool(row["record"][WAKING]), part[2] + row["stages"][1]
+    result["arrivals"] = {state: dict(count=count, wakes=wakes, claim=round(whole / count / 1000, 3) if count else None) for state, (count, wakes, whole) in arrivals.items()}
     edge = sorted(row["server"] for row in kept)[(len(kept) * 990 + 999) // 1000 - 1]
     result["waits"] = {}
     for name, part in (("all", kept), ("slowest", [row for row in kept if row["server"] >= edge])):
