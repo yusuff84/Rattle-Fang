@@ -150,6 +150,24 @@ int BPF_PROG(switches, bool preempted, struct task_struct *before, struct task_s
     return 0;
 }
 
+SEC("fentry/synchronize_rcu")
+int BPF_PROG(grace_begins)
+{
+    __u32 id = (__u32)bpf_get_current_pid_tgid();
+    __u64 time = bpf_ktime_get_ns();
+    bpf_map_update_elem(&begun, &id, &time, BPF_ANY);
+    return 0;
+}
+
+SEC("fexit/synchronize_rcu")
+int BPF_PROG(grace_ends)
+{
+    __u32 id = (__u32)bpf_get_current_pid_tgid();
+    __u64 now = bpf_ktime_get_ns(), *start = bpf_map_lookup_elem(&begun, &id);
+    if (start) note(GRACE, now, 0, now - *start, 0);
+    return 0;
+}
+
 SEC("tracepoint/syscalls/sys_enter_listen")
 int listen_begins(struct sys_enter_listen *call)
 {

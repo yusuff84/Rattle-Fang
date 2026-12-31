@@ -14,12 +14,12 @@ defaults:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    name: pilot (${{ matrix.sample }})
-    timeout-minutes: 30
+    name: main (${{ matrix.sample }})
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        sample: [1]
+        sample: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -38,13 +38,26 @@ jobs:
           run-id: 52822715621
           github-token: ${{ github.token }}
           path: ${{ runner.temp }}/tools
+      # Gin and Keratine of master, from their own sources.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-controls
+          run-id: 53036868598
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/controls
       - name: Build the client and the tracer
         run: |
           sudo apt-get update -q >/dev/null; sudo apt-get install -qy libbpf-dev clang >/dev/null
           mkdir "$RUNNER_TEMP/bin"
           clang -O2 -g -Wall -Werror -target bpf "-I/usr/include/$(uname -m)-linux-gnu" -c .github/side/first/trace.bpf.c -o "$RUNNER_TEMP/bin/tracer.bpf.o"
           cc -O2 -Wall -Wextra -Werror .github/side/first/trace.c -lbpf -o "$RUNNER_TEMP/bin/tracer"
-          bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client"
+          cc -O2 -Wall -Wextra -Werror -pthread .github/side/first/ready.c -o "$RUNNER_TEMP/bin/ready"
+          bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client-new"
+          # The client of master, only with the port and the start in its trace.
+          git fetch -q --depth=1 origin 872d9c112151920e7dfc1c2529a30836bafb35f8
+          mkdir "$RUNNER_TEMP/old"; git archive FETCH_HEAD benchmarks/client | tar -x -C "$RUNNER_TEMP/old"
+          bash "$RUNNER_TEMP/old/benchmarks/client/build.sh" "$RUNNER_TEMP/bin/client-old"
+          install -m 755 "$RUNNER_TEMP"/controls/* "$RUNNER_TEMP/bin/"
           ls -lR "$RUNNER_TEMP/built" "$RUNNER_TEMP/tools"
           install -m 755 "$RUNNER_TEMP/built/master" "$RUNNER_TEMP/bin/fang"
           install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/axum"
@@ -57,10 +70,14 @@ jobs:
           ulimit -Sn 8192
           sudo ip netns add side
           sudo ip -n side link set lo up
-          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
-            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/first/first.py pilot "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 12 ${{ matrix.sample }} > "$RUNNER_TEMP/out/samples.jsonl" ||
+          inside() {
+            sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+              nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" env "PATH=$PATH" "HOME=$HOME" python3 -I "$@"
+          }
+          inside .github/side/first/first.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 6 ${{ matrix.sample }} > "$RUNNER_TEMP/out/samples.jsonl" ||
             { tail -c 3000 "$RUNNER_TEMP/out/samples.jsonl"; exit 1; }
+          inside .github/side/first/ready.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out" 10 ${{ matrix.sample }} > "$RUNNER_TEMP/out/ready.jsonl" ||
+            { tail -c 3000 "$RUNNER_TEMP/out/ready.jsonl"; exit 1; }
           rm -rf "$RUNNER_TEMP/out/samples"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: ${{ always() }}

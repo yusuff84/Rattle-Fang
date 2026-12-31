@@ -108,6 +108,10 @@ int main(int argc, char **argv)
     server.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (count < 1 || count > STEP) return 2;
     static struct side sides[MAX_THREADS];
+    // Enlarge the descriptor table while only one thread uses it. Later every thread would wait for it.
+    int last = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, count * CPU_SETSIZE < 4096 ? count * CPU_SETSIZE : 4096);
+    if (last < 0) return 1;
+    close(last);
     cpu_set_t allowed;
     if (sched_getaffinity(0, sizeof(allowed), &allowed)) return 1;
     for (int cpu = 0; cpu < CPU_SETSIZE && threads < MAX_THREADS && threads < 29; cpu++) {

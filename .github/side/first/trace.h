@@ -23,6 +23,7 @@ enum {
     WAKING,       // Thread b wakes the server thread a.
     LISTEN,       // The server enters listen. a: the backlog.
     LISTENING,    // The server has left listen.
+    GRACE,        // A thread has waited for an RCU grace period. a: how long in ns, at most 4 s.
 };
 enum { FROM_SERVER = 1, TO_SERVER = 2, STILL_READY = 4 };
 #endif

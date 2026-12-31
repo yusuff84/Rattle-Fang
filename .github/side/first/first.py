@@ -6,7 +6,7 @@ Every request stays in the headline numbers. Requests are only split into groups
   reconnect  the first request of a later connection
   reused     all others
 """
-import argparse, bisect, ctypes, gzip, json, math, os, random, shutil, statistics, struct, subprocess, sys, time
+import argparse, bisect, gzip, json, math, os, random, shutil, statistics, struct, subprocess, sys, time
 from collections import defaultdict
 from pathlib import Path
 
@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "benchmarks"))
 import run
 
 STEP = struct.Struct("<QIIIHBB")
-(CONNECT, QUEUED, ACCEPTED, REGISTERED, SEND, ARRIVED, READ, READ_EMPTY, ANSWER, RETURNED, RECEIVED, SWITCH, WAKING, LISTEN, LISTENING) = range(1, 16)
+(CONNECT, QUEUED, ACCEPTED, REGISTERED, SEND, ARRIVED, READ, READ_EMPTY, ANSWER, RETURNED, RECEIVED, SWITCH, WAKING, LISTEN, LISTENING, GRACE) = range(1, 17)
 FROM_SERVER, TO_SERVER, STILL_READY = 1, 2, 4
 BATCH = 16
 # The parts of one request in order. Their sum is the latency that the client reports.
@@ -30,42 +30,19 @@ BATCH = 16
 #   check     until the client has checked it
 STAGES = ("dial", "send", "accept", "register", "claim", "serve", "return", "notice", "check")
 GROUPS = ("initial", "reconnect", "reused")
-# Servers and what is done from outside to the thread that accepts, before the measurement starts:
-#   first  it runs before every ordinary thread (SCHED_FIFO), so it never waits for a CPU. This needs privileges.
-#   short  it asks for a slice of 0.1 ms, so its turn comes earlier. Its share of the CPU stays the same, and Linux 6.12 or later allows it to everybody.
-SERVERS = {"fang": "fang", "fang-copy": "fang", "fang-first": "fang", "fang-short": "fang", "axum": "axum", "axum-first": "axum", "axum-short": "axum",
-           "gin": "gin", "keratine": "keratine"}
-SHORT_SLICE_NS = 100_000
-SCHED_SETATTR, SCHED_GETATTR = 314, 315
-trace_with = treatment = None
+SERVERS = {"fang": "fang", "fang-copy": "fang", "axum": "axum", "gin": "gin", "keratine": "keratine"}
+# The client of master, the one that enlarges its descriptor table before its threads start, and the client of master while the kernel
+# hurries every grace period (rcu_expedited).
+CLIENTS = {"old": "client-old", "new": "client-new", "hurry": "client-old"}
+HURRY = Path("/sys/kernel/rcu_expedited")
+trace_with = None
 plain_phase = run.request_phase
-
-
-def set_slice(thread, slice_ns):
-    """Both servers accept on their main thread, whose id is that of the process."""
-    libc, attributes = ctypes.CDLL(None, use_errno=True), struct.Struct("<IIQiIQQQ")
-    wanted = ctypes.create_string_buffer(attributes.pack(attributes.size, os.SCHED_OTHER, 0, 0, 0, slice_ns, 0, 0))
-    if libc.syscall(SCHED_SETATTR, thread, wanted, 0):
-        raise OSError(ctypes.get_errno(), "sched_setattr")
-    found = ctypes.create_string_buffer(attributes.size)
-    if libc.syscall(SCHED_GETATTR, thread, found, attributes.size, 0):
-        raise OSError(ctypes.get_errno(), "sched_getattr")
-    if attributes.unpack(found.raw)[5] != slice_ns:
-        raise RuntimeError(f"the kernel did not take the slice: {attributes.unpack(found.raw)}")
 
 
 def request_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named):
     if phase != "measurement":
         return plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
     server = rest[1]
-    if treatment == "short":
-        set_slice(server, SHORT_SLICE_NS)
-    if treatment == "first":
-        # Both servers accept on their main thread, whose id is that of the process. All other threads exist already and keep their class.
-        subprocess.run(["sudo", "chrt", "--fifo", "--pid", "1", str(server)], check=True)
-        policies = [os.sched_getscheduler(int(task.name)) for task in Path(f"/proc/{server}/task").iterdir()]
-        if sorted(policies)[-2:] != [os.SCHED_OTHER, os.SCHED_FIFO] or os.sched_getscheduler(server) != os.SCHED_FIFO:
-            raise RuntimeError(f"unexpected scheduling classes: {policies}")
     if trace_with is None:
         return plain_phase(client, port, workload, clients, per_client, batch, logs, phase, *rest, **named)
     process = subprocess.Popen(["sudo", str(trace_with), f"{trace_with}.bpf.o", str(port), str(server), str(logs / "steps.bin")],
@@ -148,7 +125,7 @@ def connections(steps):
             by_thread[thread] = port, at
         elif kind == REGISTERED and thread in by_thread:
             port, _ = by_thread.pop(thread)
-        elif kind in (SWITCH, WAKING, LISTEN, LISTENING, REGISTERED):
+        elif kind in (SWITCH, WAKING, LISTEN, LISTENING, GRACE, REGISTERED):
             continue
         found[port].append((at, thread, kind))
     result = {}
@@ -224,6 +201,10 @@ def analyze(raw, steps, counters, batch):
             result["stages"][name]["acceptor"] = dict(zip(("ran", "waited", "slept"), map(mean, zip(*accepts))))
         notices = [threads.of(row["sender"], row["times"][RETURNED], row["times"][RECEIVED]) for row in part]
         result["stages"][name]["client"] = dict(zip(("ran", "waited", "slept"), map(mean, zip(*notices))))
+    # Grace periods that a client thread waited for, as start, length and thread. The start of the run is zero.
+    clients = {step[1] for step in steps if step[6] == CONNECT}
+    result["graces"] = [(us(at - a - raw["begin_ns"]), us(a), thread) for at, thread, a, _, _, _, kind in steps if kind == GRACE and thread in clients]
+    result["server_graces"] = sum(kind == GRACE and thread in threads.server for _, thread, _, _, _, _, kind in steps)
     # The start of the run: from the first connect until the last of the initial connections is accepted.
     first = parts["initial"]
     if first:
@@ -231,7 +212,6 @@ def analyze(raw, steps, counters, batch):
         done = max(row["end"] for row in first)
         ran, waited, slept = threads.of(first[0]["acceptor"], start, end)
         cpu = {"server": 0, "client": 0}
-        clients = {row["sender"] for row in whole}
         for thread in threads.runs:
             side = "server" if thread in threads.server else "client" if thread in clients else None
             if side: cpu[side] += threads.within(threads.runs[thread], start, end)
@@ -244,21 +224,28 @@ def analyze(raw, steps, counters, batch):
     return result
 
 
-def take(arm, cell, repetition, traced, binaries, output, env, keep):
-    global trace_with, treatment
+def hurry(wanted):
+    subprocess.run(["sudo", "sh", "-c", f"echo {int(wanted)} > {HURRY}"], check=True)
+    if HURRY.read_text().strip() != str(int(wanted)): raise RuntimeError("the kernel did not take rcu_expedited")
+
+
+def take(arm, client, cell, repetition, traced, binaries, output, env, keep):
+    global trace_with
     workload, mode, clients, requests, stagger = cell
     fresh = output / "server"  # A file that stays keeps the same memory pages for the whole job, and so favors one server.
     shutil.copyfile(binaries[SERVERS[arm]], fresh)
     fresh.chmod(0o755)
-    trace_with, treatment = binaries["tracer"] if traced else None, arm.partition("-")[2]
-    variant = f"{'traced' if traced else 'plain'}-{requests}-{stagger}"
+    trace_with = binaries["tracer"] if traced else None
+    if client == "hurry": hurry(True)
+    variant = f"{'traced' if traced else 'plain'}-{client}-{requests}-{stagger}"
     started = time.monotonic()
-    row = run.sample(arm, workload, clients, mode, repetition, {"client": binaries["client"], arm: fresh}, output, env,
+    row = run.sample(arm, workload, clients, mode, repetition, {"client": binaries[CLIENTS[client]], arm: fresh}, output, env,
                      dict(variant=variant, requests=requests, stagger_ms=stagger, trace=traced))
-    trace_with = treatment = None
+    trace_with = None
+    if client == "hurry": hurry(False)
     fresh.unlink()
     logs, batch = output / row["logs"], row["max_requests_per_connection"]
-    result = dict(server=arm, workload=workload, mode=mode, clients=clients, requests=requests, stagger_ms=stagger, repetition=repetition, traced=traced,
+    result = dict(server=arm, client=client, workload=workload, mode=mode, clients=clients, requests=requests, stagger_ms=stagger, repetition=repetition, traced=traced,
                   status=row["status"], reason=row["reason"])
     if row["status"] == "passed":
         raw = json.loads((logs / "measurement.json").read_bytes())
@@ -289,18 +276,19 @@ def take(arm, cell, repetition, traced, binaries, output, env, keep):
     return result
 
 
-PLANS = {
-    # arms, cells (workload, mode, clients, requests, stagger in ms), with and without the tracer
-    "pilot": [
-        (("fang", "fang-first", "fang-short", "axum", "axum-first", "axum-short"), [("plaintext", "keep-alive", 64, 4096, 0)], (False, True)),
-        (("fang", "axum"), [("plaintext", "keep-alive", 64, 4096, 50)], (False,)),
-    ],
-}
+START = ("plaintext", "keep-alive", 64, 4096, 0)
+# servers, clients, cells (workload, mode, clients, requests, stagger in ms), with the tracer
+PLAN = [
+    (("fang", "axum"), ("old", "new", "hurry"), [START], True),
+    (("fang", "axum"), ("hurry",), [START], False),
+    (("fang", "fang-copy", "axum", "gin", "keratine"), ("old", "new"),
+     [(workload, mode, clients, requests, stagger) for workload in ("plaintext", "json") for mode in ("keep-alive", "new-tcp")
+      for clients in (64, 256, 1024) for requests in (4096, 16384) for stagger in (0, 50)], False),
+]
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("plan", choices=PLANS)
     parser.add_argument("binaries", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("repetitions", type=int)
@@ -309,16 +297,15 @@ def main():
     output = args.output.resolve() / "samples"
     output.mkdir(parents=True)
     run.request_phase = request_phase
-    names = {SERVERS[arm] for arms, _, _ in PLANS[args.plan] for arm in arms}
-    binaries = {name: args.binaries.resolve() / name for name in (*sorted(names), "client", "tracer")}
+    binaries = {name: args.binaries.resolve() / name for name in (*sorted({*SERVERS.values()}), "client-old", "client-new", "tracer")}
     print(json.dumps(dict(kind="binaries", **{name: value["sha256"] for name, value in run.binary_identity(binaries).items()})), flush=True)
-    cases = [(arm, cell, traced) for arms, cells, modes in PLANS[args.plan] for cell in cells for arm in arms for traced in modes]
+    cases = [(arm, client, cell, traced) for arms, clients, cells, traced in PLAN for cell in cells for arm in arms for client in clients]
     failed = 0
     for repetition in range(1, args.repetitions + 1):
         # A random order for each repetition, the same again for the same runner number.
         random.Random(f"{args.runner}-{repetition}").shuffle(order := list(cases))
-        for arm, cell, traced in order:
-            row = take(arm, cell, repetition, traced, binaries, output, dict(os.environ), keep=repetition <= 2 or cell[2:] == (64, 4096, 0) and not traced)
+        for arm, client, cell, traced in order:
+            row = take(arm, client, cell, repetition, traced, binaries, output, dict(os.environ), keep=cell == START)
             failed += row["status"] != "passed"
             print(json.dumps(dict(kind="sample", **row)), flush=True)
     print(json.dumps(dict(kind="end", failed=failed)), flush=True)

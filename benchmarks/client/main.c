@@ -3,6 +3,7 @@
 #include "http.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <netinet/in.h>
@@ -565,9 +566,15 @@ static void ensure_descriptors(int clients, int loops) {
     struct rlimit lim;
     if (getrlimit(RLIMIT_NOFILE, &lim)) fatal("getrlimit");
     rlim_t needed = clients + 2 * loops + 8;
-    if (lim.rlim_cur >= needed) return;
-    lim.rlim_cur = needed;
-    if (setrlimit(RLIMIT_NOFILE, &lim)) fatal("client file descriptor limit");
+    if (lim.rlim_cur < needed) {
+        lim.rlim_cur = needed;
+        if (setrlimit(RLIMIT_NOFILE, &lim)) fatal("client file descriptor limit");
+    }
+    // Linux enlarges a descriptor table that threads share only after an RCU grace period of several
+    // milliseconds, and every thread that opens a socket waits for it. Enlarge it before the threads start.
+    int last = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, (int)needed - 1);
+    if (last < 0) fatal("client descriptor table");
+    close(last);
 }
 
 static int measure(const struct config *cfg) {
