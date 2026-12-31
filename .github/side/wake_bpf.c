@@ -3,6 +3,7 @@
 // All times are CLOCK_MONOTONIC in ns, like those of the client. Nothing here changes the servers or the client.
 #include <linux/bpf.h>
 #include <linux/types.h>
+#include <stdbool.h>
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_endian.h>
