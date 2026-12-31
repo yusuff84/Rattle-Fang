@@ -50,7 +50,7 @@ jobs:
           install -m 755 "$RUNNER_TEMP/both/both" "$RUNNER_TEMP/both/slow-both" "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/"
           if [ '${{ matrix.system }}' = ubuntu-24.04 ]; then install -m 755 "$RUNNER_TEMP/tools/client" "$RUNNER_TEMP/bin/"
           # The client needs a newer C library than this system has, so build the same sources here.
-          else benchmarks/client/build.sh "$RUNNER_TEMP/bin/client" 2>&1 | tail -n 5; fi
+          else bash benchmarks/client/build.sh "$RUNNER_TEMP/bin/client" 2>&1 | tail -n 5; fi
           sha256sum "$RUNNER_TEMP"/bin/*
           grep -m1 'model name' /proc/cpuinfo; uname -r; python3 --version; lscpu -e=CPU,CORE,SOCKET,CACHE
           sudo ip netns add side
