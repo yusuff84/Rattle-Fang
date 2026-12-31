@@ -1,4 +1,4 @@
-name: Proof checks of both parts with the draft of 783
+name: Proof checks of both parts with master 106a7ee4
 
 # The two proof shards of readiness-identity-proofs.yml without shard_gate.py, which accepts evidence only from the main repository.
 on:
@@ -17,13 +17,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { role: readiness, name: first, revision: fb6f0d8fbe35efc488820bfc28c3ecf071e031aa }
-          - { role: extra, name: first, revision: fb6f0d8fbe35efc488820bfc28c3ecf071e031aa }
-          - { role: readiness, name: both, revision: 9e61d320193208bd78b96f469672776bcff31102 }
-          - { role: extra, name: both, revision: 9e61d320193208bd78b96f469672776bcff31102 }
+          - { role: readiness, name: first, revision: b039dc0a41a5244faaf6bd6fafac5ca59a363cc5 }
+          - { role: extra, name: first, revision: b039dc0a41a5244faaf6bd6fafac5ca59a363cc5 }
+          - { role: readiness, name: both, revision: 8453b054e96aee7ee36d883e92e09da67aad8384 }
+          - { role: extra, name: both, revision: 8453b054e96aee7ee36d883e92e09da67aad8384 }
     env:
       FANG_PROOF_HEAD: ${{ matrix.revision }}
-      FANG_PROOF_BASE: ad0d2d16f985f43771b65ad6312cbd172b6c7ffa
+      FANG_PROOF_BASE: 106a7ee4a6f0c652ea5de6cedb7e72a0b1816851
     defaults:
       run:
         shell: bash
@@ -107,11 +107,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 9e61d320193208bd78b96f469672776bcff31102
+          ref: 8453b054e96aee7ee36d883e92e09da67aad8384
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: 9e61d320193208bd78b96f469672776bcff31102
+          EXPECTED: 8453b054e96aee7ee36d883e92e09da67aad8384
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -136,8 +136,8 @@ jobs:
         run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
-          HEAD_SHA: 9e61d320193208bd78b96f469672776bcff31102
-          BASE_SHA: ad0d2d16f985f43771b65ad6312cbd172b6c7ffa
+          HEAD_SHA: 8453b054e96aee7ee36d883e92e09da67aad8384
+          BASE_SHA: 106a7ee4a6f0c652ea5de6cedb7e72a0b1816851
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1
@@ -206,11 +206,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 9e61d320193208bd78b96f469672776bcff31102
+          ref: 8453b054e96aee7ee36d883e92e09da67aad8384
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: 9e61d320193208bd78b96f469672776bcff31102
+          EXPECTED: 8453b054e96aee7ee36d883e92e09da67aad8384
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -235,8 +235,8 @@ jobs:
         run: python3 -I -m unittest discover -s tests -p 'test_proof_graph.py'
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
-          HEAD_SHA: 9e61d320193208bd78b96f469672776bcff31102
-          BASE_SHA: ad0d2d16f985f43771b65ad6312cbd172b6c7ffa
+          HEAD_SHA: 8453b054e96aee7ee36d883e92e09da67aad8384
+          BASE_SHA: 106a7ee4a6f0c652ea5de6cedb7e72a0b1816851
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1
@@ -310,11 +310,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 9e61d320193208bd78b96f469672776bcff31102
+          ref: 8453b054e96aee7ee36d883e92e09da67aad8384
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: 9e61d320193208bd78b96f469672776bcff31102
+          EXPECTED: 8453b054e96aee7ee36d883e92e09da67aad8384
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -337,8 +337,8 @@ jobs:
           echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
-          HEAD_SHA: 9e61d320193208bd78b96f469672776bcff31102
-          BASE_SHA: ad0d2d16f985f43771b65ad6312cbd172b6c7ffa
+          HEAD_SHA: 8453b054e96aee7ee36d883e92e09da67aad8384
+          BASE_SHA: 106a7ee4a6f0c652ea5de6cedb7e72a0b1816851
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1
@@ -389,11 +389,11 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
-          ref: 9e61d320193208bd78b96f469672776bcff31102
+          ref: 8453b054e96aee7ee36d883e92e09da67aad8384
           persist-credentials: false
       - name: Verify the exact checkout
         env:
-          EXPECTED: 9e61d320193208bd78b96f469672776bcff31102
+          EXPECTED: 8453b054e96aee7ee36d883e92e09da67aad8384
         run: test "$(git rev-parse HEAD)" = "$EXPECTED"
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
         with:
@@ -416,8 +416,8 @@ jobs:
           echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Bind the theorem, typing and verdict chains in the action graph
         env:
-          HEAD_SHA: 9e61d320193208bd78b96f469672776bcff31102
-          BASE_SHA: ad0d2d16f985f43771b65ad6312cbd172b6c7ffa
+          HEAD_SHA: 8453b054e96aee7ee36d883e92e09da67aad8384
+          BASE_SHA: 106a7ee4a6f0c652ea5de6cedb7e72a0b1816851
         run: |
           set -euo pipefail
           test "$(cat .bazelversion)" = 9.3.1

@@ -1,4 +1,4 @@
-name: Documentation of both parts with the draft of 783
+name: Documentation of both parts with master 106a7ee4
 on:
   push:
     branches: [chore/425-sweep]
@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       matrix:
         head:
-          - { name: first, sha: fb6f0d8fbe35efc488820bfc28c3ecf071e031aa }
-          - { name: both, sha: 9e61d320193208bd78b96f469672776bcff31102 }
+          - { name: first, sha: b039dc0a41a5244faaf6bd6fafac5ca59a363cc5 }
+          - { name: both, sha: 8453b054e96aee7ee36d883e92e09da67aad8384 }
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -64,8 +64,8 @@ jobs:
       fail-fast: false
       matrix:
         head:
-          - { name: first, sha: fb6f0d8fbe35efc488820bfc28c3ecf071e031aa }
-          - { name: both, sha: 9e61d320193208bd78b96f469672776bcff31102 }
+          - { name: first, sha: b039dc0a41a5244faaf6bd6fafac5ca59a363cc5 }
+          - { name: both, sha: 8453b054e96aee7ee36d883e92e09da67aad8384 }
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
