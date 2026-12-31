@@ -1,4 +1,4 @@
-name: Tests and request path of the corrected variant with berths
+name: Berths on master and with both steps
 on:
   push:
     branches: [chore/425-sweep]
@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: berths, revision: 6f5ab1b5e6d748e0c65b38e8c48285b555823b16 }
+          - { name: alone, revision: 04e918cddc8becb9285fcd9f9f4ab626c51a6d39 }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -68,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: berths, revision: 6f5ab1b5e6d748e0c65b38e8c48285b555823b16 }
+          - { name: alone, revision: 04e918cddc8becb9285fcd9f9f4ab626c51a6d39 }
     env:
       REVISION: ${{ matrix.revision }}
     steps:
@@ -164,3 +164,68 @@ jobs:
             ${{ runner.temp }}/hot-path/summary.md
           if-no-files-found: warn
           retention-days: 90
+  compare:
+    needs: path
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    name: compare (${{ matrix.sample }})
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        sample: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-222-alone
+          path: ${{ runner.temp }}/alone
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-106-master
+          run-id: 53012336604
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/master
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-222-berths
+          run-id: 53037057342
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/new
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-106-both
+          run-id: 53012336604
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-tools
+          run-id: 52822715621
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/tools
+      - name: Build the tracer
+        run: |
+          sudo apt-get update -q >/dev/null; sudo apt-get install -qy libbpf-dev clang >/dev/null
+          clang --version | head -1; dpkg -s libbpf-dev | grep '^Version'; ls -l /sys/kernel/btf/vmlinux
+          mkdir "$RUNNER_TEMP/bin"
+          clang -O2 -g -Wall -Werror -target bpf "-I/usr/include/$(uname -m)-linux-gnu" -c .github/side/wake_bpf.c -o "$RUNNER_TEMP/bin/tracer.bpf.o"
+          cc -O2 -Wall -Wextra -Werror .github/side/wake.c -lbpf -o "$RUNNER_TEMP/bin/tracer"
+      - name: Measure in a separate network namespace
+        run: |
+          install -m 755 "$RUNNER_TEMP/built/both" "$RUNNER_TEMP/bin/both"
+          install -m 755 "$RUNNER_TEMP/master/master" "$RUNNER_TEMP/bin/master"
+          install -m 755 "$RUNNER_TEMP/master/master" "$RUNNER_TEMP/bin/same"
+          install -m 755 "$RUNNER_TEMP/alone/alone" "$RUNNER_TEMP/bin/alone"
+          install -m 755 "$RUNNER_TEMP/new/berths" "$RUNNER_TEMP/bin/spread"
+          install -m 755 "$RUNNER_TEMP/tools/axum" "$RUNNER_TEMP/bin/axum"
+          install -m 755 "$RUNNER_TEMP/tools/client" "$RUNNER_TEMP/bin/client"
+          sha256sum "$RUNNER_TEMP"/bin/*
+          grep -m1 'model name' /proc/cpuinfo; uname -r
+          sudo ip netns add side
+          sudo ip -n side link set lo up
+          sudo --preserve-env bash -c 'ulimit -n "$1"; shift; exec "$@"' - "$(ulimit -n)" \
+            nsenter --net=/run/netns/side --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I .github/side/berths222.py "$RUNNER_TEMP/bin" "$RUNNER_TEMP/out/samples" 5 ${{ matrix.sample }} master,alone,both,spread,axum,same master,alone,both,spread

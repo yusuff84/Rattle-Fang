@@ -454,6 +454,12 @@ The [ordinary HTTP comparison](https://github.com/hvckfy/Rattle-Fang/actions/run
 
 The [hosted operation timings](https://github.com/hvckfy/Rattle-Fang/actions/runs/52245042959) for the same revisions completed before the allocation step failed. [Full timing tables](https://github.com/hvckfy/Rattle-Fang/issues/638#issuecomment-8143897980) include both controls and the range across six rounds. Keep these results separate from measurements that include wakeable HTTP and HTTPS shutdown.
 
+## JSON strings
+
+The [JSON string diagnostics](../benchmarks/json-strings/README.md#result) compare two Fang revisions that differ in the scan of strings that nobody reads, and `borrow_string()` with `string()`. On synthetic pages of 1, 10 and 100 records the scan lowers CPU time of `JsonText` validation by 53–80% and of indexing by 48–80%. Borrowing two plain ASCII strings of each record takes about 76% less CPU than copying them, and adds no heap request to the index.
+
+The HTTP control for the same revisions sends JSON bodies of 512 B and 8 KiB. With 16 and 64 clients server CPU per request falls by 10–34%, and throughput rises by 6–49%. Results with one client and P99 with 64 clients vary too much for a conclusion. All numbers come from shared runners and describe these pages, not an application.
+
 ## HTTP/1 JSON startup controls
 
 The [startup diagnostic](../benchmarks/diagnostics.md#json-keep-alive-startup-diagnostic) compares the original [#462](https://github.com/hvckfy/Rattle-Fang/pull/462) images after two full runs showed higher keep-alive P99 at 1,024 clients. Its synchronized, staggered, traced and fixed-rate samples have their own [workflow](../.github/workflows/json-startup.yml). Keep them separate from the latency and rate matrices.
@@ -878,7 +884,7 @@ These runs use the split of two CPUs each for server and client, shared CPUs, an
 - **Take a ready report before waiting:** no effect beyond the variation between pairs.
 - **Take up to eight reports at once:** requests get stuck behind a busy worker while others are free. With 64 clients and handlers that wait for 1 ms, P50 is 5.5 times as high.
 
-**The expiration sweep is not the dominant cause.** The measured version visits every connection slot about every 10 ms to find expired connections. Since [#551](https://github.com/hvckfy/Rattle-Fang/issues/551) `run_concurrent` does so only once a deadline has passed. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
+**The expiration sweep is not the dominant cause.** Fang visits every connection slot about every 10 ms to find expired connections. [Run 51205308330](https://github.com/hvckfy/Rattle-Fang/actions/runs/51205308330) changes only that sweep (split, 80% rate, eight runners, 48 pairs per cell). Values are paired medians for P99 with 95% intervals:
 
 | Variant | 64 clients | 256 clients |
 | --- | ---: | ---: |
