@@ -151,15 +151,18 @@ impl Server {
     fn hashes(&self) -> usize { self.count("SELECT pg_catalog.sha256") }
 }
 
-/// A stand-in digest: any injective function of the single-digit ordinal.
+/// A stand-in digest: any injective function of the ordinal.
 fn digest(version: u8) -> Vec<u8> { vec![version; 32] }
 
-/// The ordinal digit that follows the header in the bound digest parameter.
+/// The ordinal that follows the header in the bound digest parameter.
 fn hashed_version(request: &[u8]) -> u8 {
     let prefix = b"fang-migrate-v1\n";
     let mut start = 0;
     while !request[start..].starts_with(prefix) { start += 1; }
-    request[start + prefix.len()] - b'0'
+    let mut at = start + prefix.len();
+    let mut version = 0;
+    while request[at] != b' ' { version = version * 10 + (request[at] - b'0'); at += 1; }
+    version
 }
 
 fn applied(count: u8) -> Vec<(i32, Vec<u8>)> {
@@ -235,6 +238,44 @@ fn plan_reports_pending_migrations_without_writing() {
         assert_eq!(server.count("COMMIT"), 1);
         for write in ["CREATE", "ALTER", "INSERT", "SELECT pg_catalog.pg_try_advisory"] {
             assert_eq!(server.count(write), 0);
+        }
+    }
+}
+
+fn source(count: usize) -> String {
+    let mut source = String::from("fang-migrate-v1\n1 create t c1 i32\n");
+    for n in 2..=count { source.push_str(&format!("{} add t c{} i32\n", n, n)); }
+    source
+}
+
+#[test]
+fn plan_hashes_only_the_recorded_prefix() {
+    for total in [1usize, 8, 64] {
+        let text = source(total);
+        let manifest = Manifest::parse(&text).unwrap();
+        for recorded in [0, 1, total / 2, total] {
+            let (mut db, server) = connect(Server::new(Some(applied(recorded as u8))));
+            let mut pending = Vec::new();
+            for n in recorded + 1..=total { pending.push(n as i32); }
+            assert_eq!(plan(&mut db, &manifest), Ok(pending));
+            assert_eq!(server.lock().unwrap().hashes(), recorded);
+        }
+        let (mut db, server) = connect(Server::new(None));
+        assert_eq!(plan(&mut db, &manifest).unwrap().len(), total);
+        assert_eq!(server.lock().unwrap().hashes(), 0);
+        // A wrong digest at any recorded position is still found there.
+        for position in 0..total {
+            let mut history = applied(total as u8);
+            history[position].1 = digest(100);
+            let (mut db, server) = connect(Server::new(Some(history)));
+            assert_eq!(plan(&mut db, &manifest), Err(Error::Drift));
+            assert_eq!(server.lock().unwrap().hashes(), position + 1);
+        }
+        // An apply hashes every entry, recorded or not.
+        for recorded in [0, 1, total] {
+            let (mut db, server) = connect(Server::new(Some(applied(recorded as u8))));
+            assert_eq!(apply(&mut db, &manifest).unwrap().len(), total - recorded);
+            assert_eq!(server.lock().unwrap().hashes(), total);
         }
     }
 }

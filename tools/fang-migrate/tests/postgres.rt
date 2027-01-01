@@ -66,6 +66,61 @@ impl Transport for LostCommit {
     }
 }
 
+/// Another session rewrites a recorded digest while the writer lock is held,
+/// after the history was read and before the first digest request.
+struct HistoryChange { stream:TcpStream, done:bool }
+impl Transport for HistoryChange {
+    fn read_with_timeout(&mut self, buffer:&mut [u8], timeout:Duration) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        self.stream.read(buffer)
+    }
+    fn write_with_timeout(&mut self, bytes:&[u8], timeout:Duration) -> io::Result<usize> {
+        let digest=b"\0SELECT pg_catalog.sha256(";
+        if !self.done && bytes.len()>5+digest.len() && &bytes[5..5+digest.len()]==digest {
+            self.done=true;
+            let mut other=connect();
+            set_digest(&mut other,1,&[0;32]);
+            other.close().unwrap();
+        }
+        self.stream.set_write_timeout(Some(timeout))?;
+        self.stream.write(bytes)
+    }
+}
+
+fn set_digest(db:&mut Connection, version:i32, digest:&[u8]) {
+    db.query("UPDATE public.__fang_migrations SET digest=$1 WHERE version=$2",&[Parameter::Bytes(digest),Parameter::I32(version)]).unwrap();
+}
+
+/// The advisory lock binds only cooperating writers, so a plan must read the
+/// history again each time and must not see an uncommitted change.
+fn history_changes(db:&mut Connection, other:&mut Connection, root:&Manifest<'_>) {
+    let recorded=match db.query("SELECT digest FROM public.__fang_migrations WHERE version=1",&[]).unwrap().rows.as_slice() {
+        [row]=>match row.as_slice() { [Field::Bytes(v)]=>v.clone(), _=>panic!("digest type") },
+        _=>panic!("digest row"),
+    };
+    other.begin().unwrap();
+    set_digest(other,1,&[0;32]);
+    assert!(plan(db,root).unwrap().is_empty());
+    other.commit().unwrap();
+    assert_eq!(plan(db,root),Err(Error::Drift));
+    assert_eq!(apply(db,root),Err(Error::Drift));
+    set_digest(db,1,&recorded);
+    assert!(plan(db,root).unwrap().is_empty());
+    // This apply has already read the old row. The next plan reports the change.
+    let address:SocketAddr="127.0.0.1:15432".parse().unwrap();
+    let limit=Duration::from_secs(5);
+    let stream=TcpStream::connect_timeout(&address,limit).unwrap();
+    let mut changed=Session::authenticate(HistoryChange{stream,done:false},"fang","fang",&mut Trust,limit,limit).unwrap();
+    let longer=Manifest::parse(LONGER).unwrap();
+    assert_eq!(apply(&mut changed,&longer).unwrap(),vec![3]);
+    assert_eq!(plan(db,&longer),Err(Error::Drift));
+    set_digest(db,1,&recorded);
+    assert!(plan(db,&longer).unwrap().is_empty());
+    db.query("ALTER TABLE public.first_table DROP COLUMN extra",&[]).unwrap();
+    db.query("DELETE FROM public.__fang_migrations WHERE version=3",&[]).unwrap();
+    assert!(plan(db,root).unwrap().is_empty());
+}
+
 struct Trust;
 impl Authenticator for Trust {
     fn respond(&mut self, body:&[u8]) -> Result<AuthResponse,fang_postgres::Error> {
@@ -74,6 +129,7 @@ impl Authenticator for Trust {
 }
 
 const ROOT:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n";
+const LONGER:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n3 add first_table extra bool\n";
 const FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add missing_table name text\n";
 const APPEND_FAILURE:&str="fang-migrate-v1\n1 create first_table id i32\n2 add first_table name text\n3 create second_table n i64\n4 add missing_table nope text\n";
 
@@ -134,6 +190,7 @@ fn main() {
     assert_eq!(plan(&mut db,&changed),Err(Error::Drift));
     let shorter=Manifest::parse("fang-migrate-v1\n1 create first_table id i32\n").unwrap();
     assert_eq!(apply(&mut db,&shorter),Err(Error::Drift));
+    history_changes(&mut db,&mut other,&root);
     db.begin().unwrap();
     assert_eq!(plan(&mut db,&root),Err(Error::State));
     db.rollback().unwrap();

@@ -59,8 +59,11 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
     let exists=flag(&query(db,PRESENT,&[])?)?;
     let history=if exists { query(db,HISTORY,&[])?.rows } else { Vec::new() };
     if history.len()>manifest.entries.len() { return Err(Error::Drift); }
+    // A plan compares only recorded entries. An apply also needs the digest of
+    // each pending entry, before the first write.
+    let needed=if write { manifest.entries.len() } else { history.len() };
     let mut digests=Vec::new();
-    for (index,m) in manifest.entries.iter().enumerate() {
+    for (index,m) in manifest.entries.iter().enumerate().take(needed) {
         let hash=digest(db,m)?;
         if let Some(record)=history.get(index) {
             match record.as_slice() {
