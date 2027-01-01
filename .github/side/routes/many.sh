@@ -1,9 +1,9 @@
 #!/bin/bash
-# many.sh DIR OUT: 40 fresh processes of each harness in DIR (base, moved, inplace), in rotating order on one CPU.
+# many.sh DIR OUT: 40 fresh processes of each harness in DIR (base, outlined, inplace), in rotating order on one CPU.
 set -euo pipefail
 dir=$1 out=$2
 mkdir -p "$out"
-arms=(base moved inplace)
+arms=(base outlined inplace)
 for turn in $(seq 1 40); do
   for place in 0 1 2; do
     if (( turn % 2 )); then arm=${arms[(turn + place) % 3]}; else arm=${arms[(turn + 2 - place) % 3]}; fi

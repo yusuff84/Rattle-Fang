@@ -176,6 +176,8 @@ impl Index {
     }
 
     /// The value of `Allow` for this path, empty without a route.
+    // Out of line because the caller also holds the scan of a small table, which is slower next to this code.
+    #[inline(never)]
     pub(super) fn allow(&self, path: &[u8]) -> Vec<u8> {
         let mut allow = Vec::new();
         for (method, root) in &self.roots {
