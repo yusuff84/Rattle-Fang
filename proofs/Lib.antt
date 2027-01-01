@@ -205,6 +205,13 @@ pub readiness-poll_pair-poll-answer-requires-clause-buffer_1_form {𝓁} :
     needs.readiness-poll_pair-poll-answer-requires-clause-buffer_1_form-goal {𝓁}
 readiness-poll_pair-poll-answer-requires-clause-buffer_1_form _ = next_entry (next_entry no_entries)
 
+-- No address, flags that the library admits, and at most 1,024 buffers after the check above the calls.
+pub readiness-send_list-send_message-requires {𝓁} : needs.readiness-send_list-send_message-requires-goal {𝓁}
+readiness-send_list-send_message-requires known = (grind, refl, grind)
+
+pub readiness-send_list-send_message-2-requires {𝓁} : needs.readiness-send_list-send_message-2-requires-goal {𝓁}
+readiness-send_list-send_message-2-requires known = (grind, refl, grind)
+
 -- Linux timerfd_settime consumes and returns fixed-size x86-64 itimerspecs.
 -- The input is a literal of 32 bytes and the output is a zeroed 32-byte array.
 pub suspend-arm_timer-timerfd_settime-requires-clause-bytes_3 {𝓁} :

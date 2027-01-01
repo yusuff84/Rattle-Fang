@@ -1,9 +1,16 @@
-use crate::{budget_left, RequestError, ServerConfig, StreamTransport, MAX_STREAM_LIMIT};
+use crate::{budget_left, readiness, RequestError, ServerConfig, StreamTransport, MAX_STREAM_LIMIT};
+use std::io::{self, IoSlice, Write};
+use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const CLOSED: RequestError = "stream write failed";
+/// Pieces of a unit that one system call takes. Linux reads up to eight without an allocation, which is
+/// enough for a chunk or an event of three lines.
+const PIECES: usize = 32;
+/// Seven hexadecimal digits, because `ServerConfig` caps a unit at 64 MiB, then CR LF.
+const SIZE_LINE: usize = 9;
 
 /// Optional limits for one terminal response, including the time spent sending its head.
 /// Timeouts must be positive and at most one day. The earlier deadline always wins.
@@ -106,7 +113,7 @@ pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, mut 
     let clock = Budget::new(Instant::try_now().ok()?, options, config.write_timeout);
     let mut writer = StreamWriter { socket, clock, remaining: options.content_length,
         limit: config.response_body_limit, failed: false };
-    writer.bytes(head).ok()?;
+    writer.pieces(&[head], false).ok()?;
     writer.flush().ok()?;
     if !is_head {
         producer.run(&mut writer).ok()?;
@@ -117,7 +124,7 @@ pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, mut 
             Some(0) => (),
             Some(_) => return None,
             None => {
-                writer.bytes(b"0\r\n\r\n").ok()?;
+                writer.pieces(&[b"0\r\n\r\n".as_slice()], false).ok()?;
                 writer.flush().ok()?;
             }
         }
@@ -142,18 +149,41 @@ impl<'a> StreamWriter<'a> {
     /// There is no application queue to drain. Checks state and deadline, not peer delivery.
     pub fn flush(&mut self) -> Result<(), RequestError> { self.budget().map(|_| ()) }
 
+    /// Write the pieces in order. `more` says that the rest of the same unit follows at once.
+    fn pieces(&mut self, pieces: &[&[u8]], more: bool) -> Result<(), RequestError> {
+        if matches!(&self.socket, StreamTransport::External(_)) {
+            for piece in pieces { self.bytes(piece)?; }
+            return Ok(());
+        }
+        let mut left = 0;
+        for piece in pieces { left += piece.len(); }
+        let mut sent = 0;
+        let mut is_full = false;
+        while left != 0 {
+            let time = self.budget()?;
+            let StreamTransport::Tcp(socket) = &mut self.socket else { return self.fail() };
+            match send_from(socket, pieces, sent, more, if is_full { Some(time) } else { None }) {
+                Ok(n) if n > 0 && n <= left => {
+                    self.progress()?;
+                    sent += n;
+                    left -= n;
+                    // A short count means that the socket buffer is full.
+                    is_full = true;
+                }
+                Err(error) if !is_full && error.kind() == io::ErrorKind::WouldBlock => is_full = true,
+                _ => return self.fail(),
+            }
+        }
+        Ok(())
+    }
+
+    /// An external transport takes one slice at a time.
     fn bytes(&mut self, mut bytes: &[u8]) -> Result<(), RequestError> {
         while !bytes.is_empty() {
             let left = self.budget()?;
             match self.socket.write_with_timeout(bytes, left) {
                 Ok(n) if n > 0 && n <= bytes.len() => {
-                    // For a total-only budget the next write or the flush
-                    // before returning to the producer checks this boundary.
-                    // A shorter idle window needs the exact progress time.
-                    if self.clock.idle < self.clock.total || self.clock.cancel.is_some() {
-                        let Ok(now) = Instant::try_now() else { return self.fail() };
-                        if self.clock.advance(now).is_none() { return self.fail(); }
-                    }
+                    self.progress()?;
                     bytes = &bytes[n..];
                 }
                 _ => return self.fail(),
@@ -162,21 +192,32 @@ impl<'a> StreamWriter<'a> {
         Ok(())
     }
 
-    fn prefix(&mut self, mut length: usize) -> Result<(), RequestError> {
+    fn progress(&mut self) -> Result<(), RequestError> {
+        // For a total-only budget the next write or the flush before
+        // returning to the producer checks this boundary. A shorter idle
+        // window needs the exact progress time.
+        if self.clock.idle < self.clock.total || self.clock.cancel.is_some() {
+            let Ok(now) = Instant::try_now() else { return self.fail() };
+            if self.clock.advance(now).is_none() { return self.fail(); }
+        }
+        Ok(())
+    }
+
+    /// Admit a nonempty unit. Its size line is the end of `line` from the returned index. A fixed body has none.
+    fn prefix(&mut self, mut length: usize, line: &mut [u8; SIZE_LINE]) -> Result<usize, RequestError> {
         if let Some(left) = self.remaining {
             if length > left { return self.fail(); }
             self.remaining = Some(left - length);
-            return Ok(());
+            return Ok(SIZE_LINE);
         }
-        // ServerConfig caps the unit at 64 MiB (seven hexadecimal digits).
-        let mut frame = *b"0000000\r\n";
-        let mut i = 7;
+        *line = *b"0000000\r\n";
+        let mut i = SIZE_LINE - 2;
         while length != 0 {
             i -= 1;
-            frame[i] = b"0123456789abcdef"[length % 16];
+            line[i] = b"0123456789abcdef"[length % 16];
             length /= 16;
         }
-        self.bytes(&frame[i..])
+        Ok(i)
     }
 
     /// Write one unit of at most `response_body_limit` bytes. Empty writes only check state.
@@ -184,9 +225,10 @@ impl<'a> StreamWriter<'a> {
         if data.is_empty() { return self.flush(); }
         if self.failed { return Err(CLOSED); }
         if data.len() > self.limit { return self.fail(); }
-        self.prefix(data.len())?;
-        self.bytes(data)?;
-        if self.remaining.is_none() { self.bytes(b"\r\n")?; }
+        let mut line = [0; SIZE_LINE];
+        let start = self.prefix(data.len(), &mut line)?;
+        let end: &[u8] = if self.remaining.is_some() { b"" } else { b"\r\n" };
+        self.pieces(&[&line[start..], data, end], false)?;
         self.flush()
     }
 
@@ -195,17 +237,54 @@ impl<'a> StreamWriter<'a> {
         self.flush()?;
         let data = text.as_bytes();
         let Some(size) = event_size(data, self.limit) else { return self.fail(); };
-        self.prefix(size)?;
+        let mut size_line = [0; SIZE_LINE];
+        let start = self.prefix(size, &mut size_line)?;
+        let end: &[u8] = if self.remaining.is_some() { b"\n\n" } else { b"\n\n\r\n" };
+        let empty: &[u8] = b"";
+        let separator: &[u8] = b"\ndata: ";
+        let mut pieces = [empty; PIECES];
+        pieces[0] = &size_line[start..];
+        pieces[1] = b"data: ";
+        let mut count = 2;
         let mut rest = data;
         loop {
             let (line, next) = line_parts(rest);
-            self.bytes(b"data: ")?;
-            self.bytes(line)?;
-            self.bytes(b"\n")?;
+            // Each turn adds two pieces, so an even count leaves room for both.
+            if count == PIECES {
+                self.pieces(&pieces, true)?;
+                count = 0;
+            }
+            pieces[count] = line;
+            pieces[count + 1] = if next.is_some() { separator } else { end };
+            count += 2;
             match next { Some(tail) => rest = tail, None => break }
         }
-        if self.remaining.is_some() { self.bytes(b"\n")?; } else { self.bytes(b"\n\r\n")?; }
+        self.pieces(&pieces[..count], false)?;
         self.flush()
+    }
+}
+
+/// Send the pieces after their first `sent` bytes in one call. Wait only if the socket is known to be full.
+fn send_from(socket: &mut TcpStream, pieces: &[&[u8]], sent: usize, more: bool, wait: Option<Duration>)
+    -> io::Result<usize> {
+    let mut list = [IoSlice::new(b""); PIECES];
+    let mut count = 0;
+    let mut skip = sent;
+    for piece in pieces {
+        if skip >= piece.len() {
+            skip -= piece.len();
+            continue;
+        }
+        list[count] = IoSlice::new(&piece[skip..]);
+        count += 1;
+        skip = 0;
+    }
+    match wait {
+        None => readiness::send_list(socket, &list[..count], more),
+        Some(time) => {
+            socket.set_write_timeout(Some(time))?;
+            socket.write_vectored(&list[..count])
+        }
     }
 }
 
@@ -299,4 +378,42 @@ fn nonreading_peer_fills_socket_then_releases_only_worker() {
         assert!(wire.starts_with(b"HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n10000\r\n"));
         assert!(!wire.ends_with(b"\r\n0\r\n\r\n"));
     });
+}
+
+#[test]
+fn a_list_goes_on_from_every_byte_after_a_short_write() {
+    use std::io::Read;
+    use std::net::TcpListener;
+    let pieces: [&[u8]; 6] = [b"", b"5\r\n", b"", b"abcde", b"\r\n", b""];
+    let whole = b"5\r\nabcde\r\n";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (mut socket, _) = listener.accept().unwrap();
+    for wait in [None, Some(Duration::from_secs(5))] {
+        for sent in 0..whole.len() {
+            let rest = &whole[sent..];
+            assert_eq!(send_from(&mut socket, &pieces, sent, false, wait).unwrap(), rest.len());
+            let mut received = vec![0; rest.len()];
+            client.read_exact(&mut received).unwrap();
+            assert_eq!(received.as_slice(), rest);
+        }
+    }
+    // Without a reader only the variant that may wait takes its time.
+    let unit = vec![b'x'; 16 * 1024 * 1024];
+    let pieces: [&[u8]; 1] = [&unit];
+    assert!(send_from(&mut socket, &pieces, 0, false, None).unwrap() < unit.len());
+    let error = loop {
+        if let Err(error) = send_from(&mut socket, &pieces, 0, false, None) { break error; }
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    let wait = Duration::from_millis(50);
+    loop {
+        let start = Instant::now();
+        // The kernel may still move bytes to the peer's buffer, and then a call succeeds.
+        if send_from(&mut socket, &pieces, 0, false, Some(wait)).is_err() {
+            assert!(start.elapsed() >= wait);
+            break;
+        }
+    }
 }

@@ -425,3 +425,94 @@ fn positive_progress_renews_idle_only_before_both_deadlines() {
         assert!(clock.advance(at(7)).is_none());
     }
 }
+
+/// One exchange whose client starts to read only after a pause.
+fn read_late(pause: Duration, config: &ServerConfig, produce: fn(&mut StreamWriter) -> Result<(), RequestError>,
+    length: Option<usize>) -> Vec<u8> {
+    let (mut client, stream) = pair(b"GET / HTTP/1.1\r\nHost:x\r\n\r\n");
+    let routes = [Route::with_context(b"GET", b"/", move |_: &Request, _: &mut RequestValues| {
+        let options = crate::StreamOptions { content_length: length, ..crate::StreamOptions::default() };
+        Response::stream_with(crate::Status::Ok, options, produce).map_err(|_| ApplicationError::Internal)
+    }, &[]).unwrap()];
+    thread::scope(|scope| {
+        let worker = scope.spawn(|| exchange_bounded(stream, None, Instant::now(), &Service::Exact(&routes, &[]),
+            config, 1, || false));
+        thread::sleep(pause);
+        let mut wire = Vec::new();
+        client.read_to_end(&mut wire).unwrap();
+        worker.join().unwrap().unwrap();
+        let end = wire.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+        wire.split_off(end)
+    })
+}
+
+const LINES: usize = 200_000;
+
+fn many_lines(count: usize) -> String {
+    let mut text = String::new();
+    for index in 0..count {
+        if index != 0 { text.push_str(["\n", "\r\n", "\r"][index % 3]); }
+        text.push_str(&"abcdefghijklmnop"[..index % 17]);
+    }
+    text
+}
+
+fn many_lines_on_the_wire(count: usize, framed: bool) -> Vec<u8> {
+    let mut event = Vec::new();
+    for index in 0..count {
+        event.extend_from_slice(b"data: ");
+        event.extend_from_slice(&b"abcdefghijklmnop"[..index % 17]);
+        event.push(b'\n');
+    }
+    event.push(b'\n');
+    if !framed { return event; }
+    let mut wire = format!("{:x}\r\n", event.len()).into_bytes();
+    wire.extend_from_slice(&event);
+    wire.extend_from_slice(b"\r\n");
+    wire
+}
+
+#[test]
+fn events_of_any_number_of_lines_keep_their_bytes() {
+    let wire = read_late(Duration::ZERO, &ServerConfig::default(), |writer| {
+        for count in 1..=70 { writer.send_data(many_lines(count).as_str())?; }
+        Ok(())
+    }, None);
+    let mut expected = Vec::new();
+    for count in 1..=70 { expected.extend_from_slice(&many_lines_on_the_wire(count, true)); }
+    expected.extend_from_slice(b"0\r\n\r\n");
+    assert!(wire == expected);
+}
+
+#[test]
+fn units_larger_than_the_send_buffer_arrive_whole() {
+    // More than both socket buffers hold while nobody reads, so the writer has to wait and to go on.
+    const UNIT: usize = 24 * 1024 * 1024;
+    fn unit() -> Vec<u8> {
+        let mut unit = Vec::with_capacity(UNIT);
+        for index in 0..UNIT { unit.push((index % 251) as u8); }
+        unit
+    }
+    let mut config = ServerConfig::default();
+    config.response_body_limit = UNIT;
+    config.write_timeout = Duration::from_secs(20);
+    let pause = Duration::from_millis(200);
+    let chunks = read_late(pause, &config, |writer| {
+        writer.write(&unit())?;
+        writer.send_data(many_lines(LINES).as_str())
+    }, None);
+    let mut expected = format!("{:x}\r\n", UNIT).into_bytes();
+    expected.extend_from_slice(&unit());
+    expected.extend_from_slice(b"\r\n");
+    expected.extend_from_slice(&many_lines_on_the_wire(LINES, true));
+    expected.extend_from_slice(b"0\r\n\r\n");
+    assert!(chunks == expected);
+    let event = many_lines_on_the_wire(LINES, false);
+    let fixed = read_late(pause, &config, |writer| {
+        writer.write(&unit())?;
+        writer.send_data(many_lines(LINES).as_str())
+    }, Some(UNIT + event.len()));
+    let mut expected = unit();
+    expected.extend_from_slice(&event);
+    assert!(fixed == expected);
+}

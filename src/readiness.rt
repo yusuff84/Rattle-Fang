@@ -1,6 +1,6 @@
 //! Linux readiness shared by the serving workers, and socket calls that never wait.
 
-use std::io;
+use std::io::{self, IoSlice};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::linux;
@@ -22,6 +22,9 @@ const EVERY_ARRIVAL: u32 = 0x8000_0000;
 const NO_TIMEOUT: u32 = 0xffff_ffff;
 const DONT_WAIT: u32 = 0x40;
 const DONT_WAIT_OR_SIGNAL: u32 = 0x4040;
+const DONT_WAIT_OR_SIGNAL_MORE_FOLLOWS: u32 = 0xc040;
+/// Linux refuses a longer list.
+const MAX_BUFFERS: usize = 1024;
 const PEEK_WITHOUT_WAITING: u32 = 0x42;
 const INTERRUPTED: isize = -4;
 
@@ -428,6 +431,21 @@ fn peek(stream: &TcpStream) -> io::Result<usize> {
 /// Send what the socket buffer takes now. `WouldBlock` means that it is full.
 pub(super) fn send(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
     checked(linux::sendto(stream.as_raw_fd() as u32, bytes, DONT_WAIT_OR_SIGNAL, None, 0))
+}
+
+/// Send what the socket buffer takes now of a list of buffers, in one call. `WouldBlock` means that it is
+/// full. `more` says that the rest of the same unit follows at once, so the kernel may hold back an
+/// incomplete segment until then.
+pub(super) fn send_list(stream: &TcpStream, list: &[IoSlice<'_>], more: bool) -> io::Result<usize> {
+    if list.len() > MAX_BUFFERS { return Err(io::ErrorKind::InvalidInput.into()); }
+    let socket = stream.as_raw_fd() as u32;
+    // Two calls, because the contract of the library checks the flags as a constant.
+    let sent = if more {
+        io::send_message(socket, list, &[], DONT_WAIT_OR_SIGNAL_MORE_FOLLOWS)
+    } else {
+        io::send_message(socket, list, &[], DONT_WAIT_OR_SIGNAL)
+    };
+    sent.map_err(|error| io::Error::from_raw_os_error(error.0 as i32))
 }
 
 #[test]
