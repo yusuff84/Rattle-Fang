@@ -4,7 +4,7 @@ Every server has a byte-identical copy in every cell. In a repetition the server
 The client and the checks are those of benchmarks/run.py and benchmarks/apart.py.
 Arguments: directory with the binaries, output directory, part (one, two, three or four), number of this runner, the groups of cells unless all
 of them run, and `smoke` for a short trial."""
-import collections, hashlib, json, os, shutil, socket, statistics, subprocess, sys, threading, time
+import collections, glob, hashlib, json, os, shutil, socket, statistics, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks"))
@@ -27,6 +27,9 @@ SLOW = {
 }
 REPETITIONS = {50: 6, 65: 8, 80: 12}  # P99 varies more at high load.
 SLOW_REPETITIONS = 12
+# In the first seconds the server learns how slow its handlers are, and every sample starts a new server. So the load of this cell runs several
+# times in a row on the same server. The first part is a cell of its own, and the last three are the other one.
+LONG, PARTS, LATER = "own-1", 5, slice(2, 5)
 SIZES = {"slow": 2 * run.RATE_REQUESTS, "new": run.RATE_REQUESTS // 2, "busy": run.RATE_REQUESTS // 2}  # Slow work is rare. The other two serve fewer requests per second.
 
 
@@ -106,7 +109,7 @@ class Side:
 
 
 side = None
-plain_port, plain_snapshot = run.await_port, run.cpu_snapshot
+plain_port, plain_snapshot, plain_phase = run.await_port, run.cpu_snapshot, run.request_phase
 
 
 def await_port(server, stdout):
@@ -162,6 +165,71 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env):
     return result
 
 
+def spent(pid):
+    """The CPU time of all threads in µs, and their context switches."""
+    return sum(int(Path(name).read_text().split()[0]) for name in glob.glob(f"/proc/{pid}/task/*/schedstat")) / 1000, run.context_switches(pid)["value"]
+
+
+def describe(path, clients, rate, client_cpus, before, after, peak):
+    raw = json.loads(path.read_bytes())
+    count = len(raw["latency_ns"])
+    if raw["errors"] or any(len(raw[name]) != count for name in ("wire_ns", "dial_ns", "late_ns")):
+        raise RuntimeError(f"{len(raw['errors'])} errors, {count} requests")
+    load = run.rate_metrics(raw, rate, client_cpus, True, clients=clients)
+    return count, dict(apart.request_times(raw, clients, rate), rps=count * 1e9 / raw["elapsed_ns"], late_p99_us=1000 * load["late_p99_ms"],
+                       server_cpu_us_per_request=(after[0] - before[0]) / count, server_switches_per_request=(after[1] - before[1]) / count,
+                       client_cpu_us_per_request=raw["cpu_ns"] / 1000 / count, server_peak_rss_mib=peak), load
+
+
+def take_long(arm, cell, repetition, diagnostic, binaries, output, env):
+    """Like take, but the same server gets the load of the cell several times in a row. Returns the first part and the later ones as two cells."""
+    name, started, logs, fresh = arm.removesuffix("-copy"), time.monotonic(), output / "long", output / "server"
+    base = dict(server=name, copy=arm != name, **cell._asdict(), repetition=repetition, rate=diagnostic["rate"], status="passed", reason=None, slow_requests=0)
+    places, per_client = diagnostic["cpus"], diagnostic["requests"] // cell.clients
+    shutil.rmtree(logs, ignore_errors=True)
+    logs.mkdir()
+    shutil.copyfile(binaries[f"slow-{arm}"], fresh)
+    fresh.chmod(0o755)
+    command, server_env = run.pinned([fresh, *SLOW[cell.side][3]], env, places["server"])
+    client, client_env = run.pinned([binaries["client"], "-workload", "plaintext", "-clients", str(cell.clients), "-requests", str(per_client), "-batch", str(diagnostic["batch"]),
+                                     "-stagger", "0ms", "-rate", str(diagnostic["rate"]), *(["-spin"] if cell.polls else [])], env, places["client"])
+    marks, rows = [], []
+    try:
+        with (logs / "out").open("w") as out, (logs / "err").open("w") as err:
+            server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, stderr=err, env=server_env)
+            try:
+                port = plain_port(server, logs / "out")
+                for phase, clients, count, batch in (("readiness", 1, 1, 1), ("warmup", cell.clients, max(4, 1024 // cell.clients), diagnostic["batch"])):
+                    if plain_phase(binaries["client"], port, "plaintext", clients, count, batch, logs, phase, env, cpus=places["client"])[0]["status"] != "passed":
+                        raise RuntimeError(f"{phase} failed")
+                for part in range(PARTS):
+                    with (logs / f"{part}.json").open("w") as answer:
+                        before = spent(server.pid)
+                        subprocess.run([*client, "-port", str(port)], stdout=answer, stderr=err, env=client_env, timeout=run.CLIENT_TIMEOUT, check=True)
+                        marks.append((before, spent(server.pid), run.peak_rss(server.pid)["value"] / 2**20))
+            finally:
+                server.stdin.close()
+                try:
+                    code = server.wait(timeout=run.SERVER_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    code = server.wait()
+        if code:
+            raise RuntimeError(f"the server ended with {code}")
+        parts = [describe(logs / f"{part}.json", cell.clients, diagnostic["rate"], len(places["client"]), *mark) for part, mark in enumerate(marks)]
+        for side, chosen in ((cell.side, parts[:1]), (f"{cell.side}-later", parts[LATER])):
+            values = {key: round(statistics.fmean(found[key] for _, found, _ in chosen), 4) for key in chosen[0][1]}
+            limits = sorted({limit for _, _, load in chosen for limit in load["client_limits"]})
+            rows.append(dict(base, side=side, **values, rate_met=all(load["rate_met"] for _, _, load in chosen), client_limits=limits))
+    except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as error:
+        rows = [dict(base, side=side, status="failed", reason=f"{type(error).__name__}: {error}"[:300]) for side in (cell.side, f"{cell.side}-later")]
+    fresh.unlink()
+    shutil.rmtree(logs, ignore_errors=True)
+    for row in rows:
+        row["seconds"] = round(time.monotonic() - started, 2)
+    return rows
+
+
 def options(part, cell, places, variant, smoke, **rest):
     if part == "four":
         plain = run.rate_options(places, "shared", variant, **rest)
@@ -208,9 +276,11 @@ def main():
         cell = plan[number]
         rate = int(rates[cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None] * cell.share / 100)
         for arm in balanced(servers(part, cell), runner * counts[number] + repetition + number):
-            row = take(arm, cell, repetition, options(part, cell, places, f"rate-{cell.group}-{cell.side}-{cell.share}", smoke, offered_share=cell.share, rate=rate), binaries, output, env)
-            failed += row["status"] != "passed"
-            print(json.dumps(dict(kind="sample", **row)), flush=True)
+            plan_of_cell = options(part, cell, places, f"rate-{cell.group}-{cell.side}-{cell.share}", smoke, offered_share=cell.share, rate=rate)
+            rows = take_long(arm, cell, repetition, plan_of_cell, binaries, output, env) if cell.side == LONG else [take(arm, cell, repetition, plan_of_cell, binaries, output, env)]
+            for row in rows:
+                failed += row["status"] != "passed"
+                print(json.dumps(dict(kind="sample", **row)), flush=True)
     print(json.dumps(dict(kind="end", failed=failed)), flush=True)
     return 1 if failed else 0
 
