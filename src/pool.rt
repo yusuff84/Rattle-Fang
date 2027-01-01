@@ -218,16 +218,18 @@ enum Duty {
 }
 
 impl Watch {
-    /// Whether nobody waits for reports although a worker rests.
-    fn is_unwatched(&self) -> bool { self.watchers == 0 && self.resting != 0 }
+    /// Whether reports may wait although a worker rests: nobody waits for them, or they have left the kernel,
+    /// and whoever waits there does not see them.
+    fn is_unwatched(&self) -> bool {
+        self.resting != 0 && (self.watchers == 0 || self.pace.as_ref().map_or(false, |pace| pace.has_ready()))
+    }
 
     /// Take a report that has left the kernel, or join the watch unless it is full.
-    fn join<W: Worker>(&mut self, worker: &mut W, readiness: &Readiness) -> io::Result<Duty> {
-        let found = worker.come_back(&mut self.pace, self.watchers, readiness)?;
-        if let Some(report) = found { return Ok(Duty::Act(report)); }
-        if self.watchers >= worker.places(&mut self.pace) { return Ok(Duty::Look); }
+    fn join<W: Worker>(&mut self, worker: &mut W) -> Duty {
+        if let Some(report) = worker.come_back(&mut self.pace) { return Duty::Act(report); }
+        if !worker.has_place(&mut self.pace, self.watchers) { return Duty::Look; }
         self.watchers += 1;
-        Ok(Duty::Wait)
+        Duty::Wait
     }
 
     /// Let a resting worker wait for reports. If this returns true, the caller has to wake it.
@@ -755,7 +757,7 @@ impl<'a> Pool<'a> {
     /// is ready instead of resting: a woken worker may still be waiting for a CPU.
     fn next_report<W: Worker>(&self, worker: &mut W) -> io::Result<Option<u64>> {
         loop {
-            match self.join_watch(worker)? {
+            match self.join_watch(worker) {
                 Duty::Act(report) => return Ok(Some(report)),
                 Duty::Wait => break,
                 Duty::Look => (),
@@ -765,7 +767,7 @@ impl<'a> Pool<'a> {
                 if worker.only_looks() { self.hand_over(self.watch.lock().unwrap(), worker); } else { worker.begin(); }
                 return Ok(ready);
             }
-            match self.rest(worker)? {
+            match self.rest(worker) {
                 Duty::Act(report) => return Ok(Some(report)),
                 Duty::Wait => break,
                 Duty::Look => (),
@@ -775,7 +777,7 @@ impl<'a> Pool<'a> {
         // report may already be queued. BELL, EINTR and errors flow through
         // the normal path with exactly one matching leave_watch.
         let report = loop {
-            match self.readiness.wait() {
+            match worker.wait(&self.readiness) {
                 Ok(Some(LISTENER_HINT)) => (),
                 other => break other,
             }
@@ -786,24 +788,23 @@ impl<'a> Pool<'a> {
     }
 
     /// Join the watch unless it is full.
-    fn join_watch<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
+    fn join_watch<W: Worker>(&self, worker: &mut W) -> Duty {
         let mut watch = self.watch.lock().unwrap();
-        let duty = watch.join(worker, &self.readiness)?;
+        let duty = watch.join(worker);
         if let Duty::Act(_) = duty { self.hand_over(watch, worker); }
-        Ok(duty)
+        duty
     }
 
     /// Join the watch. While it is full, rest until another worker calls, or until this one has to look for
     /// reports itself.
-    fn rest<W: Worker>(&self, worker: &mut W) -> io::Result<Duty> {
+    fn rest<W: Worker>(&self, worker: &mut W) -> Duty {
         let mut watch = self.watch.lock().unwrap();
-        let duty = watch.join(worker, &self.readiness)?;
-        match duty {
+        match watch.join(worker) {
             Duty::Look => (),
-            Duty::Wait => return Ok(Duty::Wait),
+            Duty::Wait => return Duty::Wait,
             duty => {
                 self.hand_over(watch, worker);
-                return Ok(duty);
+                return duty;
             }
         }
         watch.resting += 1;
@@ -819,14 +820,14 @@ impl<'a> Pool<'a> {
                 }
                 Rest::AtMost(time) => {
                     watch = self.call.wait_timeout(watch, time).unwrap().0;
-                    let is_unwatched = watch.watchers == 0;
+                    let is_unwatched = watch.is_unwatched();
                     worker.look(&mut watch.pace, is_unwatched)
                 }
                 Rest::Not => true,
             };
             if has_to_look && watch.called == 0 {
                 watch.resting -= 1;
-                return Ok(Duty::Look);
+                return Duty::Look;
             }
         }
         if watch.called == 0 {
@@ -835,15 +836,15 @@ impl<'a> Pool<'a> {
             watch.retiring -= 1;
             watch.resting -= 1;
             watch.live -= 1;
-            return Ok(Duty::Act(BELL));
+            return Duty::Act(BELL);
         }
         // The call has given the worker its place in the watch, but whoever waits there does not see a
         // report that has left the kernel.
         watch.called -= 1;
         let found = worker.answer(&mut watch.pace);
-        let Some(report) = found else { return Ok(Duty::Wait) };
+        let Some(report) = found else { return Duty::Wait };
         self.leave(watch, worker);
-        Ok(Duty::Act(report))
+        Duty::Act(report)
     }
 
     fn leave_watch<W: Worker>(&self, worker: &mut W) {
@@ -2543,7 +2544,7 @@ fn a_worker_looks_for_a_ready_report_before_it_rests() {
         // A worker that rests here aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&served));
         // Every place is taken, but nobody has come to wait yet.
-        for _ in 0..WATCHERS { assert!(matches!(pool.join_watch(&mut InAdvance), Ok(Duty::Wait))); }
+        for _ in 0..WATCHERS { assert!(matches!(pool.join_watch(&mut InAdvance), Duty::Wait)); }
         pool.admit(stream, None, Instant::now());
         assert!(pool.step(&mut Input { bytes: [0; 1024], next: 0, end: 0, seen: None }));
         served.store(true, Ordering::Release);

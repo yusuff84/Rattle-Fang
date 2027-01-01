@@ -34,7 +34,7 @@ pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
 pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 /// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
 pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
-/// `look_for_many` takes at most so many reports.
+/// `wait_for_many` takes at most so many reports.
 pub(super) const MANY_REPORTS: usize = 16;
 
 /// Descriptors that report readability to one waiter at a time.
@@ -116,6 +116,20 @@ impl Readiness {
     /// Wait for the oldest report. None means that a signal interrupted the wait.
     pub(super) fn wait(&self) -> io::Result<Option<u64>> { Ok(self.next(NO_TIMEOUT)?.map(mark)) }
 
+    /// Wait for a report too, but take the oldest ones together, and return how many. Whoever else waits does not
+    /// see them. Zero means that a signal interrupted the wait.
+    pub(super) fn wait_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
+        let mut events = [0; 12 * MANY_REPORTS];
+        let count = MANY_REPORTS as u32;
+        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, count, NO_TIMEOUT);
+        if answer == INTERRUPTED { return Ok(0); }
+        let count = checked(answer)?;
+        let bytes: &[u8] = &events;
+        let (events, _) = bytes.as_chunks::<12>();
+        for (report, &event) in reports.iter_mut().zip(events).take(count) { *report = mark(decode(event)); }
+        Ok(count)
+    }
+
     /// Wait at most a bounded number of milliseconds; used by the separate
     /// HTTP/2 owner for monotonic deadline and cooperative stop checks. That owner
     /// has no lasting registrations and uses every bit of a token.
@@ -132,18 +146,6 @@ impl Readiness {
 
     /// Take the oldest report if there is one now.
     pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
-
-    /// Take the oldest reports that there are now, and return how many. Whoever waits does not see them.
-    pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
-        let mut events = [0; 12 * MANY_REPORTS];
-        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, MANY_REPORTS as u32, 0);
-        if answer == INTERRUPTED { return Ok(0); }
-        let count = checked(answer)?;
-        let bytes: &[u8] = &events;
-        let (events, _) = bytes.as_chunks::<12>();
-        for (report, &event) in reports.iter_mut().zip(events).take(count) { *report = mark(decode(event)); }
-        Ok(count)
-    }
 
     fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {
         let mut event = [0; 12];
@@ -362,7 +364,6 @@ fn reusable_wake_remains_readable_across_drain_rearm_race() {
 fn the_oldest_reports_can_be_taken_together() {
     let readiness = Readiness::new().unwrap();
     let mut reports = [0; MANY_REPORTS];
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 0);
     let count = MANY_REPORTS + 2;
     let mut sources = Vec::new();
     for token in 0..count {
@@ -372,14 +373,23 @@ fn the_oldest_reports_can_be_taken_together() {
     }
     // The order is that of the events, not that of the registrations.
     for token in 0..count { sources[count - 1 - token].ring().unwrap(); }
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), MANY_REPORTS);
+    assert_eq!(readiness.wait_for_many(&mut reports).unwrap(), MANY_REPORTS);
     for index in 0..MANY_REPORTS { assert_eq!(reports[index], (count - 1 - index) as u64); }
     // Nobody else gets these.
     assert_eq!(readiness.wait().unwrap(), Some(1));
-    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 1);
+    assert_eq!(readiness.wait_for_many(&mut reports).unwrap(), 1);
     assert_eq!(reports[0], 0);
     assert_eq!(readiness.look().unwrap(), None);
-    assert!(broken().look_for_many(&mut reports).is_err());
+    // Now the worker has to wait.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            sources[7].ring().unwrap();
+        });
+        assert_eq!(readiness.wait_for_many(&mut reports).unwrap(), 1);
+    });
+    assert_eq!(reports[0], 7);
+    assert!(broken().wait_for_many(&mut reports).is_err());
 }
 
 #[test]
