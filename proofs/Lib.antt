@@ -215,6 +215,11 @@ pub suspend-arm_timer-timerfd_settime-requires-clause-buffer_4 {𝓁} :
     needs.suspend-arm_timer-timerfd_settime-requires-clause-buffer_4-goal {𝓁}
 suspend-arm_timer-timerfd_settime-requires-clause-buffer_4 _ = refl
 
+-- Linux prlimit64 fills a fixed-size x86-64 rlimit64. The output is a zeroed 16-byte array.
+pub server-descriptor_limit-prlimit64-requires-clause-buffer_4 {𝓁} :
+    needs.server-descriptor_limit-prlimit64-requires-clause-buffer_4-goal {𝓁}
+server-descriptor_limit-prlimit64-requires-clause-buffer_4 _ = refl
+
 pub context-slots-place-loop-index-preserved {𝓁} : needs.context-slots-place-loop-index-preserved-goal {𝓁}
 context-slots-place-loop-index-preserved g known =
     let index = known.loop-index.index in

@@ -1,5 +1,5 @@
 use crate::pool::Pool;
-use crate::readiness::{AdmissionWait, Shutdown};
+use crate::readiness::{owned, AdmissionWait, Shutdown};
 use crate::worker_policy::{ScaleDecision, ScalePolicy};
 use crate::{exchange_bounded, Middleware, Route, Router, Service, BODY_LIMIT, MAX_BODY_LIMIT};
 #[cfg(test)]
@@ -15,6 +15,11 @@ const MAX_TIMEOUT_SECONDS: u64 = 86400;
 const MAX_REQUESTS: usize = 100;
 const MAX_WORKERS: usize = 1024;
 const GROW_RETRY_MILLIS: u64 = 1000;
+/// The pool, the shutdown control and the application open some descriptors beside the connections.
+const SPARE_DESCRIPTORS: usize = 32;
+const MAX_RESERVED_DESCRIPTORS: usize = 4096;
+const RLIMIT_NOFILE: u32 = 7;
+const F_DUPFD_CLOEXEC: u32 = 1030;
 const DEFAULT_LISTEN_BACKLOG: u32 = 4096;
 const POLL_MILLIS: u64 = 10;
 const POLLIN: u8 = 1;
@@ -198,6 +203,7 @@ impl Server {
         let Server { listener, config, max_requests } = self;
         // The accept closure owns the descriptor until admit finishes waiting.
         let fd = listener.as_raw_fd();
+        reserve_descriptors(fd, limits.workers.saturating_add(limits.queue_capacity));
         concurrent(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
     }
 
@@ -209,6 +215,7 @@ impl Server {
         limits: ConcurrentConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         let fd = listener.as_raw_fd();
+        reserve_descriptors(fd, limits.workers.saturating_add(limits.queue_capacity));
         let wait = AdmissionWait::new(fd, shutdown)?;
         concurrent_mode(move || listener.accept(), || poll_listener(fd), &config, router, &shutdown.stopped,
             limits, max_requests, None, Some(&wait))
@@ -225,6 +232,7 @@ impl Server {
         completion: CompletionConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         let fd = listener.as_raw_fd();
+        reserve_descriptors(fd, limits.workers.saturating_add(limits.queue_capacity));
         concurrent_mode(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests,
             Some(completion), None)
     }
@@ -237,6 +245,7 @@ impl Server {
     pub fn run_adaptive(self, router: &Router, stop: &AtomicBool, limits: AdaptiveConfig) -> io::Result<()> {
         let Server { listener, config, max_requests } = self;
         let fd = listener.as_raw_fd();
+        reserve_descriptors(fd, limits.maximum_workers.saturating_add(limits.queue_capacity));
         concurrent_adaptive(move || listener.accept(), || poll_listener(fd), &config, router, stop, limits, max_requests)
     }
 
@@ -276,6 +285,34 @@ fn listen_result(answer: isize) -> io::Result<()> {
         _ if answer >= -4095 && answer < 0 => Err(io::Error::from_raw_os_error((answer as i32).wrapping_neg())),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
+}
+
+/// Give the process a descriptor table for `connections` before the workers share it.
+///
+/// Linux enlarges a shared table step by step while connections arrive. Every step waits for an
+/// RCU grace period, and so does every thread that accepts or opens a descriptor meanwhile.
+/// The table never shrinks. If this fails, it grows on demand as before.
+fn reserve_descriptors(listener: i32, connections: usize) {
+    if listener < 0 { return; }
+    let Some(soft) = descriptor_limit() else { return; };
+    let Some(last) = last_reserved(listener as usize, connections, soft) else { return; };
+    // The copy takes the first free number from `last` on, and closes at once.
+    drop(owned(linux::fcntl_dupfd_cloexec(listener as u32, F_DUPFD_CLOEXEC, last as u32)));
+}
+
+/// The soft descriptor limit of the process. It is only read.
+fn descriptor_limit() -> Option<u64> {
+    let mut limit = [0u8; 16];
+    if linux::prlimit64(0, RLIMIT_NOFILE, 0, &mut limit) != 0 { return None; }
+    // Linux x86-64 rlimit64: the soft limit, then the hard one.
+    let [a, b, c, d, e, f, g, h, _, _, _, _, _, _, _, _] = limit;
+    Some(u64::from_le_bytes([a, b, c, d, e, f, g, h]))
+}
+
+/// The highest descriptor to reserve, below the soft limit of the process.
+fn last_reserved(listener: usize, connections: usize, soft_limit: u64) -> Option<usize> {
+    let wanted = listener.saturating_add(connections).saturating_add(SPARE_DESCRIPTORS);
+    wanted.min(MAX_RESERVED_DESCRIPTORS).min(soft_limit as usize).checked_sub(1)
 }
 
 fn poll_listener(fd: i32) -> io::Result<bool> {
@@ -1598,6 +1635,44 @@ fn a_completion_route_that_never_fits_stops_startup() {
         // No other listener admits completions, so the mismatch does not concern it.
         bind().run_concurrent(&router, &stop, limits()).unwrap();
     }
+}
+
+#[test]
+fn reserved_descriptors_stay_within_every_limit() {
+    assert_eq!(last_reserved(3, 1088, 1 << 20), Some(1122));
+    assert_eq!(last_reserved(3, 1088, 1024), Some(1023));
+    assert_eq!(last_reserved(3, 1088, u64::MAX), Some(1122));
+    assert_eq!(last_reserved(3, 2048 + 4096, u64::MAX), Some(4095));
+    assert_eq!(last_reserved(3, usize::MAX, u64::MAX), Some(4095));
+    assert_eq!(last_reserved(3, 1, 1), Some(0));
+    assert_eq!(last_reserved(3, 1, 0), None);
+}
+
+#[test]
+fn reserving_descriptors_enlarges_the_table_and_leaves_none_open() {
+    fn table() -> usize {
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let (_, rest) = status.split_once("FDSize:").unwrap();
+        rest.split_once('\n').unwrap().0.trim().parse().unwrap()
+    }
+    fn open() -> usize { std::fs::read_dir("/proc/self/fd").unwrap().count() }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fd = listener.as_raw_fd();
+    let limit = descriptor_limit().unwrap();
+    let before = open();
+    reserve_descriptors(fd, 1088);
+    let size = table();
+    assert!(size > last_reserved(fd as usize, 1088, limit).unwrap());
+    // A second server with the same limits finds the table large enough.
+    reserve_descriptors(fd, 1088);
+    reserve_descriptors(-1, 1088);
+    assert_eq!(table(), size);
+    assert_eq!(open(), before);
+    assert_eq!(descriptor_limit(), Some(limit));
+    // The listener itself still works after its copies have closed.
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    assert_eq!(listener.accept().unwrap().1, client.local_addr().unwrap());
 }
 
 /// Open timers and event counters of this process. Every test has a process of its own.
