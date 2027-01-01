@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 58af299b593923409031c74ebd021d84f84110ed
+          ref: c230509a48fe5120b54c7c9336027e2d2649bbc7
           persist-credentials: false
       - run: git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
