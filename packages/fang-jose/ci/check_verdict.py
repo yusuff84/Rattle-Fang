@@ -2110,11 +2110,17 @@ FANG_SOURCE_PATHS = [
     "src/html/escaping.rt",
     "src/http2_credit.rt",
     "src/http2_fields.rt",
+    "src/http2_fields/bounds.rt",
     "src/http2_frame.rt",
     "src/http2_frame/bounds.rt",
     "src/http2_server.rt",
+    "src/http2_server/accounting.rt",
     "src/http2_server/closing.rt",
+    "src/http2_server/slot_identity.rt",
+    "src/http2_server/transport.rt",
     "src/http2_session.rt",
+    "src/http2_session/transitions.rt",
+    "src/http2_session/transport_cursor.rt",
     "src/http2_state.rt",
     "src/http2_state/admission.rt",
     "src/input_error.rt",
@@ -3059,12 +3065,12 @@ def verify(value, provider, target, ledger, head):
         fang_owner, fang_root = external_root("fang", "fang")
         fang_specs = tuple(fang_root + "specs/" + name for name in
                            ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
-                            "InputErrors.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt", "TextInput.antt",
-                            "TrustedProxies.antt", "Whitespace.antt"))
+                            "InputErrors.antt", "JsonStrings.antt", "Lib.antt", "Mime.antt", "RecordErrors.antt",
+                            "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_proofs = tuple(fang_root + "proofs/" + name for name in
                             ("ContextSlots.antt", "Cors.antt", "Framing.antt", "HeadLines.antt", "Html.antt",
-                             "InputErrors.antt", "Invariants.antt", "Lib.antt", "Mime.antt", "TextInput.antt",
-                             "TrustedProxies.antt", "Whitespace.antt"))
+                             "Http2State.antt", "InputErrors.antt", "Invariants.antt", "JsonStrings.antt", "Lib.antt", "Mime.antt",
+                             "TextInput.antt", "TrustedProxies.antt", "Whitespace.antt"))
         fang_core_sources = tuple(fang_root + name for name in FANG_SOURCE_PATHS
                                   if name != "src/lib.rt")
         fang_c, fang_t, fang_y = shared("fang", "fang", fang_owner, fang_root + "src/lib.rt",
@@ -3876,6 +3882,22 @@ def controls(value, provider, target, ledger, head):
             reject("foreign-source-in-fang-" + name,
                    inputs_change(idx, lambda ids: ids.add(foreign_id)),
                    "wrong exact scoped crate source inventory")
+        # Bind every new HTTP/2 production source to each of the four
+        # actual producers. Reject removal independently, preserving the
+        # other exact source, graph, output and argument relations.
+        for suffix in ("src/http2_fields/bounds.rt", "src/http2_server/accounting.rt",
+                       "src/http2_server/slot_identity.rt", "src/http2_server/transport.rt",
+                       "src/http2_session/transitions.rt", "src/http2_session/transport_cursor.rt"):
+            for name in ("fang.contracts", "fang.theorem", "fang.rti"):
+                drop_source(name, suffix)
+            name = "fang.rtb"
+            body = baseline["producer_records"][name]
+            matches = [i for i in body["exact_source_ids"] if graph.path(i).endswith(suffix)]
+            require(len(matches) == 1, "missing actual scoped body source: " + suffix)
+            identifier = matches[0]
+            reject("detached-source-" + name + "-" + suffix,
+                   inputs_change(action_index(name), lambda ids: ids.remove(identifier)),
+                   "detached or ambiguous declared input: " + graph.path(identifier))
 
     # The complete real verdict now requires every pinned theorem and
     # body with the exact selected producer and final published copy.
