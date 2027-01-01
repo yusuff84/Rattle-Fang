@@ -1,0 +1,17 @@
+#![dialect(Rust)]
+
+// The server of main.rt without its control thread: it starts in a process with one thread and ends by a signal.
+use fang::{App, ConcurrentConfig, Response, Server, ServerConfig};
+use std::io;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    app.get(b"/health", |_, _| Response::text("ok"))?;
+    let router = app.into_router()?;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", ServerConfig::default(), 100)?;
+    println!("READY {}", server.local_addr()?.port());
+    server.run_concurrent(&router, &AtomicBool::new(false),
+        ConcurrentConfig { workers: 64, queue_capacity: 1024, drain_timeout: Duration::ZERO })
+}
