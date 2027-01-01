@@ -63,6 +63,12 @@ The [ordinary profiler workflow](.github/workflows/profiler.yml) allows 150 minu
 5. Update the [guarantee and evidence matrix](docs/GUARANTEES.md) in the same contribution when a production contract, supported subset, verification scope or trusted assumption changes. Name the production helper, exact checked contract or test, SHA, target and hosted run/attempt; distinguish functional proofs, safety/typing checks, finite tests and foreign assumptions. If the proposed property cannot be stated or verified, record the gap instead of claiming a proof. Include independent package/tool scope and proof-specific negative tests where applicable.
 6. Review the complete diff against the project standards. Exclude secrets, temporary files, unrelated edits, and generated artifacts.
 
+### Refresh pinned files
+
+Some checks pin the identity of a repository file or the exact list of Fang's sources, specifications and proofs. Refresh these pins in the same pull request as the change that makes them stale. This includes a version change in `MODULE.bazel` and a new, renamed or deleted source or proof file.
+
+The [documentation workflow](.github/workflows/docs.yml) runs the [pinned file check](scripts/check-pinned-files.py) on every pull request and every push to `master`. It reports each stale, missing and extra entry with the file that holds the pin and the file it names. It never updates a pin: review what the changed file means for the check that pins it, then edit the pin. The check reads the staged files and needs only Python and Git. It does not cover pins of the Rattle toolchain or of other external inputs, and the checks that own the pins keep their own verification.
+
 ## Write for GitHub Pages
 
 Edit canonical Markdown and link guides from the [documentation index](docs/README.md). Start with the task or result. Break long references into sections that readers can link to directly. Keep existing heading targets when moving material.

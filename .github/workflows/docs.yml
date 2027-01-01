@@ -38,9 +38,13 @@ jobs:
         run: python3 -I scripts/test-package-source.py
       - name: Check changelog structure fixtures
         run: python3 -I scripts/test-check-changelog.py
+      - name: Check pinned file fixtures
+        run: python3 -I scripts/test-check-pinned-files.py
       - name: Validate Markdown
         run: python3 -I scripts/check-docs.py
       - name: Reject references to branches
         run: python3 -I scripts/check-doc-references.py
       - name: Validate the changelog
         run: python3 -I scripts/check-changelog.py
+      - name: Compare pinned files with the tree
+        run: python3 -I scripts/check-pinned-files.py
