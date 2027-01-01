@@ -238,7 +238,8 @@ impl Request {
     pub(super) fn from_http2_parts(method: Vec<u8>, target: Vec<u8>, headers: Vec<(Vec<u8>, Vec<u8>)>,
         body: Vec<u8>, peer: Option<SocketAddr>) -> Self {
         let method_end = method.len();
-        let mut head = method;
+        let mut head = Vec::with_capacity(method_end + 1 + target.len());
+        head.extend_from_bytes(&method);
         head.push(b' ');
         head.extend_from_bytes(&target);
         let target_end = head.len();
