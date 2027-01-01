@@ -98,6 +98,7 @@ jobs:
       - name: Measure the upgrades
         run: |
           chmod +x "$RUNNER_TEMP"/bin/*/*
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace >/dev/null
           cp "$RUNNER_TEMP/bin/servers/fang" "$RUNNER_TEMP/bin/servers/same"
           sudo ip netns add websocket-capacity
           sudo ip -n websocket-capacity link set lo up
@@ -107,7 +108,7 @@ jobs:
             --fang "$RUNNER_TEMP/bin/servers/fang" --same "$RUNNER_TEMP/bin/servers/same" \
             --axum "$RUNNER_TEMP/bin/servers/axum" --gin "$RUNNER_TEMP/bin/servers/gin" \
             --presize "$RUNNER_TEMP/bin/clients/presize" --client "$RUNNER_TEMP/bin/clients/client" \
-            --output "$RUNNER_TEMP/capacity"
+            --repetitions 2 --traces 2 --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"

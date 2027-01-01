@@ -373,8 +373,9 @@ func upgrades(port, pid, clients, bursts int) ([]burst, error) {
 		b.LatencyNS = result.LatencyNS
 		// The workers take every 16th connection, so put the dial times into the order of the latencies.
 		for w := range min(clients, 16) { for i := w; i < clients; i += min(clients, 16) { b.DialNS = append(b.DialNS, dial[i]) } }
-		b.ServerAfter, err = observe(pid)
-		if err == nil { b.ClientAfter, err = observe(os.Getpid()) }
+		// The client comes first, so that reading the many threads of the server does not count as its work.
+		b.ClientAfter, err = observe(os.Getpid())
+		if err == nil { b.ServerAfter, err = observe(pid) }
 		// Every session must work, which also shows that the server has registered it.
 		for i, s := range sockets {
 			if s == nil { continue }

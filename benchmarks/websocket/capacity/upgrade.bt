@@ -1,0 +1,45 @@
+#!/usr/bin/env bpftrace
+// The stages of every accepted connection, and every wait for an RCU grace period, with absolute times in ns.
+// C queued accepted request-delivered first-read first-answer ready-for-frames
+// G name-of-the-process start length
+BEGIN { printf("tracing\n"); }
+
+// The handshake is complete and the connection waits for accept().
+kprobe:inet_csk_reqsk_queue_add { @queued[arg2] = nsecs; }
+
+kretprobe:inet_csk_accept /@queued[retval]/ { @accepted[retval] = nsecs; }
+
+// The request head arrives. This can be before the accept.
+kprobe:sock_def_readable /@queued[arg0] && !@request[arg0]/ { @request[arg0] = nsecs; }
+
+// The server has copied the first bytes out of the socket.
+kprobe:tcp_rcv_space_adjust /@request[arg0] && !@read[arg0]/ { @read[arg0] = nsecs; }
+
+kprobe:tcp_sendmsg /@read[arg0] && !@answer[arg0]/ { @answer[arg0] = nsecs; }
+
+// After the answer, the server asks for more input: by epoll (tcp_poll) or by a read.
+kprobe:tcp_poll {
+  $sk = (uint64)((struct socket *)arg1)->sk;
+  if (@answer[$sk]) {
+    printf("C %lu %lu %lu %lu %lu %lu\n", @queued[$sk], @accepted[$sk], @request[$sk], @read[$sk], @answer[$sk], nsecs);
+    delete(@queued[$sk]); delete(@accepted[$sk]); delete(@request[$sk]); delete(@read[$sk]); delete(@answer[$sk]);
+  }
+}
+
+kprobe:tcp_recvmsg /@answer[arg0]/ {
+  printf("C %lu %lu %lu %lu %lu %lu\n", @queued[arg0], @accepted[arg0], @request[arg0], @read[arg0], @answer[arg0], nsecs);
+  delete(@queued[arg0]); delete(@accepted[arg0]); delete(@request[arg0]); delete(@read[arg0]); delete(@answer[arg0]);
+}
+
+kprobe:tcp_v4_destroy_sock /@queued[arg0]/ {
+  delete(@queued[arg0]); delete(@accepted[arg0]); delete(@request[arg0]); delete(@read[arg0]); delete(@answer[arg0]);
+}
+
+// A descriptor table that threads share grows only after a grace period.
+kprobe:synchronize_rcu { @grace[tid] = nsecs; }
+kretprobe:synchronize_rcu /@grace[tid]/ {
+  printf("G %s %lu %lu\n", curtask->group_leader->comm, @grace[tid], nsecs - @grace[tid]);
+  delete(@grace[tid]);
+}
+
+END { clear(@queued); clear(@accepted); clear(@request); clear(@read); clear(@answer); clear(@grace); }
