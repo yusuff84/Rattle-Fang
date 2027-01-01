@@ -64,10 +64,7 @@ const ADVANCE_NANOS: u64 = 100_000;
 /// the limit. Without this factor the limit matters only after 2 ms or more.
 const SOON_FACTOR: u64 = 4;
 const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
-/// A worker that calls on demand and has found so many reports without a rest takes many of them from
-/// the kernel at once.
-const LONG_STREAK: u32 = 8;
-/// If a worker leaves so many of them to others, the load needs more than one CPU. Fewer are soon done.
+/// If a worker leaves so many reports to others, the load needs more than one CPU. Fewer are soon done.
 const MANY_WAITING: usize = 4;
 /// While too many workers are busy, each of them lets others run about every 100 microseconds. In current
 /// kernels such a break uses up the rest of its time slice. If the break takes at least this long, another busy
@@ -126,8 +123,8 @@ pub(super) enum Rest {
     Not,
 }
 
-/// Reports that have left the kernel, and that no worker has taken yet. While there are any, nobody waits
-/// for the kernel, because it does not repeat them.
+/// Reports that have left the kernel together, and that no worker has taken yet. The kernel does not repeat
+/// them, so whoever waits there does not see them.
 struct Ready {
     reports: [u64; MANY_REPORTS],
     next: usize,
@@ -139,22 +136,15 @@ impl Ready {
 
     fn count(&self) -> usize { self.end - self.next }
 
-    /// A worker has waited for these reports and takes the first one. There are no others here: it has found none before, and only
-    /// one worker waits for many.
-    fn put(&mut self, reports: &[u64; MANY_REPORTS], count: usize) {
-        self.reports = *reports;
-        self.next = 1;
-        self.end = count;
-    }
-
     fn take(&mut self) -> Option<u64> {
         if self.next == self.end { return None; }
         self.next += 1;
         Some(self.reports[self.next - 1])
     }
 
+    /// Wait for reports. There are none here before.
     fn fill(&mut self, readiness: &Readiness) -> io::Result<()> {
-        self.end = readiness.look_for_many(&mut self.reports)?;
+        self.end = readiness.wait_for_many(&mut self.reports)?;
         self.next = 0;
         Ok(())
     }
@@ -164,18 +154,6 @@ impl Ready {
 fn count_system_cpus() -> Option<usize> {
     let list = fs::read_to_string(SYSTEM_CPUS).ok()?;
     count_listed(list.as_str())
-}
-
-/// Diagnosis: the limits of this run.
-fn read_limits() -> Option<(u64, u64, usize, bool, u32, u64)> {
-    let text = fs::read_to_string("/tmp/fang-pace").ok()?;
-    let (full, rest) = text.as_str().trim_ascii().split_once(' ')?;
-    let (spare, rest) = rest.split_once(' ')?;
-    let (many, rest) = rest.split_once(' ')?;
-    let (is_wide, rest) = rest.split_once(' ')?;
-    let (streak, micros) = rest.split_once(' ')?;
-    Some((full.parse::<u64>().ok()?, spare.parse::<u64>().ok()?, many.parse::<usize>().ok()?, is_wide == "1", streak.parse::<u32>().ok()?,
-        1_000 * micros.parse::<u64>().ok()?))
 }
 
 /// Count the CPUs in a list such as `0-3,5`.
@@ -221,16 +199,6 @@ pub(super) struct Pace {
     busy: u64,
     /// How many of them may wait for reports while they call on demand. The others rest.
     regulars: usize,
-    /// Diagnosis: counts by the number of these workers and by how busy they were, in steps of 5%, on demand and in advance.
-    seen: [u32; 288],
-    full: u64,
-    spare: u64,
-    many: usize,
-    caught: [u32; 17],
-    is_wide: bool,
-    streak: u32,
-    share_nanos: u64,
-    next_share: u64,
     /// When the next count is due.
     next_count: u64,
     /// When calls on demand begin or have begun. While few reports come during a step, they never do.
@@ -251,33 +219,14 @@ pub(super) struct Pace {
     active: usize,
 }
 
-impl Drop for Pace {
-    fn drop(&mut self) {
-        let is_wide = if self.is_wide { 1 } else { 0 };
-        println!("limits {} {} {} {} {} {}", self.full, self.spare, self.many, is_wide, self.streak, self.share_nanos / 1_000);
-        let mut index = 0;
-        while index < 288 {
-            if self.seen[index] != 0 { println!("busy {} {} {} {}", index / 144, index / 48 % 3 + 1, index % 48 * 5, self.seen[index]); }
-            index += 1;
-        }
-        index = 0;
-        while index < 17 {
-            if self.caught[index] != 0 { println!("caught {} {}", index, self.caught[index]); }
-            index += 1;
-        }
-    }
-}
-
 impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         let system_cpus = count_system_cpus().unwrap_or(cpus);
-        let limits = read_limits().unwrap_or((FULL_PERCENT, SPARE_PERCENT / 2, MANY_WAITING, false, LONG_STREAK, COUNT_NANOS));
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, busy: 0, regulars: 1, seen: [0; 288],
-            full: limits.0, spare: limits.1, many: limits.2, caught: [0; 17], is_wide: limits.3, streak: limits.4, share_nanos: limits.5, next_share: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            overlaps: 0, busy: 0, regulars: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
             advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -287,8 +236,14 @@ impl Pace {
 
     pub(super) fn is_on_demand(&self, now: u64) -> bool { now >= self.on_demand_from }
 
+    /// Whether there are reports that whoever waits for the next one does not see.
+    pub(super) fn has_ready(&self) -> bool { self.ready.count() != 0 }
+
     /// A worker takes a report. `watchers` still wait for the next one and `resting` can be called.
     fn take(&mut self, worker: &mut OnDemand, watchers: usize, resting: usize) -> Need {
+        // It may have found others too. None were here when it began to wait, and only one worker at a time takes
+        // several from the kernel.
+        if worker.others.count() != 0 { mem::swap(&mut self.ready, &mut worker.others); }
         let now = worker.now;
         self.activate(worker);
         self.count(now);
@@ -300,12 +255,13 @@ impl Pace {
         worker.is_timed = is_on_demand
             && (worker.was_long || now - self.on_demand_from < WARY_NANOS || worker.draw());
         let has_no_rest = worker.has_no_rest();
-        worker.streak = if has_no_rest { worker.streak.saturating_add(1) } else { 0 };
         // Either the worker has found the report as soon as it came back, or all others are in a step.
         if has_no_rest || watchers == 0 && !is_on_demand { self.overlaps = self.overlaps.saturating_add(1); }
         if resting == 0 { return Need::Nothing; }
-        if !is_on_demand { return in_advance(watchers); }
-        if watchers == 0 && self.active < self.cpus && self.ready.count() >= self.many { return Need::Watcher; }
+        // Nobody who waits sees the reports that have left the kernel.
+        let waiting = self.ready.count();
+        if !is_on_demand { return if waiting == 0 { in_advance(watchers) } else { Need::Watcher }; }
+        if waiting >= MANY_WAITING && self.active < self.cpus { return Need::Watcher; }
         if self.patrol != Patrol::Nobody { return Need::Nothing; }
         self.patrol = Patrol::Called;
         Need::Patrol
@@ -336,25 +292,20 @@ impl Pace {
     }
 
     fn count(&mut self, now: u64) {
-        if now >= self.next_share {
-            self.share_work((now - self.next_share).saturating_add(self.share_nanos));
-            self.next_share = now.saturating_add(self.share_nanos);
-        }
         if now < self.next_count { return; }
         if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
+        self.share_work((now - self.next_count).saturating_add(COUNT_NANOS));
         self.next_count = now.saturating_add(COUNT_NANOS);
     }
 
     /// Choose how many workers may wait for reports from now on. The last count was so long ago.
     fn share_work(&mut self, time: u64) {
         let (busy, workers) = (mem::take(&mut self.busy), self.regulars as u64);
-        let kind = if self.on_demand_from != u64::MAX && self.next_count >= self.on_demand_from { 0 } else { 144 };
-        self.seen[kind + 48 * (self.regulars - 1) + (busy.saturating_mul(20) / time.max(1)).min(47) as usize] += 1;
         let share = |percent: u64, workers: u64| (time / 100 * percent).saturating_mul(workers);
-        if busy > share(self.full, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
-        else if workers > 1 && busy < share(self.spare, workers) { self.regulars -= 1; }
+        if busy > share(FULL_PERCENT, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
+        else if busy < share(SPARE_PERCENT, workers - 1) { self.regulars -= 1; }
     }
 
     /// Count a worker that needs a CPU, once in each round.
@@ -374,30 +325,18 @@ impl Pace {
         worker.more = 0;
     }
 
-    /// Returns a report that has left the kernel. `watchers` wait for others there, and would not see those
-    /// that this worker takes.
-    fn next(&mut self, worker: &mut OnDemand, watchers: usize, readiness: &Readiness) -> io::Result<Option<u64>> {
-        worker.is_wide = self.is_wide && watchers == 0 && self.is_on_demand(worker.now);
-        let report = self.ready.take();
-        let takes_many = worker.streak >= self.streak && watchers == 0 && self.is_on_demand(worker.now);
-        if report.is_some() || !takes_many { return Ok(report); }
-        self.ready.fill(readiness)?;
-        let report = self.ready.take();
-        if report.is_none() { worker.streak = 0; }
-        Ok(report)
-    }
-
-    /// This worker has found no report. Returns how many may wait for one now.
-    fn places(&mut self, worker: &OnDemand) -> usize {
+    /// This worker has found no report. Returns whether it may wait for one now, while `watchers` do so already.
+    fn has_place(&mut self, worker: &mut OnDemand, watchers: usize) -> bool {
+        let is_on_demand = self.is_on_demand(worker.now);
+        worker.takes_many = is_on_demand && watchers == 0;
         let is_wanted = mem::take(&mut self.is_wanted);
-        if worker.only_looks { return if is_wanted { 1 } else { 0 }; }
-        if self.is_on_demand(worker.now) { self.regulars } else { WATCHERS }
+        if worker.only_looks { return is_wanted && watchers == 0; }
+        watchers < if is_on_demand { self.regulars } else { WATCHERS }
     }
 
     /// A worker rests, while `watchers` wait for reports.
     fn rest(&mut self, worker: &mut OnDemand, watchers: usize) -> Rest {
         worker.only_looks = false;
-        worker.streak = 0;
         if mem::take(&mut worker.round) == Some(self.round) { self.active = self.active.saturating_sub(1); }
         if self.patrol == Patrol::Resting { return Rest::UntilCall; }
         let is_on_demand = self.is_on_demand(worker.now);
@@ -454,15 +393,12 @@ impl Pace {
 pub(super) trait Worker {
     /// The worker has waited for a report or has rested. Read the clock if this kind of worker needs it.
     fn wake(&mut self);
-    /// Wait for a report. The worker has a place in the watch.
+    /// The worker looks for a report. Returns one that has left the kernel.
+    fn come_back(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64>;
+    /// It has found none. Returns whether it may wait for one now, while `watchers` do so already.
+    fn has_place(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize) -> bool;
+    /// It has a place among those that wait. Wait for a report. None means that a signal interrupted the wait.
     fn wait(&mut self, readiness: &Readiness) -> io::Result<Option<u64>>;
-    /// Whether it has got others with this one.
-    fn has_more(&self) -> bool;
-    /// The worker looks for a report, while `watchers` wait for others. Returns one that has left the kernel.
-    fn come_back(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize, readiness: &Readiness)
-        -> io::Result<Option<u64>>;
-    /// It has found none. Returns how many may wait for one now.
-    fn places(&mut self, pace: &mut Option<Box<Pace>>) -> usize;
     /// The worker has been called to wait for reports. Returns one that has left the kernel.
     fn answer(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64>;
     /// The worker takes a report. If another one has to wait for the next, call it. Returns whether to wake a
@@ -499,11 +435,9 @@ pub(super) struct InAdvance;
 
 impl Worker for InAdvance {
     fn wake(&mut self) {}
+    fn come_back(&mut self, _pace: &mut Option<Box<Pace>>) -> Option<u64> { None }
+    fn has_place(&mut self, _pace: &mut Option<Box<Pace>>, watchers: usize) -> bool { watchers < WATCHERS }
     fn wait(&mut self, readiness: &Readiness) -> io::Result<Option<u64>> { readiness.wait() }
-    fn has_more(&self) -> bool { false }
-    fn come_back(&mut self, _pace: &mut Option<Box<Pace>>, _watchers: usize, _readiness: &Readiness)
-        -> io::Result<Option<u64>> { Ok(None) }
-    fn places(&mut self, _pace: &mut Option<Box<Pace>>) -> usize { WATCHERS }
     fn answer(&mut self, _pace: &mut Option<Box<Pace>>) -> Option<u64> { None }
     fn take(&mut self, watch: &mut Watch) -> bool { watch.watchers == 0 && watch.call() }
     fn only_looks(&self) -> bool { false }
@@ -543,14 +477,11 @@ pub(super) struct OnDemand {
     /// Whether it saves breaks, and how long it works then before it lets others run.
     saves_breaks: bool,
     work_nanos: u64,
-    /// How many reports in a row it has found without a rest.
-    streak: u32,
+    /// It waits for reports alone, so it takes all that there are. The others, until the pool has them.
+    takes_many: bool,
+    others: Ready,
     /// Connections that it has accepted during its step after the first one.
     more: u32,
-    /// Nobody else waits for reports, so it takes all that there are. Then how many it has got, until the pool has the others.
-    is_wide: bool,
-    caught: usize,
-    reports: [u64; MANY_REPORTS],
     /// It rests and only looks whether a report is ready.
     only_looks: bool,
     /// The last patrol in which it has been active. None while it rests.
@@ -566,7 +497,8 @@ impl OnDemand {
     fn with_limit(epoch: Instant, work_nanos: u64) -> Self {
         Self {
             epoch, now: 0, began: 0, done: 0, worked: 0, resumed: 0, asked: 0, saves_breaks: false, work_nanos,
-            streak: 0, more: 0, is_wide: false, caught: 0, reports: [0; MANY_REPORTS], only_looks: false, round: None, lot: 0, is_timed: false, was_long: false,
+            takes_many: false, others: Ready::new(), more: 0, only_looks: false, round: None, lot: 0,
+            is_timed: false, was_long: false,
         }
     }
 
@@ -578,12 +510,11 @@ impl OnDemand {
         self.now = now.map_or(0, |now| nanos(now, self.epoch));
     }
 
-    /// One that has found its last reports without a rest.
+    /// One that has just read the clock.
     #[cfg(test)]
-    pub(super) fn tireless(epoch: Instant) -> Self {
+    pub(super) fn awake(epoch: Instant) -> Self {
         let mut worker = Self::new(epoch);
-        worker.set_now(Some(Instant::now()));
-        worker.streak = LONG_STREAK;
+        worker.wake();
         worker
     }
 
@@ -607,39 +538,32 @@ impl OnDemand {
 // Without a pace the workers always call in advance.
 impl Worker for OnDemand {
     fn wake(&mut self) { self.set_now(Instant::try_now().ok()); }
-    fn wait(&mut self, readiness: &Readiness) -> io::Result<Option<u64>> {
-        self.caught = 0;
-        if !self.is_wide { return readiness.wait(); }
-        self.caught = readiness.wait_for_many(&mut self.reports)?;
-        Ok(if self.caught == 0 { None } else { Some(self.reports[0]) })
-    }
-    fn has_more(&self) -> bool { self.caught > 1 }
-    fn come_back(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize, readiness: &Readiness)
-        -> io::Result<Option<u64>> {
-        let Some(pace) = pace else { return Ok(None) };
+    fn come_back(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64> {
+        let pace = pace.as_mut()?;
         pace.come_back(self);
-        pace.next(self, watchers, readiness)
+        pace.ready.take()
     }
-    fn places(&mut self, pace: &mut Option<Box<Pace>>) -> usize {
-        let Some(pace) = pace else { return WATCHERS };
-        pace.places(self)
+    fn has_place(&mut self, pace: &mut Option<Box<Pace>>, watchers: usize) -> bool {
+        self.takes_many = false;
+        let Some(pace) = pace else { return watchers < WATCHERS };
+        pace.has_place(self, watchers)
+    }
+    fn wait(&mut self, readiness: &Readiness) -> io::Result<Option<u64>> {
+        if !self.takes_many { return readiness.wait(); }
+        self.others.fill(readiness)?;
+        Ok(self.others.take())
     }
     fn answer(&mut self, pace: &mut Option<Box<Pace>>) -> Option<u64> {
-        // Others may wait already.
-        self.is_wide = false;
+        // Somebody else may wait too.
+        self.takes_many = false;
         let report = pace.as_mut()?.ready.take()?;
         self.wake();
         Some(report)
     }
     fn take(&mut self, watch: &mut Watch) -> bool {
         let (watchers, resting) = (watch.watchers, watch.resting);
-        let caught = mem::take(&mut self.caught);
         let need = match &mut watch.pace {
-            Some(pace) => {
-                pace.caught[caught] += 1;
-                if caught > 1 { pace.ready.put(&self.reports, caught); }
-                pace.take(self, watchers, resting)
-            }
+            Some(pace) => pace.take(self, watchers, resting),
             None => in_advance(watchers),
         };
         match need {
@@ -815,7 +739,12 @@ fn comes_back(pace: &mut Pace, worker: &mut OnDemand, now: u64) -> usize {
     worker.now = now;
     worker.done = now;
     pace.come_back(worker);
-    pace.places(worker)
+    count_places(pace, worker)
+}
+
+#[cfg(test)]
+fn count_places(pace: &mut Pace, worker: &mut OnDemand) -> usize {
+    (0..4).filter(|&watchers| pace.has_place(worker, watchers)).count()
 }
 
 #[cfg(test)]
@@ -944,12 +873,16 @@ fn a_worker_calls_another_only_if_somebody_rests() {
 
 #[test]
 fn workers_without_a_pace_call_in_advance() {
-    let (readiness, _sources) = reports(1);
-    fn check<W: Worker>(mut worker: W, readiness: &Readiness) {
-        // Whoever waits for reports finds this one.
-        assert!(matches!(worker.come_back(&mut None, 0, readiness), Ok(None)));
+    fn check<W: Worker>(mut worker: W) {
+        // Each of two takes one report.
+        let (readiness, _sources) = reports(3);
+        for token in 0..2u64 {
+            assert!(worker.has_place(&mut None, token as usize));
+            assert_eq!(worker.wait(&readiness).unwrap(), Some(token));
+        }
+        assert!(!worker.has_place(&mut None, 2));
+        assert_eq!(worker.come_back(&mut None), None);
         assert_eq!(worker.answer(&mut None), None);
-        assert_eq!(worker.places(&mut None), WATCHERS);
         assert!(worker.look(&mut None, false));
         for (watchers, is_called, rest) in [(0, true, Rest::Not), (1, false, Rest::UntilCall)] {
             let mut watch = Watch { watchers, resting: 1, called: 0, retiring: 0, live: 0, pace: None };
@@ -959,39 +892,41 @@ fn workers_without_a_pace_call_in_advance() {
             assert_eq!((watchers, worker.rest(&mut None, watchers)), (watchers, rest));
         }
     }
-    check(InAdvance, &readiness);
-    check(OnDemand::tireless(Instant::now()), &readiness);
-    // This one was about to look when the pool closed.
-    let mut last = worker();
-    last.only_looks = true;
-    check(last, &readiness);
-    assert_eq!(readiness.look().unwrap(), Some(0));
+    check(InAdvance);
+    // When the pool closed, one of these waited alone, and the other one was about to look.
+    let (mut alone, mut looks) = (worker(), worker());
+    alone.takes_many = true;
+    looks.only_looks = true;
+    check(alone);
+    check(looks);
 }
 
 #[test]
-fn a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_rested() {
+fn a_worker_takes_many_reports_at_once_only_on_demand_and_if_it_waits_alone() {
     let now = START;
-    // How many reports it has found without a rest, how many others wait, and whether the workers call on demand.
-    for (streak, watchers, is_on_demand, takes_many) in [(8, 0, true, true), (7, 0, true, false), (8, 1, true, false),
-        (8, 0, false, false)] {
-        let (mut pace, mut one, mut other) = (busy(1, now), OnDemand::tireless(Instant::now()), worker());
-        let (readiness, _sources) = reports(3);
-        // The first one comes after a rest, so earlier ones do not count.
-        for step in 0..=streak {
-            takes(&mut pace, &mut one, after(now, 10 * step));
-            comes_back(&mut pace, &mut one, after(now, 10 * step + 10));
-        }
+    // How many others wait, and whether the workers call on demand.
+    for (watchers, is_on_demand, takes_many) in [(0, true, true), (1, true, false), (0, false, false)] {
+        let (mut pace, mut one, mut other) = (busy(2, now), worker(), worker());
+        pace.regulars = 2;
         if !is_on_demand { pace.on_demand_from = u64::MAX; }
-        let found = pace.next(&mut one, watchers, &readiness).unwrap();
-        let expected = if takes_many { Some(0) } else { None };
-        assert_eq!((streak, watchers, is_on_demand, found), (streak, watchers, is_on_demand, expected));
+        let (readiness, _sources) = reports(3);
+        one.now = now;
+        assert!(pace.has_place(&mut one, watchers));
+        assert_eq!(one.wait(&readiness).unwrap(), Some(0));
         // Whoever waits sees only what this worker has left.
-        assert_eq!(readiness.look().unwrap(), if takes_many { None } else { Some(0) });
+        let left = if takes_many { None } else { Some(1) };
+        assert_eq!((watchers, is_on_demand, readiness.look().unwrap()), (watchers, is_on_demand, left));
+        takes(&mut pace, &mut one, now);
         // The next workers get the others in order, also if they call in advance again.
         pace.on_demand_from = u64::MAX;
-        let second = pace.next(&mut other, 0, &readiness).unwrap();
-        let others = (second, other.answer(&mut Some(Box::new(pace))));
-        assert_eq!(others, if takes_many { (Some(1), Some(2)) } else { (None, None) });
+        let mut pace = Some(Box::new(pace));
+        let found = [other.come_back(&mut pace), other.answer(&mut pace), other.come_back(&mut pace)];
+        assert_eq!(found, if takes_many { [Some(1), Some(2), None] } else { [None; 3] });
+        // One that is called may not be alone.
+        assert_eq!(one.answer(&mut pace), None);
+        let (readiness, _sources) = reports(2);
+        assert_eq!(one.wait(&readiness).unwrap(), Some(0));
+        assert_eq!(readiness.look().unwrap(), Some(1));
     }
 }
 
@@ -999,25 +934,11 @@ fn a_worker_takes_many_reports_at_once_only_if_nobody_waits_and_it_has_not_reste
 fn every_report_that_has_left_the_kernel_is_taken_once_and_in_order() {
     let mut ready = Ready::new();
     // Later there can be fewer of them.
-    for count in [3, 2, 0] {
+    for count in [3, 2, 1] {
         let (readiness, _sources) = reports(count);
         ready.fill(&readiness).unwrap();
         for token in 0..count { assert_eq!((count, ready.take()), (count, Some(token))); }
         assert_eq!((count, ready.take()), (count, None));
-    }
-}
-
-#[test]
-fn a_worker_that_finds_no_report_does_not_ask_for_many_again() {
-    let now = START;
-    // It has asked for them, or it rests.
-    for has_asked in [false, true] {
-        let (mut pace, mut one) = (busy(1, now), OnDemand::tireless(Instant::now()));
-        one.now = now;
-        if has_asked { assert_eq!(pace.next(&mut one, 0, &reports(0).0).unwrap(), None); }
-        else { rests(&mut pace, &mut one, now, 1); }
-        let (readiness, _sources) = reports(1);
-        assert_eq!((has_asked, pace.next(&mut one, 0, &readiness).unwrap()), (has_asked, None));
     }
 }
 
@@ -1103,9 +1024,9 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         for other in &mut others[..done] { rests(&mut pace, other, end, 1); }
         assert_eq!((cpus, count, done, looks(&mut pace, &mut one, end, false)), (cpus, count, done, is_needed));
         // It takes a report that is ready, but does not wait for one. After it has rested again, it may.
-        assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 0));
+        assert_eq!((cpus, count, done, count_places(&mut pace, &mut one)), (cpus, count, done, 0));
         rests(&mut pace, &mut one, end, 1);
-        assert_eq!((cpus, count, done, pace.places(&mut one)), (cpus, count, done, 1));
+        assert_eq!((cpus, count, done, count_places(&mut pace, &mut one)), (cpus, count, done, 1));
         // So it may after its next step.
         looks(&mut pace, &mut one, end, false);
         takes_beside(&mut pace, &mut one, end, 1, 1);
@@ -1116,7 +1037,7 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         let (mut pace, mut one) = (busy(1, now), worker());
         rests(&mut pace, &mut one, now, 1);
         assert!(looks(&mut pace, &mut one, time, false));
-        assert_eq!(pace.places(&mut one), places);
+        assert_eq!(count_places(&mut pace, &mut one), places);
     }
 }
 
@@ -1144,13 +1065,19 @@ fn a_worker_calls_another_if_many_reports_wait_and_a_cpu_may_be_free() {
         let need = if is_called { Need::Watcher } else { Need::Nothing };
         assert_eq!((cpus, count, done, waiting, takes(&mut pace, &mut one, now)), (cpus, count, done, waiting, need));
     }
-    // Nobody rests, or somebody waits already.
-    for (watchers, resting) in [(0, 0), (1, 1)] {
+    // Somebody has to rest. Another one who waits does not see these reports.
+    for (watchers, resting, need) in [(0, 0, Need::Nothing), (1, 1, Need::Watcher)] {
         let mut pace = busy(2, now);
         rests(&mut pace, &mut worker(), now, 1);
         pace.ready.end = 16;
-        let need = takes_beside(&mut pace, &mut worker(), now, watchers, resting);
-        assert_eq!((watchers, resting, need), (watchers, resting, Need::Nothing));
+        let found = takes_beside(&mut pace, &mut worker(), now, watchers, resting);
+        assert_eq!((watchers, resting, found), (watchers, resting, need));
+    }
+    // In advance one report is enough.
+    for (waiting, need) in [(0, Need::Nothing), (1, Need::Watcher)] {
+        let mut pace = Pace::new(1, 2).unwrap();
+        pace.ready.end = waiting;
+        assert_eq!((waiting, takes_beside(&mut pace, &mut worker(), now, 1, 1)), (waiting, need));
     }
 }
 
