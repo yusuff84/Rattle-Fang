@@ -2288,7 +2288,7 @@ fn a_worker_that_has_rested_for_a_while_can_look_for_reports() {
         scope.spawn(|| {
             let mut worker = OnDemand::new(pool.epoch);
             worker.finish(Some(Instant::now()));
-            assert!(matches!(pool.rest(&mut worker), Ok(Duty::Look)));
+            assert!(matches!(pool.rest(&mut worker), Duty::Look));
             has_to_look.store(true, Ordering::Release);
         });
         wait_until("the rest of the worker", || resting(pool) == 1);

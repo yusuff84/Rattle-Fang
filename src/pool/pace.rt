@@ -1040,6 +1040,14 @@ fn a_resting_worker_looks_for_reports_only_if_a_cpu_may_be_free() {
         assert!(looks(&mut pace, &mut one, time, false));
         assert_eq!(count_places(&mut pace, &mut one), places);
     }
+    // Somebody has begun slow work and nobody waited, so it has to wait unless another one does so by now.
+    for watchers in 0..2 {
+        let (mut pace, mut one) = (busy(1, now), worker());
+        rests(&mut pace, &mut one, now, 1);
+        assert!(looks(&mut pace, &mut one, now, false));
+        pace.cover(false, true);
+        assert_eq!((watchers, pace.has_place(&mut one, watchers)), (watchers, watchers == 0));
+    }
 }
 
 #[test]
