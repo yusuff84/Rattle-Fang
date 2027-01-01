@@ -33,7 +33,8 @@ from Rattle.core.specs.Traits.Clone use AreClones, Equal, all_equal, same
 from Rattle.fang.crate.proofs.ContextSlots use refuses_one_more, same_answer
 from Rattle.fang.crate.proofs.Cors use any_appended, distinct_appended, first_field, first_member, joined_appended,
     same_but_case, sole_field, sole_is_one
-from Rattle.fang.crate.proofs.HeadLines use next_plain_byte, run_is_its_bytes
+from Rattle.fang.crate.proofs.HeadLines use fewer_plain_bytes, next_plain_block, next_plain_byte,
+    plain_before_ends, run_is_its_bytes
 from Rattle.fang.crate.proofs.Html use escaped_is_no_shorter
 from Rattle.fang.crate.proofs.Http2State use first_appearance
 from Rattle.fang.crate.proofs.JsonStrings use nothing_is_left, other_byte_ends, plain_byte_goes_on
@@ -85,16 +86,36 @@ pub ruleset http2_fields-bounds-default_tactic = (with_lists, append_assoc, appe
 pub byte_copy : (xs ys : List ℕ) → AreClones Equal xs ys → ys ≡ xs
 byte_copy = all_equal {R = Equal} same
 
-pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte)
+pub ruleset protocol-head_lines-default_tactic = (auto, next_plain_byte, next_plain_block, fewer_plain_bytes)
 pub ruleset html-escaping-default_tactic = (auto, append-nil, append_assoc, escaped_is_no_shorter)
 pub ruleset json_scan-default_tactic = (auto, nothing_is_left, other_byte_ends, plain_byte_goes_on)
 pub ruleset mime-lookup-last_extension-default_tactic = (auto, last_dot, no_dot_before)
 
+pub protocol-head_lines-impl-Lines-block_start-returns-else-first_set-clause-plain {𝓁} :
+    needs.protocol-head_lines-impl-Lines-block_start-returns-else-first_set-clause-plain-goal {𝓁}
+protocol-head_lines-impl-Lines-block_start-returns-else-first_set-clause-plain known =
+    grind (plain_before_ends 16 known.args.bytes.now)
+
+pub protocol-head_lines-impl-Lines-block_start-returns-clause-plain {𝓁} :
+    needs.protocol-head_lines-impl-Lines-block_start-returns-clause-plain-goal {𝓁}
+protocol-head_lines-impl-Lines-block_start-returns-clause-plain known =
+    grind (plain_before_ends 16 known.args.bytes.now)
+
+pub protocol-head_lines-impl-Lines-plain_start-returns-then-kept-lt16-clause-plain {𝓁} :
+    needs.protocol-head_lines-impl-Lines-plain_start-returns-then-kept-lt16-clause-plain-goal {𝓁}
+protocol-head_lines-impl-Lines-plain_start-returns-then-kept-lt16-clause-plain known =
+    grind (next_plain_block known.args.bytes.now known.loop-len.count known.block_start-kept.result,
+        fewer_plain_bytes known.args.bytes.now known.count.result known.if-count-most.value)
+
+pub protocol-head_lines-impl-Lines-plain_start-loop-count-preserved {𝓁} : needs.protocol-head_lines-impl-Lines-plain_start-loop-count-preserved-goal {𝓁}
+protocol-head_lines-impl-Lines-plain_start-loop-count-preserved known =
+    grind (next_plain_byte known.args.bytes.now known.loop-count.count known.element-bytes.value)
+
 pub protocol-head_lines-impl-Lines-run-returns {𝓁} : needs.protocol-head_lines-impl-Lines-run-returns-goal {𝓁}
 protocol-head_lines-impl-Lines-run-returns known =
     grind (run_is_its_bytes known.args.self.old known.args.line.old
-            (take known.loop-count.count known.args.bytes.now),
-        length-take_of_le known.loop-count.count known.args.bytes.now, byte_copy)
+            (take known.plain_start-count.result known.args.bytes.now),
+        length-take_of_le known.plain_start-count.result known.args.bytes.now, byte_copy)
 
 pub mime-lookup-is_spelled-returns {𝓁} : needs.mime-lookup-is_spelled-returns-goal {𝓁}
 mime-lookup-is_spelled-returns known =

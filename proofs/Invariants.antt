@@ -7,7 +7,7 @@ from Rattle.fang.crate.given use content_length-decode-given, context-slots-plac
     cors-lists-member_length-given, hpack_context-impl-Table-evict_to-given,
     hpack_integer-continuation-given, hpack_integer-huffman-given,
     html-escaping-escape-given, input_error-report-several-given, json_scan-plain_end-given, mime-lookup-last_extension-given,
-    protocol-head_lines-impl-Lines-run-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
+    protocol-head_lines-impl-Lines-plain_start-given, protocol-unsigned-parse_u64-given, protocol-whitespace-trim_ows-given,
     text_input-values-all-given, text_input-values-optional-given, trusted_proxies-policy-last_entry-given,
     trusted_proxies-policy-impl-Networks-client_ip-given, trusted_proxies-policy-impl-Networks-contains-given
 from Rattle.fang.crate.given use http2_fields-bounds-list_cost-given, http2_fields-bounds-value_valid-given
@@ -48,11 +48,14 @@ content_length-decode = record {
       ≡ capped_decimal (MAX_STREAM_LIMIT + 1) 0 now.field.now;
 }
 
-abbrev pub protocol-head_lines-impl-Lines-run {𝓁} : protocol-head_lines-impl-Lines-run-given {𝓁, _}
-protocol-head_lines-impl-Lines-run = record {
+abbrev pub protocol-head_lines-impl-Lines-plain_start {𝓁} : protocol-head_lines-impl-Lines-plain_start-given {𝓁, _}
+protocol-head_lines-impl-Lines-plain_start = record {
+  loop-len = λ now.
+      now.len ≡ length now.bytes.now × now.count ≤ now.len × plain (take now.count now.bytes.now) ≡ true;
+  loop-len-measure = λ now. now.len - now.count;
   loop-count = λ now.
-      now.count ≤ now.most × now.most ≤ length now.bytes.now × plain (take now.count now.bytes.now) ≡ true;
-  loop-count-measure = λ now. now.most - now.count;
+      now.len ≡ length now.bytes.now × now.count ≤ now.len × plain (take now.count now.bytes.now) ≡ true;
+  loop-count-measure = λ now. now.len - now.count;
 }
 
 -- What is written, then the rest escaped, is the whole text escaped.
