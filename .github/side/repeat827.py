@@ -29,7 +29,7 @@ REPETITIONS = {50: 6, 65: 8, 80: 12}  # P99 varies more at high load.
 SLOW_REPETITIONS = 12
 # In the first seconds the server learns how slow its handlers are, and every sample starts a new server. So the load of this cell runs several
 # times in a row on the same server. The first part is a cell of its own, and the last three are the other one.
-LONG, PARTS, LATER = "own-1", 5, slice(2, 5)
+LONG, PARTS, LATER, LONG_REPETITIONS = "own-1", 5, slice(2, 5), 8
 SIZES = {"slow": 2 * run.RATE_REQUESTS, "new": run.RATE_REQUESTS // 2, "busy": run.RATE_REQUESTS // 2}  # Slow work is rare. The other two serve fewer requests per second.
 
 
@@ -271,7 +271,7 @@ def main():
                     capacity.setdefault(kind, {}).setdefault(row["server"], []).append(row["rps"])
     rates = {kind: min(statistics.median(values) for values in found.values()) for kind, found in capacity.items()}
     # The repetitions of a cell are spread evenly over the time of the job.
-    counts = [1 if smoke else SLOW_REPETITIONS if cell.group == "slow" else REPETITIONS[cell.share] for cell in plan]
+    counts = [1 if smoke else LONG_REPETITIONS if cell.side == LONG else SLOW_REPETITIONS if cell.group == "slow" else REPETITIONS[cell.share] for cell in plan]
     for _, number, repetition in sorted(((2 * repetition - 1) / count, number, repetition) for number, count in enumerate(counts) for repetition in range(1, count + 1)):
         cell = plan[number]
         rate = int(rates[cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None] * cell.share / 100)

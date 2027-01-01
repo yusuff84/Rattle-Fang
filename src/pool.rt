@@ -2436,13 +2436,14 @@ fn close_reaches_a_resting_worker() {
         // A lost call aborts the test, not the hosted job.
         scope.spawn(|| wait_for_test_flag(&joined));
         let mut workers = Vec::new();
-        for _ in 0..WATCHERS + 1 { workers.push(scope.spawn(|| pool.work(0))); }
+        // The pool itself wakes one of those that rest, so the last one that waits has to call the other.
+        for _ in 0..WATCHERS + 2 { workers.push(scope.spawn(|| pool.work(0))); }
         let start = Instant::now();
         loop {
             {
                 // A worker counts itself as resting under the lock that only its wait releases.
                 let watch = pool.watch.lock().unwrap();
-                if watch.watchers == WATCHERS && watch.resting == 1 { break; }
+                if watch.watchers == WATCHERS && watch.resting == 2 { break; }
             }
             assert!(start.elapsed() < Duration::from_secs(5), "the workers did not start waiting");
             thread::sleep(Duration::from_millis(1));

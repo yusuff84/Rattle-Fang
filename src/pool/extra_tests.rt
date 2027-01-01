@@ -1503,7 +1503,7 @@ fn a_worker_calls_another_one_while_many_reports_wait() {
             if is_called { for client in &mut clients[1..] { assert_answered(client); } }
             assert_eq!((count, resting(pool)), (count, if is_called { 0 } else { 1 }));
             pool.close();
-            // When it comes back, it calls the one that still rests.
+            // The end of the pool wakes the one that still rests, or this one calls it when it comes back.
             assert!(matches!(pool.next_report(&mut worker), Ok(Some(BELL))));
         });
     }

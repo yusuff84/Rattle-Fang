@@ -61,8 +61,8 @@ const AWAY_NANOS: u64 = 200_000;
 /// After such a surprise the workers call in advance for this long times its harm. Requests then wait
 /// for less than a microsecond longer on average.
 const ADVANCE_NANOS: u64 = 100_000;
-/// This is so many times as long if calls on demand have lasted for less than the time after the last surprise,
-/// but not longer than the limit. Without this factor the limit matters only after 2 ms or more.
+/// This is so many times as long if calls on demand have lasted for less time than the calls in advance after the
+/// last surprise, but not longer than the limit. Without this factor the limit matters only after 2 ms or more.
 const SOON_FACTOR: u64 = 4;
 const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 /// A worker that calls on demand and has found so many reports without a rest takes many of them from
@@ -264,10 +264,10 @@ impl Pace {
         Need::Patrol
     }
 
-    /// A worker makes sure that another one waits for reports. This is no call to save, but its report has
-    /// needed only one. `is_first` tells that the worker has not done this for the same request before. It may do
-    /// so for a report that did not count, or more than once for an upgrade. Then calls on demand only begin later.
-    /// `is_unwatched` tells that nobody waits, because it could not call anybody.
+    /// A worker makes sure that another one waits for reports. This is no call to save, but its report has needed
+    /// only one. `is_first` tells that the worker has not done this for the same request before. It may do so for a
+    /// report that did not count, or more than once for an upgrade. Then calls on demand only begin later or end
+    /// earlier. `is_unwatched` tells that nobody waits, because it could not call anybody.
     pub(super) fn cover(&mut self, is_first: bool, is_unwatched: bool) {
         if is_first { self.overlaps = self.overlaps.saturating_sub(1); }
         self.is_wanted = is_unwatched;
@@ -296,7 +296,7 @@ impl Pace {
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
         let time = (now - self.next_count).saturating_add(COUNT_NANOS);
-        // After a quiet time the count is late. Then there must be enough for each ten milliseconds of it.
+        // The count is late after a quiet time or one without a CPU. Then each ten milliseconds of it need enough.
         let enough = (time / COUNT_NANOS).saturating_mul(u64::from(many_overlaps(self.cpus)));
         if u64::from(self.overlaps) < enough { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
@@ -383,11 +383,11 @@ impl Pace {
         !worker.only_looks || self.active < self.cpus
     }
 
-    /// A worker did not expect that it would be busy from `start` until now. If nobody waits for reports
-    /// although a worker rests, because the workers call on demand, requests may have waited since somebody
-    /// last took a report. If that is long, end calls on demand for much longer, and even more so if they have
-    /// lasted for less than the time after the last surprise. Returns the time that counts, or zero. If a
-    /// resting worker has noticed a surprise since `start`, all of it counts.
+    /// A worker did not expect that it would be busy from `start` until now. If nobody waits for reports although a
+    /// worker rests, because the workers call on demand, requests may have waited since somebody last took a report.
+    /// If that is long, end calls on demand for much longer, and even more so if they have lasted for less time than
+    /// the calls in advance after the last surprise. Returns the time that counts, or zero. If there has been another
+    /// surprise since `start`, all of it counts.
     pub(super) fn surprise(&mut self, start: u64, now: u64, is_unwatched: bool) -> u64 {
         let time = now.saturating_sub(start.max(self.taken));
         let noticed = if self.surprised >= start { now.saturating_sub(start) } else { 0 };
