@@ -46,11 +46,15 @@ type ws struct {
 func upgrade(port int, origin string) (*ws, int, error) {
 	conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), ioTimeout)
 	if err != nil { return nil, 0, err }
+	return handshake(conn, origin)
+}
+
+func handshake(conn net.Conn, origin string) (*ws, int, error) {
 	keep := false
 	defer func() { if !keep { _ = conn.Close() } }()
-	if err = conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil { return nil, 0, err }
+	if err := conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil { return nil, 0, err }
 	var nonce [16]byte
-	if _, err = rand.Read(nonce[:]); err != nil { return nil, 0, err }
+	if _, err := rand.Read(nonce[:]); err != nil { return nil, 0, err }
 	key := base64.StdEncoding.EncodeToString(nonce[:])
 	header := "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: " + key + "\r\n"
 	if origin != "" { header += "Origin: " + origin + "\r\n" }
@@ -303,6 +307,87 @@ type report struct {
 	SlowReaderFrames int
 	SlowReaderOutcome string
 	SlowReaderHTTPNS int64
+	Bursts []burst `json:",omitempty"`
+}
+
+// usage is the CPU time and the run queue wait of all threads, and the size of the descriptor table.
+type usage struct {
+	RunNS uint64
+	WaitNS uint64
+	FDSize uint64
+}
+
+type burst struct {
+	WallNS int64
+	LatencyNS []int64
+	DialNS []int64
+	ServerBefore usage
+	ServerAfter usage
+	ClientBefore usage
+	ClientAfter usage
+}
+
+func observe(pid int) (usage, error) {
+	var u usage
+	tasks, err := os.ReadDir(fmt.Sprintf("/proc/%d/task", pid))
+	if err != nil { return u, err }
+	for _, task := range tasks {
+		text, err := os.ReadFile(fmt.Sprintf("/proc/%d/task/%s/schedstat", pid, task.Name()))
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) { continue }
+		if err != nil { return u, err }
+		var run, wait uint64
+		if _, err := fmt.Sscan(string(text), &run, &wait); err != nil { return u, err }
+		u.RunNS += run
+		u.WaitNS += wait
+	}
+	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil { return u, err }
+	_, value, ok := strings.Cut(string(status), "FDSize:")
+	if !ok { return u, errors.New("no descriptor table size") }
+	_, err = fmt.Sscan(value, &u.FDSize)
+	return u, err
+}
+
+// upgrades opens all sessions again and again in one process. Only the first burst meets new descriptor tables.
+func upgrades(port, pid, clients, bursts int) ([]burst, error) {
+	all := []burst{}
+	for range bursts {
+		var b burst
+		var err error
+		sockets := make([]*ws, clients)
+		dial := make([]int64, clients)
+		if b.ServerBefore, err = observe(pid); err != nil { return all, err }
+		if b.ClientBefore, err = observe(os.Getpid()); err != nil { return all, err }
+		start := time.Now()
+		result := parallel(clients, min(clients, 16), func(i int) ([]int64, error) {
+			start := time.Now()
+			conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), ioTimeout)
+			if err != nil { return nil, err }
+			dial[i] = time.Since(start).Nanoseconds()
+			s, _, err := handshake(conn, "")
+			if err != nil { return nil, err }
+			sockets[i] = s
+			return []int64{time.Since(start).Nanoseconds()}, nil
+		})
+		b.WallNS = time.Since(start).Nanoseconds()
+		b.LatencyNS = result.LatencyNS
+		// The workers take every 16th connection, so put the dial times into the order of the latencies.
+		for w := range min(clients, 16) { for i := w; i < clients; i += min(clients, 16) { b.DialNS = append(b.DialNS, dial[i]) } }
+		b.ServerAfter, err = observe(pid)
+		if err == nil { b.ClientAfter, err = observe(os.Getpid()) }
+		// Every session must work, which also shows that the server has registered it.
+		for i, s := range sockets {
+			if s == nil { continue }
+			if err == nil { err = s.exchange(2, 2, []byte{byte(i), byte(i >> 8)}) }
+			s.conn.Close()
+		}
+		if len(result.Errors) != 0 { return all, fmt.Errorf("%d failed upgrades, first: %s", len(result.Errors), result.Errors[0]) }
+		if err != nil { return all, err }
+		all = append(all, b)
+		// The server must release the admission slots before the next burst.
+		time.Sleep(300 * time.Millisecond)
+	}
+	return all, nil
 }
 
 func timed(pid, ticks, serverCPUs, clientCPUs, expected int, name string, work func() outcome) (phase, error) {
@@ -346,7 +431,7 @@ func timed(pid, ticks, serverCPUs, clientCPUs, expected int, name string, work f
 	return p,nil
 }
 
-func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (rep report, err error) {
+func run(port, pid, clients, ticks, serverCPUs, clientCPUs, bursts int, ready string) (rep report, err error) {
 	rep = report{Status: "failed", Sessions: clients}
 	if err = httpProbe(port); err != nil { return rep,err }
 	// Warm and challenge the public route limits before the measured sessions.
@@ -379,6 +464,10 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs int, ready string) (r
 	time.Sleep(100*time.Millisecond)
 	if rep.ReadyServer,err = process(pid); err != nil { return rep,err }
 	if rep.ReadyClient,err = process(os.Getpid()); err != nil { return rep,err }
+	if bursts > 0 {
+		if rep.Bursts, err = upgrades(port, pid, clients, bursts); err == nil { rep.Status = "passed" }
+		return rep, err
+	}
 	sockets := make([]*ws,clients)
 	defer func() { for _, s := range sockets { if s!=nil { s.conn.Close() } } }()
 	measure := func(name string,expected int,fn func() outcome) error {
@@ -486,10 +575,11 @@ func main() {
 	clientCPUs:=flag.Int("client-cpus",0,"client CPU budget")
 	out:=flag.String("output","","JSON report output")
 	ready:=flag.String("ready","","shutdown checkpoint path")
+	bursts:=flag.Int("bursts",0,"only open all sessions this many times, and report each time")
 	flag.Parse()
 	if *port<=0 || *pid<=0 || *ticks<=0 || *serverCPUs<=0 || *clientCPUs<=0 || *out=="" || *ready=="" ||
 		(*clients!=64 && *clients!=256 && *clients!=1024) { fmt.Fprintln(os.Stderr,"invalid fixture arguments");os.Exit(2) }
-	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*ready)
+	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*bursts,*ready)
 	if err!=nil { rep.Status="failed";rep.Error=err.Error() }
 	data,encodeErr:=json.Marshal(rep)
 	if encodeErr!=nil { fmt.Fprintln(os.Stderr,encodeErr); os.Exit(1) }
