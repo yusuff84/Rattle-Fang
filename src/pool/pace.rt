@@ -183,6 +183,9 @@ pub(super) fn many_overlaps(cpus: usize) -> u32 {
     if cpus == 1 { MANY_ON_ONE_CPU } else { (COUNT_NANOS / look_nanos(cpus)) as u32 }
 }
 
+/// At least so many workers may wait for reports: one for each CPU but one.
+fn fewest(cpus: usize) -> usize { (cpus - 1).max(1) }
+
 /// How long a worker rests before it looks for reports.
 fn look_nanos(cpus: usize) -> u64 { LOOK_NANOS / cpus as u64 }
 
@@ -229,7 +232,7 @@ impl Pace {
         let system_cpus = count_system_cpus().unwrap_or(cpus);
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, busy: 0, regulars: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            overlaps: 0, busy: 0, regulars: fewest(cpus), next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
             advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -301,7 +304,7 @@ impl Pace {
         let (busy, workers) = (mem::take(&mut self.busy), self.regulars as u64);
         let share = |percent: u64, workers: u64| (time / 100 * percent).saturating_mul(workers);
         if busy > share(FULL_PERCENT, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
-        else if busy < share(SPARE_PERCENT, workers - 1) { self.regulars -= 1; }
+        else if busy < share(SPARE_PERCENT, workers - 1) { self.regulars = (self.regulars - 1).max(fewest(self.cpus)); }
     }
 
     /// Count a worker that needs a CPU, once in each round.
