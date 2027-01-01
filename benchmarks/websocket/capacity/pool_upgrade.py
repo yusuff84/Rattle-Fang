@@ -80,6 +80,8 @@ def main():
         found = [row for steps in stages for row in steps.get(key, [])]
 
         def value(name, form=".0f"):
+            if key[-1] == "axum" and name.startswith(("register", "slow_register")):
+                return "n/a"
             numbers = [row[name] for row in found if row[name] is not None]
             return format(statistics.median(numbers), form) if numbers else "n/a"
 

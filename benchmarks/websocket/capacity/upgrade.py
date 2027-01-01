@@ -17,6 +17,7 @@ import run  # noqa: E402
 ARMS = ("fang", "same", "axum", "gin")
 TABLES = ("neither", "client", "server", "both")  # Which process starts with a table of SIZE entries.
 SIZE = 4096
+# register is the time until the server asks for the first frame. Axum has registered the socket at accept and does not ask again.
 STAGES = ("accept_queue", "request", "read", "handler", "register")
 TRACER = Path(__file__).resolve().parent / "upgrade.bt"
 BURSTS = 3  # The first one meets new tables. The others are the control: both processes have grown by then.
@@ -93,7 +94,8 @@ def traced(arm, table, sessions, server_cpus, client_cpus, binaries, output):
         steps = [(accept - queued, max(0, request - accept), read - max(accept, request), answer - read, ready - answer)
                  for queued, accept, request, read, answer, ready in group]
         row = {"burst": number, "connections": len(group), "expected": sessions, "unordered": sum(min(step) < 0 for step in steps)}
-        slow = [step for step in steps if sum(step) > 3e6]
+        # The client has its answer before the last stage, so that stage is no part of the latency.
+        slow = [step for step in steps if sum(step[:-1]) > 3e6]
         row["slow"] = len(slow)
         for index, stage in enumerate(STAGES):
             values = [step[index] for step in steps]
@@ -175,8 +177,8 @@ def main():
     for repetition in range(options.traces):
         for budget, (server_cpus, client_cpus) in policy.items():
             for sessions in run.CLIENTS:
-                chosen = [(arm, table) for arm in ("fang", "axum", "gin") for table in ("neither", "both")]
-                turn = (repetition * 2 + run.CLIENTS.index(sessions)) % len(chosen)
+                chosen = [(arm, table) for arm in ("fang", "axum", "gin") for table in ("neither", "client", "both")]
+                turn = (repetition * 4 + run.CLIENTS.index(sessions)) % len(chosen)
                 for arm, table in chosen[turn:] + chosen[:turn]:
                     if len(failures) - untraced >= 3:
                         continue  # The trace does not work on this runner.
