@@ -318,8 +318,10 @@ A handler that takes 10 microseconds or more is slow. For each method and path t
 
 Meanwhile one of the resting workers looks after the others, every millisecond on one CPU, every 500 microseconds on two and every 333 microseconds on three:
 
-- **Nobody waits for reports:** if this has been so for 200 microseconds, it is a surprise too, and this worker waits for reports from now on. A request that has begun before and is measured then counts with its whole duration if it is slow.
+- **Nobody waits for reports:** if this has been so for 200 microseconds, it is a surprise too, and this worker waits for reports from now on.
 - **A worker is late:** another program may use the CPU of the one that waits for reports. If fewer workers have come back for reports in this time than there are CPUs, the resting one takes a report that is ready.
+
+If a resting worker has to do this while nobody else waits, a slow handler may be the reason. So a request that has begun before and is measured is a surprise with its whole duration if it turns out to be slow. If such requests keep coming, the workers soon call in advance nearly all the time.
 
 Workers call each other on demand only while all of these conditions hold. Otherwise they call in advance:
 
