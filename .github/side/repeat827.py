@@ -1,6 +1,7 @@
 """Compare the release, both steps of #827, the first step alone and Axum at equal rates, in ordinary and in adverse cells.
 
-Every server has a byte-identical copy in every cell. In a repetition the servers of a cell run next to each other, in a balanced order.
+Every server has a byte-identical copy in every cell. In a repetition the servers of a cell run next to each other. On each runner every
+server has each place in this order equally often, and follows each other one equally often.
 The client and the checks are those of benchmarks/run.py and benchmarks/apart.py.
 Arguments: directory with the binaries, output directory, part (one, two, three or four), number of this runner, the groups of cells unless all
 of them run, and `smoke` for a short trial."""
@@ -25,11 +26,15 @@ SLOW = {
     "own-1": (None, 0, None, ("--spin-us=1000", "--spin-every=10000", "--sleep")),  # One in 10,000 of the measured requests sleeps for 1 ms.
     "large": (0.01, 1, "/large", ("--large",)),  # 100 responses of 256 KiB per second.
 }
-REPETITIONS = {50: 6, 65: 8, 80: 12}  # P99 varies more at high load.
-SLOW_REPETITIONS = 12
+# P99 varies more at high load. All numbers are multiples of the servers in a cell, which balances their order on every runner.
+REPETITIONS = {"one": {50: 8, 65: 8, 80: 16}, "two": {50: 6, 65: 18, 80: 24}, "three": {50: 6, 80: 12}, "four": {50: 6, 80: 12}}
+SLOW_REPETITIONS = {"one": 18, "two": 16}
 # In the first seconds the server learns how slow its handlers are, and every sample starts a new server. So the load of this cell runs several
 # times in a row on the same server. The first part is a cell of its own, and the last three are the other one.
-LONG, PARTS, LATER, LONG_REPETITIONS = "own-1", 5, slice(2, 5), 8
+LONG, PARTS, LATER, LONG_REPETITIONS = "own-1", 5, slice(2, 5), 12
+# The release without a loss, with 10 µs more on each request, and with 200 µs more on every 50th, like in benchmarks/apart.py.
+CONTROLS = {"none": ("--spin-us=1", "--spin-every=1000000000"), "all": ("--spin-us=10",), "tail": ("--spin-us=200", "--spin-every=50")}
+CONTROL_SHARE, CONTROL_REPETITIONS = 20, 6
 SIZES = {"slow": 2 * run.RATE_REQUESTS, "new": run.RATE_REQUESTS // 2, "busy": run.RATE_REQUESTS // 2}  # Slow work is rare. The other two serve fewer requests per second.
 
 
@@ -45,11 +50,19 @@ def cells(part):
     result += [Cell("sleeping", clients, share, KEEP, False, None) for clients in (64, 1024) for share in (50, 80)]
     result += [Cell("slow", 64, 50, KEEP, True, side) for side in SLOW]
     result += [Cell("busy", clients, share, KEEP, True, "neighbor") for clients in (64, 1024) for share in (50, 80)]
-    return result
+    return result + [Cell("control", 16, CONTROL_SHARE, KEEP, True, loss) for loss in CONTROLS if part == "one"]
+
+
+def repetitions(part, cell):
+    if cell.group == "control":
+        return CONTROL_REPETITIONS
+    return LONG_REPETITIONS if cell.side == LONG else SLOW_REPETITIONS[part] if cell.group == "slow" else REPETITIONS[part][cell.share]
 
 
 def servers(part, cell):
     """Each server and its copy. Axum has no comparable handler that blocks, so the cells with slow handlers compare the versions of Fang only."""
+    if cell.group == "control":
+        return ["release"]
     names = [name for name in SERVERS[part] if not (cell.group == "slow" and name == "axum") and not (cell.group == "capacity" and cell.side and name not in CALIBRATED)]
     return [arm for name in names for arm in (name, f"{name}-copy")]
 
@@ -136,11 +149,11 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env):
     global side
     name = arm.removesuffix("-copy")
     fresh = output / "server"  # A file that stays keeps the same memory pages for the whole job, which gives one server the same small advantage in every round.
-    shutil.copyfile(binaries[f"slow-{arm}" if cell.group == "slow" else arm], fresh)
+    shutil.copyfile(binaries[f"slow-{arm}" if cell.group in ("slow", "control") else arm], fresh)
     fresh.chmod(0o755)
-    if cell.group == "slow":
-        diagnostic = dict(diagnostic, server_options=list(SLOW[cell.side][3]))
-    side = Side(cell.side, diagnostic["cpus"])
+    if cell.group in ("slow", "control"):
+        diagnostic = dict(diagnostic, server_options=list(SLOW[cell.side][3] if cell.group == "slow" else CONTROLS[cell.side]))
+    side = Side(None if cell.group == "control" else cell.side, diagnostic["cpus"])
     started = time.monotonic()
     try:
         row = run.sample(arm, "plaintext", cell.clients, cell.mode, repetition, {**binaries, arm: fresh}, output, env, diagnostic)
@@ -271,11 +284,12 @@ def main():
                     capacity.setdefault(kind, {}).setdefault(row["server"], []).append(row["rps"])
     rates = {kind: min(statistics.median(values) for values in found.values()) for kind, found in capacity.items()}
     # The repetitions of a cell are spread evenly over the time of the job.
-    counts = [1 if smoke else LONG_REPETITIONS if cell.side == LONG else SLOW_REPETITIONS if cell.group == "slow" else REPETITIONS[cell.share] for cell in plan]
+    counts = [1 if smoke else repetitions(part, cell) for cell in plan]
     for _, number, repetition in sorted(((2 * repetition - 1) / count, number, repetition) for number, count in enumerate(counts) for repetition in range(1, count + 1)):
         cell = plan[number]
         rate = int(rates[cell.clients, cell.mode, cell.polls, cell.side if cell.side == "neighbor" else None] * cell.share / 100)
-        for arm in balanced(servers(part, cell), runner * counts[number] + repetition + number):
+        arms = servers(part, cell)
+        for arm in balanced(arms, runner * counts[number] + repetition + number) if len(arms) > 1 else arms:
             plan_of_cell = options(part, cell, places, f"rate-{cell.group}-{cell.side}-{cell.share}", smoke, offered_share=cell.share, rate=rate)
             rows = take_long(arm, cell, repetition, plan_of_cell, binaries, output, env) if cell.side == LONG else [take(arm, cell, repetition, plan_of_cell, binaries, output, env)]
             for row in rows:
