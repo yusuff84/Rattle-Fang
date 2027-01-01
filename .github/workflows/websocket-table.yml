@@ -1,0 +1,79 @@
+name: Descriptor table at start
+run-name: ${{ github.event.head_commit.message }}
+
+on:
+  push:
+    branches: ['measure/798-descriptor-table']
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  # The checks of perf/798-descriptor-table build both servers with proofs.
+  BASE: 53209152747
+  TABLE: 53226784383
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        runner: [1, 2]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bin-base
+          run-id: ${{ env.BASE }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built/bin-base
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bin-table
+          run-id: ${{ env.TABLE }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/built/bin-table
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: benchmarks/websocket/gin/go.mod
+          cache: false
+      - name: Build the clients
+        env:
+          GOTOOLCHAIN: local
+          CGO_ENABLED: '0'
+          GOAMD64: v1
+        run: |
+          mkdir "$RUNNER_TEMP/clients"
+          cc -std=c11 -D_GNU_SOURCE -O2 -Wall -Wextra -Werror benchmarks/websocket/capacity/presize.c -o "$RUNNER_TEMP/clients/presize"
+          cd benchmarks/websocket/client
+          go vet ./... && go test ./... && go build -trimpath -o "$RUNNER_TEMP/clients/client" .
+      - name: Measure
+        run: |
+          chmod +x "$RUNNER_TEMP"/built/*/*
+          sudo apt-get update -q >/dev/null && sudo apt-get install -qy bpftrace strace >/dev/null
+          cp -r "$RUNNER_TEMP/built/bin-base" "$RUNNER_TEMP/built/same"
+          sudo ip netns add table
+          sudo ip -n table link set lo up
+          sudo --preserve-env bash -c 'ulimit -n 16384; exec "$@"' - \
+            nsenter --net=/run/netns/table --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/table.py \
+            --base "$RUNNER_TEMP/built/bin-base" --same "$RUNNER_TEMP/built/same" --table "$RUNNER_TEMP/built/bin-table" \
+            --presize "$RUNNER_TEMP/clients/presize" --client "$RUNNER_TEMP/clients/client" \
+            --repetitions 4 --traces 1 --output "$RUNNER_TEMP/capacity"
+      - name: Show the summary
+        if: always()
+        run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: capacity-${{ matrix.runner }}
+          path: |
+            ${{ runner.temp }}/capacity
+            !${{ runner.temp }}/capacity/bin
+          retention-days: 90

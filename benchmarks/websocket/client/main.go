@@ -186,6 +186,19 @@ func httpProbe(port int) error {
 	return nil
 }
 
+// get sends one request and keeps the connection open.
+func (s *ws) get() error {
+	if err := s.conn.SetDeadline(time.Now().Add(ioTimeout)); err != nil { return err }
+	if err := writeAll(s.conn, []byte("GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")); err != nil { return err }
+	resp, err := http.ReadResponse(s.buf, &http.Request{Method: "GET"})
+	if err != nil { return err }
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 3))
+	if err != nil { return err }
+	if resp.StatusCode != 200 || resp.Close || !bytes.Equal(body, []byte("ok")) { return errors.New("incorrect HTTP answer") }
+	return nil
+}
+
 type proc struct {
 	Ticks uint64
 	RSS uint64
@@ -349,7 +362,8 @@ func observe(pid int) (usage, error) {
 }
 
 // upgrades opens all sessions again and again in one process. Only the first burst meets new descriptor tables.
-func upgrades(port, pid, clients, bursts int) ([]burst, error) {
+// With plain, a session is a kept HTTP connection, and its first answer replaces the upgrade.
+func upgrades(port, pid, clients, bursts int, plain bool) ([]burst, error) {
 	all := []burst{}
 	for range bursts {
 		var b burst
@@ -364,7 +378,13 @@ func upgrades(port, pid, clients, bursts int) ([]burst, error) {
 			conn, err := net.DialTimeout("tcp4", fmt.Sprintf("127.0.0.1:%d", port), ioTimeout)
 			if err != nil { return nil, err }
 			dial[i] = time.Since(start).Nanoseconds()
-			s, _, err := handshake(conn, "")
+			var s *ws
+			if plain {
+				s = &ws{conn, bufio.NewReaderSize(conn, 4096)}
+				if err = s.get(); err != nil { conn.Close() }
+			} else {
+				s, _, err = handshake(conn, "")
+			}
 			if err != nil { return nil, err }
 			sockets[i] = s
 			return []int64{time.Since(start).Nanoseconds()}, nil
@@ -379,7 +399,9 @@ func upgrades(port, pid, clients, bursts int) ([]burst, error) {
 		// Every session must work, which also shows that the server has registered it.
 		for i, s := range sockets {
 			if s == nil { continue }
-			if err == nil { err = s.exchange(2, 2, []byte{byte(i), byte(i >> 8)}) }
+			if err == nil {
+				if plain { err = s.get() } else { err = s.exchange(2, 2, []byte{byte(i), byte(i >> 8)}) }
+			}
 			s.conn.Close()
 		}
 		if len(result.Errors) != 0 { return all, fmt.Errorf("%d failed upgrades, first: %s", len(result.Errors), result.Errors[0]) }
@@ -432,7 +454,7 @@ func timed(pid, ticks, serverCPUs, clientCPUs, expected int, name string, work f
 	return p,nil
 }
 
-func run(port, pid, clients, ticks, serverCPUs, clientCPUs, bursts int, ready string) (rep report, err error) {
+func run(port, pid, clients, ticks, serverCPUs, clientCPUs, bursts int, plain bool, ready string) (rep report, err error) {
 	rep = report{Status: "failed", Sessions: clients}
 	if err = httpProbe(port); err != nil { return rep,err }
 	// Warm and challenge the public route limits before the measured sessions.
@@ -466,7 +488,7 @@ func run(port, pid, clients, ticks, serverCPUs, clientCPUs, bursts int, ready st
 	if rep.ReadyServer,err = process(pid); err != nil { return rep,err }
 	if rep.ReadyClient,err = process(os.Getpid()); err != nil { return rep,err }
 	if bursts > 0 {
-		if rep.Bursts, err = upgrades(port, pid, clients, bursts); err == nil { rep.Status = "passed" }
+		if rep.Bursts, err = upgrades(port, pid, clients, bursts, plain); err == nil { rep.Status = "passed" }
 		return rep, err
 	}
 	sockets := make([]*ws,clients)
@@ -577,10 +599,11 @@ func main() {
 	out:=flag.String("output","","JSON report output")
 	ready:=flag.String("ready","","shutdown checkpoint path")
 	bursts:=flag.Int("bursts",0,"only open all sessions this many times, and report each time")
+	plain:=flag.Bool("http",false,"with -bursts, open kept HTTP connections instead of WebSocket sessions")
 	flag.Parse()
 	if *port<=0 || *pid<=0 || *ticks<=0 || *serverCPUs<=0 || *clientCPUs<=0 || *out=="" || *ready=="" ||
 		(*clients!=64 && *clients!=256 && *clients!=1024) { fmt.Fprintln(os.Stderr,"invalid fixture arguments");os.Exit(2) }
-	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*bursts,*ready)
+	rep,err:=run(*port,*pid,*clients,*ticks,*serverCPUs,*clientCPUs,*bursts,*plain,*ready)
 	if err!=nil { rep.Status="failed";rep.Error=err.Error() }
 	data,encodeErr:=json.Marshal(rep)
 	if encodeErr!=nil { fmt.Fprintln(os.Stderr,encodeErr); os.Exit(1) }

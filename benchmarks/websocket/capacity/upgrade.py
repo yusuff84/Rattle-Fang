@@ -27,7 +27,7 @@ def rank(values, percent):
     return sorted(values)[math.ceil(len(values) * percent / 100) - 1]
 
 
-def sample(arm, table, sessions, server_cpus, client_cpus, binaries, output):
+def sample(arm, table, sessions, server_cpus, client_cpus, binaries, output, extra=()):
     """Run one fresh process pair and return the report of the client."""
     output.mkdir()
     env = {**os.environ, "GOMAXPROCS": str(len(server_cpus)), "TOKIO_WORKER_THREADS": str(len(server_cpus))}
@@ -42,7 +42,7 @@ def sample(arm, table, sessions, server_cpus, client_cpus, binaries, output):
         done = subprocess.run(["taskset", "-c", run.affinity_string(client_cpus), str(binaries["presize"]), sizes["client"], str(binaries["client"]),
                                "-port", str(port), "-pid", str(server.pid), "-clients", str(sessions), "-ticks", "100",
                                "-server-cpus", str(len(server_cpus)), "-client-cpus", str(len(client_cpus)),
-                               "-output", str(report), "-ready", str(output / "ready"), "-bursts", str(BURSTS)],
+                               "-output", str(report), "-ready", str(output / "ready"), "-bursts", str(BURSTS), *extra],
                               capture_output=True, text=True, timeout=60, env=env)
         if done.returncode:
             raise RuntimeError(f"client failed: {done.stderr.strip()}")
@@ -56,7 +56,7 @@ def sample(arm, table, sessions, server_cpus, client_cpus, binaries, output):
             server.wait()
 
 
-def traced(arm, table, sessions, server_cpus, client_cpus, binaries, output):
+def traced(arm, table, sessions, server_cpus, client_cpus, binaries, output, extra=()):
     """Run one process pair under upgrade.bt. Return the stages of every burst and the grace periods of both processes."""
     trace, log = output.with_suffix(".trace"), output.with_suffix(".trace.log")
     # With -o, bpftrace keeps its text until it ends. Standard output is flushed after every line.
@@ -68,7 +68,7 @@ def traced(arm, table, sessions, server_cpus, client_cpus, binaries, output):
             if tracer.poll() is not None or time.monotonic() > end:
                 raise RuntimeError("no trace: " + log.read_text()[-300:])
             time.sleep(0.1)
-        report = sample(arm, table, sessions, server_cpus, client_cpus, binaries, output)
+        report = sample(arm, table, sessions, server_cpus, client_cpus, binaries, output, extra)
     finally:
         subprocess.run(["sudo", "-n", "pkill", "-INT", "-x", "bpftrace"], check=False)
         tracer.wait(timeout=30)
