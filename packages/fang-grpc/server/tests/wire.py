@@ -192,6 +192,14 @@ def deadlines(port):
         assert_rpc(rpc_collect(sock, 1), 4)
         rpc_send(sock, 3, ECHO, framed(VALUE), ((b"grpc-timeout", b"xS"),))
         assert_rpc(rpc_collect(sock, 3), 3)
+        # An expired call reports its deadline, not its invalid metadata, compression or message.
+        for body, headers in (
+                (framed(VALUE), ((b"trace-bin", b"Zh=="),)),
+                (framed(VALUE), ((b"grpc-encoding", b"identity"), (b"grpc-encoding", b"identity"))),
+                (framed(flag=2), ())):
+            with connect(port, table_zero=True) as expired:
+                rpc_send(expired, 1, ECHO, body, ((b"grpc-timeout", b"0n"), *headers))
+                assert_rpc(rpc_collect(expired, 1), 4)
         # Admission precedes body completion: the short budget must not reset
         # when END_STREAM or the callback mailbox is reached.
         send(sock, HEADERS, END_HEADERS, 5, initial(ECHO, ((b"grpc-timeout", b"20m"),)))
@@ -314,8 +322,8 @@ def main(binary):
             print(case.__name__ + ": passed", flush=True)
         results["curl"] = curl_probe(port)
         drain(port, process)
-        results["drain"] = "passed"
         assert process.wait(timeout=10) == 0
+        results["drain"] = "passed"
     finally:
         if process.poll() is None:
             process.stdin.close()
