@@ -1443,6 +1443,58 @@ Historical paired evidence on one shared four-vCPU runner, not a prediction for 
 
 Both runs used GitHub-hosted shared cores. They do not measure writing, formatting, or a queued sink and do not establish the performance of later source revisions.
 
+## Route lookup by table size
+
+This comparison for [#802](https://github.com/hvckfy/Rattle-Fang/issues/802) sets the size from which a [route table](DESIGN.md#compiled-pattern-routing-implemented-hosted-verification-passed) gets an index. The base is `f4a8a45a`, which scans every table. Both sides are proof-enabled O3 builds.
+
+In one process, dispatch of one request took this many nanoseconds (base → index). The table holds `GET` routes with a common prefix. The 404 path differs in its first segment, and the 405 request uses another method:
+
+| Routes | Parameter route | 404 | 405 |
+| ---: | ---: | ---: | ---: |
+| 2 | 148 → 120 | 65 → 96 | 90 → 104 |
+| 8 | 246 → 137 | 134 → 91 | 104 → 119 |
+| 12 | 314 → 138 | 179 → 94 | 116 → 127 |
+| 16 | 378 → 138 | 225 → 93 | 126 → 125 |
+| 50 | 916 → 144 | 624 → 96 | 225 → 133 |
+| 200 | 3,260 → 151 | 2,324 → 92 | 652 → 140 |
+| 1,000 | 15,726 → 159 | 11,409 → 88 | 3,055 → 147 |
+
+These are medians of four processes with eight blocks each on an EPYC 9V74. A smaller table is scanned, because its 405 answer would become slower. Two other table shapes did not need a higher limit. The rule was fixed before the first sample: the smallest measured size from which no hit or miss is slower than the scan beyond the noise, which is at least 3%.
+
+The gain does not depend on middleware. With 1,000 routes and 0, 4 and 16 callbacks, dispatch took 15.7, 15.7 and 15.8 µs on the base and 0.16, 0.18 and 0.25 µs with the index. A route with a body reader is looked up twice, for its limits and for its dispatch, and both lookups use the index. At 1,000 routes, `build()` takes about 0.2 ms instead of 0.01 to 0.05 ms, and the index holds about 49 to 56 KB.
+
+Over loopback, `/plaintext` with 64 kept connections gave these medians of six alternating repetitions of 262,144 requests. The base ran twice as an A/A control, and the table shows its first arm:
+
+| Routes | Requests/s | Server CPU per request, µs | P50, ms | P95, ms | P99, ms | P99.9, ms | Peak RSS, KiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 293,136 → 293,870 | 6.75 → 6.75 | 0.210 → 0.210 | 0.279 → 0.277 | 0.344 → 0.337 | 0.571 → 0.526 | 3,988 → 4,004 |
+| 50 | 267,522 → 291,325 | 7.44 → 6.81 | 0.228 → 0.211 | 0.312 → 0.282 | 0.373 → 0.343 | 0.565 → 0.557 | 4,032 → 4,080 |
+| 200 | 213,724 → 293,014 | 9.35 → 6.79 | 0.290 → 0.211 | 0.369 → 0.277 | 0.430 → 0.335 | 0.607 → 0.563 | 4,148 → 4,220 |
+| 1,000 | 113,465 → 293,309 | 17.60 → 6.79 | 0.546 → 0.210 | 0.683 → 0.277 | 0.764 → 0.333 | 0.860 → 0.533 | 4,672 → 4,864 |
+
+The two base arms differed by at most 0.6% in throughput and CPU and by up to 10% in P99.9. At a fixed rate of 15,000 requests/s, server CPU per request was 12.1 → 12.3 µs with two routes and 23.4 → 12.2 µs with 1,000. All 108 samples passed without an error or an unattempted request. Server and client each had two of the four CPUs of a Xeon 6975P-C runner.
+
+With two routes no index is built, so the change should cost nothing. The rule was at most 3% for each of 12 requests, in 40 processes for each binary. **The change does not meet this rule on every processor:**
+
+| Processor | Hosts | Two routes, all 12 requests | Requests over the limit |
+| --- | ---: | ---: | --- |
+| Xeon 6973P-C | 2 | −4.1% to +1.7% | none |
+| Xeon 6975P-C | 1 | −3.7% to +1.3% | none |
+| EPYC 7763 | 2 | −6.0% to +2.9% | none |
+| EPYC 9V74 | 7 | −3.8% to +6.2% | 404 for a method without routes, +5.7% to +6.2% (71 → 75 ns) on each host |
+| Xeon Platinum 8573C | 1 | −4.1% to +5.5% | wildcard route, last route and near miss, +4.1% to +5.5% (up to 8 ns) |
+
+On the Xeon Platinum 8573C, 5 of 36 requests with 4 to 12 routes were over the limit too, by up to 7.5% (37 ns). On the other hosts none was. The cause is not known. A variant that only keeps the `Allow` search out of its caller changed the same small tables by −10.6% to +12.3% and was dropped, so these differences depend on the generated code around the scan. The loopback comparison shows no difference with two routes, and the [ordinary request path](../tools/hot-path/README.md) stays within its budget, with 7,689 instead of 7,705 instructions for plaintext.
+
+Evidence:
+
+- [In-process and loopback samples](https://github.com/yusuff84/Rattle-Fang/actions/runs/53049155491), artifacts `18365492306` (SHA-256 `1ad68213f9910563f460d046c07dc4cca5eb18a13f8e6c89ba377c7a77f7ac5d`) and `18365122769` (`3e4793e526499a55f040127775d4ac6142769672fe37800572b26cbce66c196f`)
+- [40 processes on the Xeon 6973P-C](https://github.com/yusuff84/Rattle-Fang/actions/runs/53052783098), artifact `18366147246` (`d4c5d4c62bd7cafa9cac1106c5e9918b964cb3430c381bc96fd60151c1781d05`), and [on the EPYC 7763](https://github.com/yusuff84/Rattle-Fang/actions/runs/53054347731), artifact `18366529894` (`fce0c062c5f8df9c9305b5c37fca4f56647c78a80f589bdebb4622e3e39acafc`)
+- 40 processes on [five EPYC 9V74 hosts](https://github.com/yusuff84/Rattle-Fang/actions/runs/53058068884) and on [six hosts with five processors](https://github.com/yusuff84/Rattle-Fang/actions/runs/53135551394), artifacts `routes802-many-*`. The second run also holds the variant with the separate `Allow` search.
+- [An earlier version](https://github.com/yusuff84/Rattle-Fang/actions/runs/53045258048) with the `Allow` scan in its own function, artifact `18363684844`. It made some misses in tables below the limit up to 6% slower and was dropped.
+
+Each block repeats one request, so branch prediction and caches are warmer than in an application. All hosts are shared runners. The route pattern of a [structured dispatch log](DESIGN.md#structured-dispatch-logging) is still found by a scan.
+
 ## Worked example: reading latency and throughput together
 
 The numbers below are illustrative, not measured Fang results. They describe the ordinary unpaced routine workload, not the [fixed-rate matrix](#fixed-rate-matrix), whose scheduled start times and reconnect policy differ. Each case uses the same plaintext response, 16 sequential clients, and 4,096 successful measured requests. Only the connection mode or the illustrated connection delay changes.

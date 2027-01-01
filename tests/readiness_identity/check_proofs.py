@@ -425,6 +425,8 @@ NATIVE_NAMES = (
     "fang::routing::completion_policy_follows_the_winning_route_even_on_refusal",
     "fang::routing::completion_route_without_fixed_capability_never_runs_producer",
     "fang::routing::each_optional_policy_alone_reaches_an_ordinary_response",
+    "fang::routing::index::tests::generated_tables_answer_like_the_scan",
+    "fang::routing::index::tests::small_and_deeply_ambiguous_tables_have_no_index",
     "fang::routing::pattern_grammar_and_conflicts",
     "fang::server::a_completion_route_that_never_fits_stops_startup",
     "fang::server::accept_reports_invalid_descriptor_after_poll_hint",
@@ -1058,7 +1060,8 @@ FANG_SOURCE_PATHS = ("src/lib.rt", "src/pool.rt", "src/readiness.rt", str(BOUNDS
                      "src/protocol/multipart/stream.rt", "src/protocol/multipart/stream_tests.rt",
                      "src/protocol/ranges.rt", "src/stream.rt", "src/stream_tests.rt",
                      "src/sse.rt", "src/sse/tests.rt",
-                     "src/routing.rt", "src/cors.rt", "src/server.rt",
+                     "src/routing.rt", "src/routing/index.rt", "src/routing/index/tests.rt",
+                     "src/cors.rt", "src/server.rt",
                      "src/html.rt", "src/html/escaping.rt", "src/mime.rt", "src/mime/lookup.rt",
                      "src/protocol/whitespace.rt", "src/trusted_proxies.rt", "src/trusted_proxies/policy.rt")
 
