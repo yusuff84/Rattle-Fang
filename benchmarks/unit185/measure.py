@@ -18,7 +18,7 @@ SERVER_CPUS, CLIENT_CPUS = "0,1", {2, 3}
 # Payload, bytes of one unit on the wire, units of a CPU sample.
 KINDS = {"event": (32, 4 + 6 + 32 + 2 + 2, 20000), "k1": (1024, 5 + 1024 + 2, 20000), "k64": (65536, 7 + 65536 + 2, 2000)}
 MODES = {"default": None, "quick": 1, "delayed": 0}
-GAPS = {5000: 200, 50000: 60}
+GAPS = {5000: 100, 50000: 30}
 
 
 class Server:
