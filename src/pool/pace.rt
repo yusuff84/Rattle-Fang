@@ -158,6 +158,14 @@ fn count_system_cpus() -> Option<usize> {
     count_listed(list.as_str())
 }
 
+/// Diagnosis: the limits of this run.
+fn read_limits() -> Option<(u64, u64, usize)> {
+    let text = fs::read_to_string("/tmp/fang-pace").ok()?;
+    let (full, rest) = text.as_str().trim_ascii().split_once(' ')?;
+    let (spare, many) = rest.split_once(' ')?;
+    Some((full.parse::<u64>().ok()?, spare.parse::<u64>().ok()?, many.parse::<usize>().ok()?))
+}
+
 /// Count the CPUs in a list such as `0-3,5`.
 fn count_listed(list: &str) -> Option<usize> {
     let mut count = 0usize;
@@ -201,6 +209,11 @@ pub(super) struct Pace {
     busy: u64,
     /// How many of them may wait for reports while they call on demand. The others rest.
     regulars: usize,
+    /// Diagnosis: counts by the number of these workers and by how busy they were, in steps of 5%, on demand and in advance.
+    seen: [u32; 288],
+    full: u64,
+    spare: u64,
+    many: usize,
     /// When the next count is due.
     next_count: u64,
     /// When calls on demand begin or have begun. While few reports come during a step, they never do.
@@ -221,14 +234,27 @@ pub(super) struct Pace {
     active: usize,
 }
 
+impl Drop for Pace {
+    fn drop(&mut self) {
+        println!("limits {} {} {}", self.full, self.spare, self.many);
+        let mut index = 0;
+        while index < 288 {
+            if self.seen[index] != 0 { println!("busy {} {} {} {}", index / 144, index / 48 % 3 + 1, index % 48 * 5, self.seen[index]); }
+            index += 1;
+        }
+    }
+}
+
 impl Pace {
     /// None if the workers always call in advance. A single worker has nobody to call.
     pub(super) fn new(cpus: usize, workers: usize) -> Option<Self> {
         if cpus > MAX_CPUS || workers < 2 { return None; }
         let system_cpus = count_system_cpus().unwrap_or(cpus);
+        let limits = read_limits().unwrap_or((FULL_PERCENT, SPARE_PERCENT / 2, MANY_WAITING));
         Some(Self {
             cpus, work_nanos: work_nanos(system_cpus), saves_breaks_until: 0, saving: 0, ready: Ready::new(),
-            overlaps: 0, busy: 0, regulars: 1, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
+            overlaps: 0, busy: 0, regulars: 1, seen: [0; 288],
+            full: limits.0, spare: limits.1, many: limits.2, next_count: 1, on_demand_from: u64::MAX, in_advance_until: 0,
             advance: 0, surprised: 0, taken: 0, is_wanted: false, patrol: Patrol::Nobody, round: 0, active: 0,
         })
     }
@@ -256,7 +282,7 @@ impl Pace {
         if has_no_rest || watchers == 0 && !is_on_demand { self.overlaps = self.overlaps.saturating_add(1); }
         if resting == 0 { return Need::Nothing; }
         if !is_on_demand { return in_advance(watchers); }
-        if watchers == 0 && self.active < self.cpus && self.ready.count() >= MANY_WAITING { return Need::Watcher; }
+        if watchers == 0 && self.active < self.cpus && self.ready.count() >= self.many { return Need::Watcher; }
         if self.patrol != Patrol::Nobody { return Need::Nothing; }
         self.patrol = Patrol::Called;
         Need::Patrol
@@ -298,9 +324,11 @@ impl Pace {
     /// Choose how many workers may wait for reports from now on. The last count was so long ago.
     fn share_work(&mut self, time: u64) {
         let (busy, workers) = (mem::take(&mut self.busy), self.regulars as u64);
+        let kind = if self.on_demand_from != u64::MAX && self.next_count >= self.on_demand_from { 0 } else { 144 };
+        self.seen[kind + 48 * (self.regulars - 1) + (busy.saturating_mul(20) / time.max(1)).min(47) as usize] += 1;
         let share = |percent: u64, workers: u64| (time / 100 * percent).saturating_mul(workers);
-        if busy > share(FULL_PERCENT, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
-        else if busy < share(SPARE_PERCENT, workers - 1) { self.regulars -= 1; }
+        if busy > share(self.full, workers) { self.regulars = (self.regulars + 1).min(self.cpus); }
+        else if workers > 1 && busy < share(self.spare, workers) { self.regulars -= 1; }
     }
 
     /// Count a worker that needs a CPU, once in each round.
