@@ -1,0 +1,39 @@
+name: Compare request heads on AMD
+# The binaries of run 53052850787, without a new build. A job on another processor ends at once.
+on:
+  push:
+    branches: [measure/187-head]
+    paths: ['.github/workflows/amd-187.yml']
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: amd-187
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        attempt: [0, 1, 2, 3]
+    steps:
+      - id: processor
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          if grep -q AuthenticAMD /proc/cpuinfo; then echo amd=yes >> "$GITHUB_OUTPUT"; fi
+      - if: steps.processor.outputs.amd
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - if: steps.processor.outputs.amd
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: {pattern: 'server-*', path: bin, merge-multiple: true, run-id: 53052850787, github-token: '${{ github.token }}'}
+      - if: steps.processor.outputs.amd
+        run: |
+          chmod +x bin/*
+          sha256sum bin/*
+          set -o pipefail
+          python3 bench187/cpu.py bin out 12 base=base same=base stored=stored single=single block=block gin=gin | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: steps.processor.outputs.amd
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with: {name: 'amd-${{ matrix.attempt }}', path: out/cpu.json, retention-days: 90}
