@@ -81,10 +81,10 @@ jobs:
         run: |
           bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
             //:protocol_test //tests:exchange_loopback_test
-      # On at most three CPUs the workers accept connections themselves and call each other on demand.
-      - name: Test protocol and loopback exchanges on one, two and three CPUs
+      # On one or two CPUs the workers accept connections themselves and call each other on demand.
+      - name: Test protocol and loopback exchanges on one and two CPUs
         run: |
-          for cpus in 0 0,1 0-2; do
+          for cpus in 0 0,1; do
             bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=errors \
               --run_under="/usr/bin/taskset -c $cpus" //:protocol_test //tests:exchange_loopback_test
           done
@@ -150,8 +150,8 @@ jobs:
           timeout 20s python3 -I check-app-example.py
           timeout 60s python3 -I check-body-budget.py
           timeout 60s python3 -I check-sigterm.py
-          # On few CPUs the workers accept connections themselves.
-          for cpus in 0 0,1 0-2; do
+          # On one or two CPUs the workers accept connections themselves.
+          for cpus in 0 0,1; do
             timeout 20s taskset -c "$cpus" python3 -I check-app-example.py
             timeout 60s taskset -c "$cpus" python3 -I check-body-budget.py
             timeout 60s taskset -c "$cpus" python3 -I check-sigterm.py

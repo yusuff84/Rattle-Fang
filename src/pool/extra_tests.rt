@@ -1210,7 +1210,7 @@ fn resting_workers_take_over_if_the_others_are_late_or_do_not_come_back() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for cpus in 1..=3 {
+    for cpus in 1..=2 {
         for is_late in [false, true] {
             meeting.reset();
             let mut pool = Pool::new(2, Service::Compiled(&router), &config, &stop, 1).unwrap();
@@ -1236,20 +1236,17 @@ fn a_resting_worker_takes_reports_from_a_late_one() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    // The number of CPUs, and how many workers wait for the next report then, but get no CPU.
-    for (cpus, count) in [(1, 1), (2, 1), (3, 2)] {
+    for cpus in 1..=2 {
         let mut pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
-        pool.call_on_demand(cpus, count + 1);
+        pool.call_on_demand(cpus, 2);
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::always_busy(cpus)));
+        let (mut late, mut worker) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
+        // One waits for the next report, but gets no CPU.
         let now = Instant::now();
-        for _ in 0..count {
-            let mut late = OnDemand::new(pool.epoch);
-            assert!(joins(&pool, &mut late));
-            leave(&pool, &mut late, now);
-            late.finish(Some(now));
-            assert!(joins(&pool, &mut late));
-        }
-        let mut worker = OnDemand::new(pool.epoch);
+        assert!(joins(&pool, &mut late));
+        leave(&pool, &mut late, now);
+        late.finish(Some(now));
+        assert!(joins(&pool, &mut late));
         worker.finish(Some(now));
         let mut clients = Vec::new();
         for _ in 0..3 {
@@ -1266,7 +1263,7 @@ fn a_resting_worker_takes_reports_from_a_late_one() {
             assert_eq!((cpus, resting(&pool), is_on_demand(&pool, now)), (cpus, 0, true));
             worker.finish(Some(now));
         }
-        // The late ones still wait for the next.
+        // The late one still waits for the next.
         assert!(!joins(&pool, &mut worker));
     }
 }
@@ -1276,7 +1273,7 @@ fn a_worker_that_looks_for_reports_now_and_then_can_be_called() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for cpus in 1..=3 {
+    for cpus in 1..=2 {
         let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         beside_resting_workers(&mut pool, cpus, 1, |pool, worker, now| {
             leave(pool, worker, now);
@@ -1299,7 +1296,7 @@ fn a_worker_that_looks_for_reports_now_and_then_can_be_called() {
 fn a_worker_waits_for_reports_if_nobody_could_call_it_while_it_looked_for_them() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    for cpus in 1..=3 {
+    for cpus in 1..=2 {
         let pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::always_busy(cpus)));
         let now = in_an_hour();
@@ -1330,7 +1327,7 @@ fn workers_remember_a_slow_handler_that_a_resting_worker_has_noticed() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for cpus in 1..=3 {
+    for cpus in 1..=2 {
         // The kernel can stop this thread for so long that the other worker takes the first request, but not
         // every time.
         let is_remembered = (0..20).any(|_| {
@@ -1572,7 +1569,7 @@ fn only_several_workers_of_a_server_on_few_cpus_may_call_on_demand() {
         let mut pool = Pool::new(1, Service::Fixed, &config, &stop, 1).unwrap();
         let spare = if workers > cpus { workers - cpus } else { 0 };
         assert_eq!((workers, fit_to_cpus(&mut pool, workers)), (workers, spare));
-        assert_eq!((workers, pool.habits.is_some()), (workers, workers != 1 && cpus <= 3));
+        assert_eq!((workers, pool.habits.is_some()), (workers, workers != 1 && cpus <= 2));
     }
     // With wakeable admission they always call in advance.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1691,7 +1688,7 @@ fn a_busy_server_runs_the_handler_that_another_one_waits_for() {
     let router = router_of(&meeting);
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
-    for cpus in 1..=3 {
+    for cpus in 1..=2 {
         let (mut pool, listener) = sharing(64, Service::Compiled(&router), &config, &stop);
         pool.call_on_demand(cpus, 2);
         let is_over = AtomicBool::new(false);
@@ -2375,7 +2372,7 @@ fn workers_serve_the_requests_that_an_expired_connection_waits_for() {
                     Ok(Vec::new())
                 }))), reuse: false, may_close: false }));
         }
-        beside_resting_workers(&mut pool, 3, 2, |pool, worker, now| {
+        beside_resting_workers(&mut pool, 2, 2, |pool, worker, now| {
             let (mut first, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             leave(pool, worker, now);
