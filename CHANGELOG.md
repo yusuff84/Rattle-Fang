@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Optional packages and tools
+
+- `fang_migrate` 0.1.0: `plan` asks PostgreSQL only for the digests of the recorded entries, not for those of the pending ones. An error while hashing a pending entry can therefore appear first in `apply`, which still hashes the whole manifest before its first write. See [the tool README](tools/fang-migrate/README.md#run-on-a-disposable-test-database) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
+
 ## 0.3.0
 
 Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
