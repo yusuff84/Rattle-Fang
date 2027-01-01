@@ -1,4 +1,4 @@
-name: Test the final version of both steps
+name: Test the repaired final version of both steps
 on:
   push:
     branches: [chore/425-sweep]
@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 8f23ff4226c096c5243e93a0d697c0a7b8f83e92
+          ref: d597dc372ae7e07c43d9f39f7cbc96a252c065fb
           persist-credentials: false
       - run: git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
@@ -49,7 +49,7 @@ jobs:
           options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --nocache_test_results)
           failed=0
           for cpus in ${{ matrix.sets }}; do
-            for repetition in 1 2; do
+            for repetition in 1 2 3 4 5; do
               status=0
               bazel test "${options[@]}" --run_under="/usr/bin/taskset -c $cpus" //:protocol_test //tests:exchange_loopback_test > "$RUNNER_TEMP/log" 2>&1 || status=$?
               echo "== $cpus -> status $status, $(grep -c '^ok ' "$RUNNER_TEMP/log") tests passed"
@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
-          ref: 8f23ff4226c096c5243e93a0d697c0a7b8f83e92
+          ref: d597dc372ae7e07c43d9f39f7cbc96a252c065fb
           path: measured
           persist-credentials: false
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
@@ -132,20 +132,24 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { number: 1, controls: 'none never-rests counts-twice one-in-advance' }
-          - { number: 2, controls: 'never-helps keeps-the-sum counts-nothing' }
-          - { number: 3, controls: 'helps-early calls-with-three-cpus counts-the-start' }
-          - { number: 4, controls: 'helps-on-one-cpu accepts-with-three-cpus counts-one-moment' }
-          - { number: 5, controls: 'helps-from-the-lower-limit late-count always-one' }
-          - { number: 6, controls: 'helps-to-the-upper-limit no-count all-cpus' }
+          - { number: 1, controls: 'none returns-the-rest busy-ends-advance watched' }
+          - { number: 2, controls: 'ends-without-a-call returns-the-whole advance-only in-advance' }
+          - { number: 3, controls: 'deferred-unmeasured returns-nothing-noticed always-counts any-time' }
+          - { number: 4, controls: 'late-count-needs-few any-surprise counts-longer never-soon' }
+          - { number: 5, controls: 'late-count-rounds-up own-surprise keeps-count always-soon' }
+          - { number: 6, controls: 'late-count-needs-many part-of-noticed never-counted soon-too-long' }
+          - { number: 7, controls: 'late-count-ends-all unsurprised late-count unknown-report' }
+          - { number: 8, controls: 'earlier-report one-more no-count late-unnoticed' }
+          - { number: 9, controls: 'first-report never-ends whole-time late-forgotten' }
+          - { number: 10, controls: 'no-report busy-again since-report' }
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           fetch-depth: 0
           persist-credentials: false
       - run: |
-          cp .github/side/control245.py "$RUNNER_TEMP/control.py"
-          git checkout --detach 8f23ff4226c096c5243e93a0d697c0a7b8f83e92
+          cp .github/side/control246.py "$RUNNER_TEMP/control.py"
+          git checkout --detach d597dc372ae7e07c43d9f39f7cbc96a252c065fb
           git log -1 --format='%H %s'
       - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
         with:
@@ -177,7 +181,7 @@ jobs:
             git diff -- src
             if [ "$control" != none ] && git diff --quiet -- src; then echo "$control changed nothing"; failed=1; continue; fi
             set +e
-            bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --run_under="/usr/bin/taskset -c $(python3 -I "$RUNNER_TEMP/control.py" cpus "$control")" //:protocol_test > "$RUNNER_TEMP/log" 2>&1
+            bazel test --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all //:protocol_test > "$RUNNER_TEMP/log" 2>&1
             status=$?
             set -e
             grep -E 'FAILED|panicked|test result|goals that|^error' "$RUNNER_TEMP/log" | head -40 || true
