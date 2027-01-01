@@ -1,0 +1,160 @@
+#![dialect(Rust)]
+
+//! Counts and times one fang_sqlx_postgres apply at its transport.
+//! usage: sqlx DATABASE FILES SPANS FILE_BYTES PENDING REPEATS
+use fang_postgres::{AuthResponse, Authenticator, Connection, Field, Parameter, Session, Transport};
+use fang_sqlx_postgres::{apply, DdlCommand, LedgerStart, ReviewedMigration, Scope, TrustedPlan};
+use fang_sqlx_profile::{Digest384, Span};
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
+use std::time::{Duration, Instant};
+
+const PORT: u16 = 15432;
+const WAIT: Duration = Duration::from_secs(20);
+const LEDGER: &str = "CREATE TABLE public._sqlx_migrations(version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL)";
+const TABLES: [DdlCommand; 64] = [DdlCommand::CreateTable; 64];
+
+struct Call { kind: usize, sent: usize, start: Instant, end: Instant }
+
+// 0 other, 1 digest, 2 lock, 3 ledger, 4 unlock
+fn kind(sql: &[u8]) -> usize {
+    if sql.starts_with(b"SELECT pg_catalog.sha384(") { 1 }
+    else if sql.starts_with(b"SELECT pg_catalog.pg_try_advisory") { 2 }
+    else if sql.starts_with(b"SELECT version, description") { 3 }
+    else if sql.starts_with(b"SELECT pg_catalog.pg_advisory_unlock") { 4 }
+    else { 0 }
+}
+
+struct Probe { stream: TcpStream, calls: Arc<Mutex<Vec<Call>>>, reading: bool }
+
+impl Transport for Probe {
+    fn read_with_timeout(&mut self, buffer: &mut [u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(timeout))?;
+        let count = self.stream.read(buffer)?;
+        self.reading = true;
+        if let Some(call) = self.calls.lock().unwrap().last_mut() { call.end = Instant::now(); }
+        Ok(count)
+    }
+    fn write_with_timeout(&mut self, bytes: &[u8], timeout: Duration) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(timeout))?;
+        let now = Instant::now();
+        let count = self.stream.write(bytes)?;
+        let mut calls = self.calls.lock().unwrap();
+        if self.reading {
+            // A request starts with an unnamed Parse: header, empty name, SQL.
+            calls.push(Call { kind: kind(&bytes[6..]), sent: count, start: now, end: now });
+            self.reading = false;
+        } else if let Some(call) = calls.last_mut() { call.sent += count; }
+        Ok(count)
+    }
+}
+
+struct Trust;
+impl Authenticator for Trust {
+    fn respond(&mut self, _: &[u8]) -> Result<AuthResponse, fang_postgres::Error> { Ok(AuthResponse::Complete) }
+}
+
+/// Nanoseconds on a CPU. The pause lets the kernel account the current slice.
+fn cpu(pid: &str) -> u64 {
+    std::thread::sleep(Duration::from_millis(1));
+    let text = std::fs::read(format!("/proc/{}/schedstat", pid).as_str()).unwrap();
+    let text = std::str::from_utf8(&text).unwrap();
+    text.split(' ').next().unwrap().parse::<u64>().unwrap()
+}
+
+/// One comment line that fills the span, then one CREATE TABLE.
+fn statement(file: usize, span: usize, size: usize) -> String {
+    let sql = format!("\nCREATE TABLE f{}_s{}(id int);\n", file, span);
+    let mut text = String::from("--");
+    while text.len() + sql.len() < size { text.push('x'); }
+    text.push_str(&sql);
+    text
+}
+
+/// The expected digests come from a separate session of the same server.
+fn digest(db: &mut Connection, bytes: &[u8]) -> Digest384 {
+    let rows = db.query("SELECT pg_catalog.sha384($1::pg_catalog.bytea)", &[Parameter::Bytes(bytes)]).unwrap().rows;
+    match rows[0].as_slice() { [Field::Bytes(v)] => Digest384::try_from_bytes(v).unwrap(), _ => panic!("digest") }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let database = args[1].as_str();
+    let mut numbers = Vec::new();
+    for arg in &args[2..] { numbers.push(arg.parse::<usize>().unwrap()); }
+    let (files, spans, size, pending, repeats) = (numbers[0], numbers[1], numbers[2], numbers[3], numbers[4]);
+    let mut admin = Connection::connect_loopback_trust(PORT, "fang", database, WAIT).unwrap();
+
+    let mut sources: Vec<&'static [u8]> = Vec::new();
+    let mut digests = Vec::new();
+    let mut ranges = Vec::new();
+    for file in 1..=files {
+        let mut text = String::new();
+        let mut parts = Vec::new();
+        for span in 1..=spans {
+            let start = text.len();
+            text.push_str(&statement(file, span, size / spans));
+            parts.push(Span { start, end: text.len(), digest: digest(&mut admin, &text.as_bytes()[start..]) });
+        }
+        digests.push(digest(&mut admin, text.as_bytes()));
+        sources.push(text.leak().as_bytes());
+        ranges.push(parts);
+    }
+    let commands: &'static [DdlCommand] = &TABLES;
+    let mut migrations = Vec::new();
+    for n in 0..files {
+        migrations.push(ReviewedMigration { version: n as i64 + 1, description: "probe file", source: sources[n],
+            digest: digests[n], spans: &ranges[n], commands: &commands[..spans] });
+    }
+    let scope = Scope::from_trusted_identity(database, "fang").unwrap();
+    let checks = ["SELECT true AS admitted"];
+    let address: SocketAddr = "127.0.0.1:15432".parse().unwrap();
+
+    // The first round is not reported.
+    for round in 0..repeats + 1 {
+        if round == 0 || pending > 0 {
+            admin.query("DROP SCHEMA public CASCADE", &[]).unwrap();
+            admin.query("CREATE SCHEMA public", &[]).unwrap();
+            admin.query(LEDGER, &[]).unwrap();
+            for entry in &migrations[..files - pending] {
+                admin.query("INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES ($1,$2,true,$3,1)",
+                    &[Parameter::I64(entry.version), Parameter::Text(entry.description), Parameter::Bytes(entry.digest.as_bytes())]).unwrap();
+            }
+        }
+        let stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
+        stream.set_nodelay(true).unwrap();
+        // Keeps the backend alive after apply drops its session, for its CPU time.
+        let alive = stream.try_clone().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut db = Session::authenticate(Probe { stream, calls: calls.clone(), reading: false }, "fang", database,
+            &mut Trust, WAIT, WAIT).unwrap();
+        let rows = db.query("SELECT pg_catalog.pg_backend_pid()", &[]).unwrap().rows;
+        let pid = match rows[0].as_slice() { [Field::I32(pid)] => pid.to_string(), _ => panic!("pid") };
+        calls.lock().unwrap().clear();
+        let cancelled = AtomicBool::new(false);
+        let start = Instant::now();
+        let plan = TrustedPlan::from_reviewed_sources(&migrations, files - pending, files, LedgerStart::Existing, &checks).unwrap();
+        let planned = start.elapsed().as_nanos();
+        let (client, server) = (cpu("self"), cpu(&pid));
+        let start = Instant::now();
+        let report = apply(db, &scope, &plan, Duration::from_secs(60), &cancelled);
+        let elapsed = start.elapsed().as_nanos();
+        let (client, server) = (cpu("self") - client, cpu(&pid) - server);
+        drop(alive);
+        assert_eq!(report.unwrap().confirmed_prefix, files);
+        if round == 0 { continue; }
+        let calls = calls.lock().unwrap();
+        let (mut digests, mut ledgers, mut bytes, mut digest, mut held) = (0, 0, 0, 0, 0);
+        let mut locked = None;
+        for call in calls.iter() {
+            if call.kind == 1 { digests += 1; bytes += call.sent; digest += (call.end - call.start).as_nanos(); }
+            if call.kind == 2 { locked = Some(call.end); }
+            if call.kind == 3 { ledgers += 1; }
+            if call.kind == 4 { if let Some(since) = locked { held = (call.end - since).as_nanos(); } }
+        }
+        println!("{} {} {} {} {} {} {} {} {} {}", calls.len(), digests, ledgers, bytes, elapsed, client, server,
+            digest, held, planned);
+    }
+    admin.close().unwrap();
+}
