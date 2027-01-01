@@ -5,7 +5,8 @@
 BEGIN { printf("tracing\n"); }
 
 // The handshake is complete and the connection waits for accept().
-kprobe:inet_csk_reqsk_queue_add { @queued[arg2] = nsecs; }
+// inet_csk_reqsk_queue_add itself can be inlined into this caller.
+kprobe:inet_csk_complete_hashdance { @queued[arg1] = nsecs; }
 
 kretprobe:inet_csk_accept /@queued[retval]/ { @accepted[retval] = nsecs; }
 
