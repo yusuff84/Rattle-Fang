@@ -1,5 +1,5 @@
 """Which limits suit the workers that wait for reports, and does it help if the only one that waits takes all reports with one call?
-Server and client on different cores, two CPUs each, up to 64 requests per connection. Arguments: those of repeat827.py."""
+Server and client on different cores, one or two CPUs for the server, up to 64 requests per connection. Arguments: those of repeat827.py."""
 import sys
 from pathlib import Path
 
@@ -14,12 +14,14 @@ LIMITS = {
     "crew": (85, 35, 4, 0, 8, 10_000),
     "net": (85, 35, 4, 1, 8, 10_000),
     "netonly": (85, 35, 4, 1, NEVER, 10_000),
-    "latenet": (100, 45, 4, 1, 8, 10_000),
-    "altnet": (100, 60, 4, 1, 8, 2_000),
-    "one": (1_000, 0, 4, 0, 8, 10_000),
-    "onenet": (1_000, 0, 4, 1, 8, 10_000),
-    "onenet2": (1_000, 0, 2, 1, 8, 10_000),
+    "onenet": (1_000, 0, 4, 1, NEVER, 10_000),
+    "onenet2": (1_000, 0, 2, 1, NEVER, 10_000),
+    "onenet1": (1_000, 0, 1, 1, NEVER, 10_000),
+    "late": (100, 45, 2, 1, NEVER, 10_000),
+    "alt": (100, 60, 2, 1, NEVER, 10_000),
 }
+# A single CPU never has a second worker that goes on, and nobody calls a helper there.
+NAMES = {"two": tuple(LIMITS), "one": ("crew", "net", "netonly")}
 SHARES = {50: 6, 65: 8, 80: 10}
 plain_take = repeat.take
 
@@ -35,10 +37,12 @@ def cells(part):
 
 
 def servers(part, cell):
-    return list(repeat.CALIBRATED) if cell.group == "capacity" else ["release", "release-copy", *LIMITS]
+    # Their number has to be even.
+    return ["release", "axum" if cell.group == "capacity" else "release-copy", *NAMES[part], *(["crew-copy"] if part == "one" else [])]
 
 
-repeat.SERVERS, repeat.cells, repeat.servers, repeat.take = {"two": ("release", *LIMITS, "axum")}, cells, servers, take
+repeat.SERVERS = {part: ("release", *names, "axum") for part, names in NAMES.items()}
+repeat.cells, repeat.servers, repeat.take = cells, servers, take
 repeat.CALIBRATIONS, repeat.REPETITIONS = 3, SHARES
 if __name__ == "__main__":
     sys.exit(repeat.main())
