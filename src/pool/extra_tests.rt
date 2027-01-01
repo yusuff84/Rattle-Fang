@@ -2372,7 +2372,7 @@ fn workers_serve_the_requests_that_an_expired_connection_waits_for() {
                     Ok(Vec::new())
                 }))), reuse: false, may_close: false }));
         }
-        beside_resting_workers(&mut pool, 3, 2, |pool, worker, now| {
+        beside_resting_workers(&mut pool, 2, 2, |pool, worker, now| {
             let (mut first, stream) = requested(&listener);
             pool.admit(stream, None, Instant::now());
             leave(pool, worker, now);
