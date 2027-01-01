@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Fixed
+
+- The drivers for a caller-owned HTTP/1 transport, such as `serve_buffered_http1_repeated`, now return the error of a failed transport read unchanged when it occurs inside a request. Before, it became `InvalidData` or `Interrupted`. A transport that ends inside a request now gives `UnexpectedEof`, and a used-up read budget gives `TimedOut`. Responses, connection reuse and native listeners are unchanged. See [HTTPS evaluation](docs/HTTPS_EVALUATION.md) and [#574](https://github.com/hvckfy/Rattle-Fang/issues/574).
+
 ## 0.3.0
 
 Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
