@@ -1,0 +1,81 @@
+name: Measure stream units
+on:
+  push:
+    branches: [measure/185-stream]
+    paths: ['benchmarks/unit185/**', '.github/workflows/measure-185.yml']
+permissions:
+  contents: read
+concurrency:
+  group: measure-185
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      servers: ${{ steps.list.outputs.servers }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - id: list
+        run: echo "servers=$(jq -Rcn '[inputs | select(length > 0) | split(" ") | {name: .[0], revision: .[1]}]' benchmarks/unit185/revisions)" >> "$GITHUB_OUTPUT"
+  server:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        server: ${{ fromJSON(needs.plan.outputs.servers) }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false, fetch-depth: 0}
+      - run: |
+          git worktree add --detach "$RUNNER_TEMP/fang" "${{ matrix.server.revision }}"
+          test "$(git -C "$RUNNER_TEMP/fang" rev-parse HEAD)" = "${{ matrix.server.revision }}"
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the proof-enabled O3 server
+        working-directory: benchmarks
+        run: |
+          options=("--override_module=rattle=$RATTLE_WORKSPACE" "--override_module=fang=$RUNNER_TEMP/fang")
+          bazel --batch mod show_repo "${options[@]}" @fang | grep -F "$RUNNER_TEMP/fang"
+          bazel --batch build "${options[@]}" --sandbox_default_allow_network=false //unit185:unit_server
+          install -m 755 bazel-bin/unit185/unit_server "$RUNNER_TEMP/${{ matrix.server.name }}"
+          sha256sum "$RUNNER_TEMP/${{ matrix.server.name }}"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: server-${{ matrix.server.name }}
+          path: ${{ runner.temp }}/${{ matrix.server.name }}
+          retention-days: 14
+      - name: Run Fang's own proofs and tests for a variant
+        if: matrix.server.name != 'base'
+        working-directory: ${{ runner.temp }}/fang
+        run: bazel --batch test "--override_module=rattle=$RATTLE_WORKSPACE" --test_output=errors //:protocol_test
+  measure:
+    needs: server
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [0, 1, 2]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with: {pattern: 'server-*', path: bin, merge-multiple: true}
+      - run: |
+          command -v strace || { sudo apt-get update -qq && sudo apt-get install -y -qq strace; }
+          chmod +x bin/*
+          set -o pipefail
+          # The same file twice shows the noise between two arms.
+          python3 -I benchmarks/unit185/measure.py bin out 12 5 base=base same=base $(for a in gather nodelay; do [ -e bin/$a ] && echo $a=$a; done) | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with: {name: 'units-${{ matrix.host }}', path: out, retention-days: 90}

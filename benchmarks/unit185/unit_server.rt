@@ -1,0 +1,86 @@
+#![dialect(Rust)]
+
+use fang::{App, ApplicationError, ConcurrentConfig, Response, Server, ServerConfig, Status, StreamOptions, StreamWriter};
+use std::io::{self, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// `/event?COUNT,GAP_US`, `/k1?..` and `/k64?..` send COUNT units. With a gap, one more unit comes first, after
+/// 300 ms of silence, and each unit starts with the nanoseconds since the start of the producer.
+fn numbers(query: &[u8]) -> (usize, u64) {
+    let mut values = [0u64; 2];
+    let mut index = 0;
+    for byte in query {
+        if *byte == b',' { index = 1; continue; }
+        values[index] = values[index] * 10 + (*byte - b'0') as u64;
+    }
+    (values[0] as usize, values[1])
+}
+
+fn stamp(unit: &mut [u8], start: Instant) {
+    let mut left = start.elapsed().as_nanos() as u64;
+    for place in (0..20).rev() {
+        unit[place] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+}
+
+fn route(app: &mut App, path: &[u8], size: usize, is_event: bool) -> io::Result<()> {
+    let unit = Arc::new(vec![b'x'; size]);
+    app.get(path, move |request, _| {
+        let (count, gap) = numbers(request.raw_query().unwrap_or(b"0"));
+        let unit = unit.clone();
+        let options = StreamOptions { total_timeout: Some(Duration::from_secs(120)), ..StreamOptions::default() };
+        Response::stream_with(Status::Ok, options, move |stream: &mut StreamWriter| {
+            let mut unit = unit.as_slice().to_vec();
+            let start = Instant::now();
+            let mut left = count;
+            if gap != 0 {
+                thread::sleep(Duration::from_millis(300));
+                left += 1;
+            }
+            let mut is_first = true;
+            while left != 0 {
+                if gap != 0 {
+                    if !is_first { thread::sleep(Duration::from_micros(gap)); }
+                    is_first = false;
+                    stamp(&mut unit, start);
+                }
+                if is_event {
+                    stream.send_data(std::str::from_utf8(&unit).map_err(|_| "not text")?)?;
+                } else {
+                    stream.write(&unit)?;
+                }
+                left -= 1;
+            }
+            Ok(())
+        }).map_err(|_| ApplicationError::Internal)
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mut app = App::new();
+    route(&mut app, b"/event", 32, true)?;
+    route(&mut app, b"/k1", 1024, false)?;
+    route(&mut app, b"/k64", 65536, false)?;
+    let router = app.into_router()?;
+    let mut config = ServerConfig::default();
+    config.response_body_limit = 65536;
+    let server = Server::bind_with_keep_alive("127.0.0.1:0", config, 100)?;
+    let port = server.local_addr()?.port();
+    let limits = ConcurrentConfig { workers: 4, queue_capacity: 64, drain_timeout: Duration::ZERO };
+    let stop = AtomicBool::new(false);
+    thread::scope(|scope| -> io::Result<()> {
+        let control = scope.spawn(|| {
+            let result = io::stdin().read(&mut [0u8; 1]);
+            stop.store(true, Ordering::Release);
+            result
+        });
+        println!("READY {}", port);
+        let served = server.run_concurrent(&router, &stop, limits);
+        control.join().unwrap()?;
+        served
+    })
+}
