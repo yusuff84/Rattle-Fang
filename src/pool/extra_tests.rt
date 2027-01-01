@@ -1236,17 +1236,20 @@ fn a_resting_worker_takes_reports_from_a_late_one() {
     let config = ServerConfig::default();
     let stop = AtomicBool::new(false);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    for cpus in 1..=3 {
+    // The number of CPUs, and how many workers wait for the next report then, but get no CPU.
+    for (cpus, count) in [(1, 1), (2, 1), (3, 2)] {
         let mut pool = Pool::new(3, Service::Fixed, &config, &stop, 1).unwrap();
-        pool.call_on_demand(cpus, 2);
+        pool.call_on_demand(cpus, count + 1);
         pool.watch.lock().unwrap().pace = Some(Box::new(pace::always_busy(cpus)));
-        let (mut late, mut worker) = (OnDemand::new(pool.epoch), OnDemand::new(pool.epoch));
-        // One waits for the next report, but gets no CPU.
         let now = Instant::now();
-        assert!(joins(&pool, &mut late));
-        leave(&pool, &mut late, now);
-        late.finish(Some(now));
-        assert!(joins(&pool, &mut late));
+        for _ in 0..count {
+            let mut late = OnDemand::new(pool.epoch);
+            assert!(joins(&pool, &mut late));
+            leave(&pool, &mut late, now);
+            late.finish(Some(now));
+            assert!(joins(&pool, &mut late));
+        }
+        let mut worker = OnDemand::new(pool.epoch);
         worker.finish(Some(now));
         let mut clients = Vec::new();
         for _ in 0..3 {
@@ -1263,7 +1266,7 @@ fn a_resting_worker_takes_reports_from_a_late_one() {
             assert_eq!((cpus, resting(&pool), is_on_demand(&pool, now)), (cpus, 0, true));
             worker.finish(Some(now));
         }
-        // The late one still waits for the next.
+        // The late ones still wait for the next.
         assert!(!joins(&pool, &mut worker));
     }
 }
