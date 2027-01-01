@@ -10,6 +10,8 @@ const CONTROL_LIMIT: usize = 32;
 const TERMINAL_RESERVE: usize = 2;
 
 mod admission;
+use self::admission::Bucket;
+pub(super) use self::admission::ControlBudget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Scope {
@@ -76,74 +78,9 @@ struct Stream {
     dispatched: bool,
 }
 
-/// Refill from a monotonic millisecond clock supplied by the future I/O
-/// owner. Each unit is one thousandth of a token; integer refill is exact.
-struct Bucket {
-    last: u64,
-    tokens: u64,
-    rate: u64,
-    burst: u64,
-}
-
-impl Bucket {
-    fn new(now: u64, rate: u64, burst: u64) -> Self {
-        Self { last: now, tokens: burst * 1000, rate, burst: burst * 1000 }
-    }
-
-    fn take(&mut self, now: u64) -> bool {
-        // Both actual bucket configurations are fixed by Connection::new.
-        // On backwards time or an invalid scalar state, refuse without mutation.
-        let Some(refilled) = admission::refill(self.last, now, self.tokens, self.rate, self.burst)
-            else { return false; };
-        self.last = now;
-        self.tokens = refilled;
-        let Some(remaining) = admission::spend_token(refilled) else { return false; };
-        self.tokens = remaining;
-        true
-    }
-}
-
-/// Logical queue positions only. Payload storage will be owned by the
-/// scheduler; a reserved terminal position cannot be used for ordinary work.
-pub(super) struct ControlBudget {
-    normal: usize,
-    terminal: usize,
-}
-
-impl ControlBudget {
-    pub(super) fn new() -> Self { Self { normal: 0, terminal: 0 } }
-
-    pub(super) fn reserve(&mut self, terminal: bool) -> bool {
-        if terminal {
-            let Some(next) = admission::reserve_position(self.terminal, TERMINAL_RESERVE) else { return false; };
-            self.terminal = next;
-        } else {
-            let Some(next) = admission::reserve_position(self.normal, CONTROL_LIMIT - TERMINAL_RESERVE) else { return false; };
-            self.normal = next;
-        }
-        true
-    }
-
-    /// The caller releases one position only when its queued frame is
-    /// actually sent or discarded. False catches an invalid release.
-    pub(super) fn release(&mut self, terminal: bool) -> bool {
-        if terminal {
-            let Some(next) = admission::release_position(self.terminal) else { return false; };
-            self.terminal = next;
-        } else {
-            let Some(next) = admission::release_position(self.normal) else { return false; };
-            self.normal = next;
-        }
-        true
-    }
-}
-
 pub(super) struct Connection {
     streams: Vec<Stream>,
-    highest: u32,
-    /// Strictly increasing IDs ever presented for new streams, bounded by
-    /// LIFETIME_STREAM_LIMIT; distinguish a skipped ID from a raced closed ID.
-    seen: Vec<u32>,
+    history: admission::History,
     last_dispatched: u32,
     drain: Option<u32>,
     pending: Option<PendingHeaders>,
@@ -163,13 +100,13 @@ pub(super) struct Connection {
 impl Connection {
     pub(super) fn new(now: u64) -> Self {
         Self {
-            streams: Vec::new(), highest: 0, seen: Vec::new(), last_dispatched: 0,
+            streams: Vec::new(), history: admission::History::new(), last_dispatched: 0,
             drain: None, pending: None, send: Outbound::new(),
             receive: Receive::new(), peer_initial: INITIAL_WINDOW as u32,
             peer_frame: MAX_FRAME, peer_header_list: None, peer_table: 4096,
             peer_push: true, peer_settings: false, local_settings_pending: false,
-            controls: Bucket::new(now, 256, 64),
-            stream_events: Bucket::new(now, 64, 32),
+            controls: Bucket::controls(now),
+            stream_events: Bucket::stream_events(now),
         }
     }
 
@@ -177,25 +114,13 @@ impl Connection {
         self.streams.iter().position(|entry| entry.id == id)
     }
 
-    fn was_seen(&self, id: u32) -> bool {
-        let mut left = 0;
-        let mut right = self.seen.len();
-        while left < right {
-            let middle = left + (right - left) / 2;
-            let value = self.seen[middle];
-            if value == id { return true; }
-            if value < id { left = middle + 1; } else { right = middle; }
-        }
-        false
-    }
-
     fn idle(&self, id: u32) -> bool {
-        id == 0 || id % 2 == 0 || id > self.highest
+        admission::idle(self.history.highest(), id)
     }
 
     fn reap(&mut self, id: u32) {
         if let Some(index) = self.index(id) {
-            if self.streams[index].local_end && self.streams[index].remote_end {
+            if admission::finished(&self.streams[index]) {
                 self.remove_index(index);
             }
         }
@@ -259,35 +184,22 @@ impl Connection {
         } else { Ok(()) }
     }
 
-    /// Call only after the complete local SETTINGS frame has been written.
-    /// Selection or a partial write does not create an acknowledgeable frame.
-    /// ACKs are not applications of peer settings.
-    pub(super) fn settings_written(&mut self) -> bool {
-        if self.local_settings_pending { return false; }
-        self.local_settings_pending = true;
-        true
-    }
-
     /// Process SETTINGS in wire order, including duplicates. All frames from
     /// the first prototype server are already capped to 16 KiB, even when
     /// the peer permits larger frames. Error is connection-terminal.
     pub(super) fn settings(&mut self, ack: bool, entries: crate::http2_frame::Settings<'_>) -> Result<(), Error> {
         if ack {
-            if !self.peer_settings || !self.local_settings_pending {
+            if !admission::acknowledge_settings(&mut self.local_settings_pending, self.peer_settings) {
                 return Err(connection(ErrorCode::Protocol));
             }
-            self.local_settings_pending = false;
             return Ok(());
         }
-        for index in 0..entries.len() {
+        let mut sequence = admission::SettingsCursor::new(entries.len());
+        while let Some(index) = sequence.next() {
             let Some((id, value)) = entries.get(index) else { return Err(connection(ErrorCode::Protocol)); };
-            match id {
-                1 => self.peer_table = value,
-                2 => self.peer_push = value != 0,
-                4 => self.initial_window(value)?,
-                5 => self.peer_frame = value as usize,
-                6 => self.peer_header_list = Some(value),
-                _ => (), // MAX_CONCURRENT_STREAMS only bounds server-initiated push here.
+            if let Some(window) = admission::apply_setting(id, value, &mut self.peer_table,
+                &mut self.peer_push, &mut self.peer_frame, &mut self.peer_header_list) {
+                self.initial_window(window)?;
             }
         }
         self.peer_settings = true;
@@ -316,35 +228,21 @@ impl Connection {
     /// unless the connection terminates. The caller must pass global admission
     /// capacity and retain its reservation for an Opened result.
     pub(super) fn begin_headers(&mut self, id: u32, end_stream: bool, admit: bool, now: u64) -> Result<HeaderAdmission, Error> {
-        if self.pending.is_some() || id == 0 || id % 2 == 0 || id as usize > MAX_WINDOW {
+        if !admission::can_begin(&self.pending, id) {
             return Err(connection(ErrorCode::Protocol));
         }
         let disposition = if let Some(index) = self.index(id) {
-            let entry = &self.streams[index];
-            if entry.remote_end { HeaderAdmission::Closed }
-            else if !entry.headers || !end_stream { HeaderAdmission::Invalid }
-            else { HeaderAdmission::Trailers }
-        } else if id <= self.highest {
+            admission::additional_headers(&self.streams[index], end_stream)
+        } else if id <= self.history.highest() {
             // A previously seen closed ID can be an in-flight block after
             // local reset; keep HPACK state and do not send repeated RSTs.
             // A skipped lower ID cannot establish a new stream (RFC 5.1.1).
-            if !self.was_seen(id) { return Err(connection(ErrorCode::Protocol)); }
+            if !self.history.contains(id) { return Err(connection(ErrorCode::Protocol)); }
             HeaderAdmission::Discard
         } else {
             if !self.stream_events.take(now) { return Err(connection(ErrorCode::EnhanceYourCalm)); }
-            let Some(highest) = admission::advance_highest(self.highest, id, self.seen.len(), LIFETIME_STREAM_LIMIT)
-                else { return Err(connection(ErrorCode::EnhanceYourCalm)); };
-            self.highest = highest;
-            self.seen.push(highest);
-            if !admission::can_open(self.drain.is_some(), admit, self.streams.len(), STREAM_LIMIT) {
-                HeaderAdmission::Refused
-            } else {
-                let send = StreamWindow::new(self.peer_initial).ok_or(connection(ErrorCode::FlowControl))?;
-                self.streams.push(Stream { id, send,
-                    receive: Receive::new(), headers: false,
-                    remote_end: false, local_end: false, dispatched: false });
-                HeaderAdmission::Opened
-            }
+            admission::open_fresh(&mut self.history, &mut self.streams, id, self.peer_initial,
+                self.drain.is_some(), admit).map_err(connection)?
         };
         self.pending = Some(PendingHeaders { id, disposition, end_stream });
         Ok(disposition)
@@ -354,31 +252,23 @@ impl Connection {
     /// fields violate message semantics, the caller sets valid=false.
     /// A returned stream error does not rewind the HPACK decoder.
     pub(super) fn finish_headers(&mut self, valid: bool) -> Result<HeaderAdmission, Error> {
-        let Some(pending) = self.pending.take() else { return Err(connection(ErrorCode::Protocol)); };
+        let Some(pending) = admission::take_headers(&mut self.pending) else {
+            return Err(connection(ErrorCode::Protocol));
+        };
         match pending.disposition {
-            HeaderAdmission::Opened | HeaderAdmission::Trailers => {
-                let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
-                if !valid {
-                    self.remove(pending.id);
-                    return Err(stream(pending.id, ErrorCode::Protocol));
-                }
-                self.streams[index].headers = true;
-                self.streams[index].remote_end = pending.end_stream;
+            HeaderAdmission::Refused | HeaderAdmission::Discard => return Ok(pending.disposition),
+            _ => (),
+        }
+        let Some(index) = self.index(pending.id) else { return Ok(HeaderAdmission::Discard); };
+        match admission::finish_headers(&mut self.streams[index], pending, valid) {
+            Ok(disposition) => {
                 self.reap(pending.id);
-                Ok(pending.disposition)
+                Ok(disposition)
             }
-            HeaderAdmission::Invalid => {
-                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
-                self.remove(pending.id);
-                Err(stream(pending.id, ErrorCode::Protocol))
+            Err(code) => {
+                self.remove_index(index);
+                Err(stream(pending.id, code))
             }
-            HeaderAdmission::Closed => {
-                if self.index(pending.id).is_none() { return Ok(HeaderAdmission::Discard); }
-                self.remove(pending.id);
-                Err(stream(pending.id, ErrorCode::StreamClosed))
-            },
-            HeaderAdmission::Discard => Ok(HeaderAdmission::Discard),
-            HeaderAdmission::Refused => Ok(HeaderAdmission::Refused),
         }
     }
 
@@ -450,25 +340,16 @@ impl Connection {
     /// no application callback runs. Include it in GOAWAY's high-water mark
     /// before any response frame can be selected.
     pub(super) fn mark_early_processed(&mut self, id: u32) -> bool {
-        if self.drain.is_some() { return false; }
         let Some(index) = self.index(id) else { return false; };
-        let entry = &self.streams[index];
-        if !entry.headers || entry.dispatched || entry.local_end { return false; }
-        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
-        true
+        admission::process_early(&self.streams[index], &mut self.last_dispatched, self.drain.is_some())
     }
 
     /// A complete request is eligible for one application dispatch. Keep
     /// worker reservations separately until callbacks truly finish. Draining
     /// forbids new starts, even if headers had already been accepted.
     pub(super) fn dispatch(&mut self, id: u32) -> bool {
-        if self.drain.is_some() { return false; }
         let Some(index) = self.index(id) else { return false; };
-        let entry = &mut self.streams[index];
-        if !entry.headers || !entry.remote_end || entry.dispatched || entry.local_end { return false; }
-        entry.dispatched = true;
-        self.last_dispatched = admission::processed_high_water(self.last_dispatched, id);
-        true
+        admission::dispatch(&mut self.streams[index], &mut self.last_dispatched, self.drain.is_some())
     }
 
     /// A completion can publish only while its previously dispatched stream
@@ -476,8 +357,7 @@ impl Connection {
     /// exactly-once completion ownership remain scheduler responsibilities.
     pub(super) fn can_publish(&self, id: u32) -> bool {
         if let Some(index) = self.index(id) {
-            let entry = &self.streams[index];
-            entry.dispatched && !entry.local_end
+            admission::can_publish(&self.streams[index])
         } else { false }
     }
 
@@ -526,19 +406,14 @@ impl Connection {
     pub(super) fn finish_local(&mut self, id: u32) -> bool {
         if !self.send.remove(id) { return false; }
         let Some(index) = self.index(id) else { return false; };
-        if self.streams[index].local_end { return false; }
-        self.streams[index].local_end = true;
+        if !admission::finish_local(&mut self.streams[index]) { return false; }
         self.reap(id);
         true
     }
 
     fn remove_index(&mut self, index: usize) {
-        let id = self.streams[index].id;
-        // A started frame survives stream removal and still has to finish.
-        self.send.remove(id);
-        let last = self.streams.len() - 1;
-        self.streams[index] = self.streams[last];
-        self.streams.truncate(last);
+        admission::remove_index(&mut self.streams, &mut self.send, index)
+            .expect("index obtained from active streams");
     }
 
     /// A locally reset/refused stream cannot publish a later callback result.
@@ -562,14 +437,6 @@ impl Connection {
     /// Bound non-DATA control work independently of flow control.
     pub(super) fn control(&mut self, now: u64) -> Result<(), Error> {
         if self.controls.take(now) { Ok(()) } else { Err(connection(ErrorCode::EnhanceYourCalm)) }
-    }
-
-    /// Freeze GOAWAY at the highest stream which may have entered a handler.
-    /// Later headers must still be decoded, and DATA connection-accounted.
-    pub(super) fn begin_drain(&mut self) -> u32 {
-        let last = admission::freeze_cutoff(self.drain, self.last_dispatched);
-        self.drain = Some(last);
-        last
     }
 }
 
@@ -607,6 +474,8 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     assert!(session.settings_written());
     assert!(!session.settings_written());
     assert_eq!(apply_settings(&mut session, &[0,0,0,4,1,0,0,0,0]), Err(connection(ErrorCode::Protocol)));
+    assert!(session.local_settings_pending);
+    assert!(!session.settings_ready());
     let wire = [0,0,30,4,0,0,0,0,0,
         0,1,0,0,0,0,
         0,2,0,0,0,0,
@@ -628,6 +497,26 @@ fn first_settings_and_duplicate_settings_are_applied_in_wire_order() {
     assert!(session.can_start_selected(1));
     assert!(session.selected_started(1));
     assert!(session.finish_selected());
+
+    // Unknown keys cannot interrupt the sequence or restore an older value.
+    apply_settings(&mut session, &[0,0,30,4,0,0,0,0,0,
+        0,1,0,0,0,3, 0,2,0,0,0,1, 0,99,0,0,0,7,
+        0,1,0,0,0,8, 0,6,0,0,0,1]).unwrap();
+    assert_eq!(session.peer_table(), 8);
+    assert!(session.peer_allows_push());
+    assert_eq!(session.peer_header_list(), Some(1));
+
+    // A terminal initial-window error stops the suffix. Do not apply a later
+    // duplicate or roll back an already applied table limit.
+    let mut full = established();
+    full.initial_window(1).unwrap();
+    open(&mut full, 1, true);
+    full.update_send_credit(1, (MAX_WINDOW - 1) as u32).unwrap();
+    assert_eq!(apply_settings(&mut full, &[0,0,18,4,0,0,0,0,0,
+        0,1,0,0,0,9, 0,4,0,0,0,2, 0,1,0,0,0,7]), Err(connection(ErrorCode::FlowControl)));
+    assert_eq!(full.peer_table(), 9);
+    assert_eq!(full.peer_initial, 1);
+    assert!(full.streams[0].send.adjusted(2).is_none());
 }
 
 #[test]
@@ -640,6 +529,11 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
     assert_eq!(session.active(), STREAM_LIMIT);
     session.reset(1, 0).unwrap();
     assert_eq!(session.active(), STREAM_LIMIT - 1);
+    // Releasing a slot must not turn a refused ID into a fresh stream.
+    assert_eq!(session.begin_headers(33, true, true, 0).unwrap(), HeaderAdmission::Discard);
+    assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+    assert!(!session.dispatch(33));
+    assert_eq!(session.active(), STREAM_LIMIT - 1);
     assert_eq!(session.begin_headers(35, true, false, 0).unwrap(), HeaderAdmission::Refused);
     assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Refused);
     open(&mut session, 37, true);
@@ -648,6 +542,50 @@ fn streams_and_global_admission_are_bounded_and_monotonic() {
     assert_eq!(session.finish_headers(true).unwrap(), HeaderAdmission::Discard);
     assert_eq!(session.begin_headers(2, true, true, 0), Err(connection(ErrorCode::Protocol)));
     assert_eq!(session.reset(39, 0), Err(connection(ErrorCode::Protocol)));
+
+    // Every swap position, including removal of the last entry.
+    for slot in 0..STREAM_LIMIT {
+        let mut live = established();
+        for n in 0..STREAM_LIMIT {
+            let id = (n as u32) * 2 + 1;
+            open(&mut live, id, true);
+            assert!(live.dispatch(id));
+        }
+        let removed = (slot as u32) * 2 + 1;
+        live.reset(removed, 0).unwrap();
+        assert_eq!(live.active(), STREAM_LIMIT - 1);
+        for n in 0..STREAM_LIMIT {
+            let id = (n as u32) * 2 + 1;
+            assert!(live.history.contains(id));
+            assert_eq!(live.has_stream(id), id != removed);
+            assert_eq!(live.can_publish(id), id != removed);
+            assert!(!live.dispatch(id));
+        }
+        // After the swap, a closed ID remains closed and a refused ID
+        // occupies history only. A fresh admission must append to the
+        // shortened vector without modifying the moved entry.
+        assert_eq!(live.begin_headers(removed, true, true, 0).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(live.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(live.begin_headers(35, true, false, 0).unwrap(), HeaderAdmission::Refused);
+        assert_eq!(live.finish_headers(true).unwrap(), HeaderAdmission::Refused);
+        assert_eq!(live.begin_headers(37, true, true, 0).unwrap(), HeaderAdmission::Opened);
+        assert_eq!(live.active(), STREAM_LIMIT);
+        let fresh = &live.streams[STREAM_LIMIT - 1];
+        assert_eq!(fresh.id, 37);
+        assert!(!fresh.headers && !fresh.dispatched && !fresh.local_end && !fresh.remote_end);
+        assert_eq!(live.history.ids().len(), STREAM_LIMIT + 2);
+        assert_eq!(live.history.highest(), 37);
+        assert!(!live.history.contains(33));
+        assert!(live.history.contains(removed) && live.history.contains(35));
+        assert!(!live.has_stream(removed) && !live.has_stream(35));
+        for i in 0..live.active() {
+            assert!(live.history.contains(live.streams[i].id));
+            for j in 0..i { assert_ne!(live.streams[i].id, live.streams[j].id); }
+        }
+        live.finish_headers(true).unwrap();
+        assert_eq!(live.begin_drain(), 31);
+        assert!(!live.dispatch(37));
+    }
 }
 
 #[test]
@@ -655,6 +593,9 @@ fn headers_trailers_and_dispatch_lifecycle() {
     let mut session = established();
     assert_eq!(session.begin_headers(1, false, true, 0).unwrap(), HeaderAdmission::Opened);
     assert!(!session.dispatch(1));
+    assert_eq!(session.begin_headers(3, true, true, 0), Err(connection(ErrorCode::Protocol)));
+    assert_eq!(session.active(), 1);
+    assert!(!session.has_stream(3));
     session.finish_headers(true).unwrap();
     assert!(!session.dispatch(1));
     session.receive_data(1, 4, false).unwrap();
@@ -676,6 +617,19 @@ fn headers_trailers_and_dispatch_lifecycle() {
     assert_eq!(session.begin_headers(5, true, true, 0).unwrap(), HeaderAdmission::Opened);
     assert_eq!(session.finish_headers(false), Err(stream(5, ErrorCode::Protocol)));
     assert_eq!(session.active(), 0);
+
+    // A terminal early response leaves the inbound half open until END_STREAM.
+    open(&mut session, 7, false);
+    assert!(session.mark_early_processed(7));
+    assert!(session.finish_local(7));
+    assert!(session.has_stream(7));
+    assert!(!session.finish_local(7));
+    assert!(!session.can_publish(7));
+    assert!(!session.dispatch(7));
+    assert_eq!(session.begin_headers(7, true, true, 0), Ok(HeaderAdmission::Trailers));
+    assert_eq!(session.finish_headers(true), Ok(HeaderAdmission::Trailers));
+    assert_eq!(session.active(), 0);
+    assert_eq!(session.finish_headers(true), Err(connection(ErrorCode::Protocol)));
 }
 
 #[test]
@@ -804,6 +758,30 @@ fn goaway_freezes_last_processed_and_refuses_new_work() {
     assert!(session.credit_connection(5));
     assert!(session.finish_local(1));
     assert_eq!(session.begin_drain(), 1);
+
+    // A block already in progress must finish decoding after a zero cutoff.
+    let mut pending = established();
+    assert_eq!(pending.begin_headers(1, true, true, 0), Ok(HeaderAdmission::Opened));
+    assert_eq!(pending.begin_drain(), 0);
+    assert_eq!(pending.finish_headers(true), Ok(HeaderAdmission::Opened));
+    assert!(!pending.dispatch(1));
+    assert!(!pending.mark_early_processed(1));
+    assert_eq!(pending.begin_drain(), 0);
+
+    // A higher early response contributes to the cutoff without a dispatch.
+    let mut early = established();
+    open(&mut early, 1, true);
+    open(&mut early, 5, false);
+    assert!(early.mark_early_processed(5));
+    assert!(!early.can_publish(5));
+    assert!(early.dispatch(1));
+    assert!(!early.mark_early_processed(1));
+    assert!(!early.dispatch(1));
+    early.reset(1, 0).unwrap();
+    early.reset(1, 0).unwrap();
+    assert!(!early.can_publish(1));
+    assert!(!early.dispatch(1));
+    assert_eq!(early.begin_drain(), 5);
 }
 
 #[test]
@@ -841,7 +819,7 @@ fn scalar_admission_and_control_boundaries_keep_existing_owner_decisions() {
 #[test]
 fn scalar_bucket_clamps_refill_and_preserves_partial_token_and_backward_clock() {
     for (rate, burst) in [(256u64, 64u64), (64, 32)] {
-        let mut bucket = Bucket::new(0, rate, burst);
+        let mut bucket = if rate == 256 { Bucket::controls(0) } else { Bucket::stream_events(0) };
         for _ in 0..burst { assert!(bucket.take(0)); }
         assert!(!bucket.take(1));
         assert_eq!(bucket.last, 1);
@@ -894,6 +872,16 @@ fn control_and_stream_rate_buckets_bound_abuse() {
         session.finish_headers(true).unwrap();
     }
     assert_eq!(session.begin_headers(2049, true, false, 17000), Err(connection(ErrorCode::EnhanceYourCalm)));
+    assert_eq!(session.history.ids().len(), LIFETIME_STREAM_LIMIT);
+    assert_eq!(session.history.highest(), 2047);
+    assert_eq!(session.active(), 0);
+    for index in 0..LIFETIME_STREAM_LIMIT {
+        let id = (index as u32) * 2 + 1;
+        assert_eq!(session.history.ids()[index], id);
+        assert!(session.history.contains(id));
+        assert!(!session.history.contains(id - 1));
+    }
+    assert!(!session.history.contains(2049));
 }
 
 #[test]
@@ -945,6 +933,22 @@ fn skipped_ids_cannot_open_but_raced_closed_frames_can_be_discarded() {
     assert_eq!(session.receive_data(5, 2, false), Ok(DataAdmission::Discarded));
     assert!(session.credit_connection(2));
     assert!(session.update_send_credit(5, 0).is_ok());
+    // Leave gaps on both sides of a refused ID, then close the largest legal ID.
+    let mut sparse = established();
+    open(&mut sparse, 1, true);
+    sparse.reset(1, 0).unwrap();
+    assert_eq!(sparse.begin_headers(9, true, false, 0).unwrap(), HeaderAdmission::Refused);
+    assert_eq!(sparse.finish_headers(true).unwrap(), HeaderAdmission::Refused);
+    open(&mut sparse, 0x7fff_ffff, true);
+    sparse.reset(0x7fff_ffff, 0).unwrap();
+    for id in [1, 9, 0x7fff_ffff] {
+        assert_eq!(sparse.begin_headers(id, true, true, 0).unwrap(), HeaderAdmission::Discard);
+        assert_eq!(sparse.finish_headers(true).unwrap(), HeaderAdmission::Discard);
+        assert!(!sparse.dispatch(id));
+    }
+    assert_eq!(sparse.active(), 0);
+    assert_eq!(sparse.begin_headers(0x7fff_fffd, true, true, 0), Err(connection(ErrorCode::Protocol)));
+
     // DATA on an active half-closed-remote stream is a stream error rather
     // than a silent discard; connection accounting still consumes its length.
     open(&mut session, 7, true);
