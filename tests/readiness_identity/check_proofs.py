@@ -395,6 +395,7 @@ NATIVE_NAMES = (
     "fang::pool::pace::a_worker_that_saves_breaks_needs_one_after_enough_work",
     "fang::pool::pace::a_worker_that_saves_breaks_works_for_longer_if_the_system_has_more_cpus",
     "fang::pool::pace::a_worker_that_saves_no_breaks_needs_one_every_hundred_microseconds",
+    "fang::pool::pace::as_many_workers_go_on_as_the_load_needs",
     "fang::pool::pace::every_report_that_has_left_the_kernel_is_taken_once_and_in_order",
     "fang::pool::pace::no_order_of_requests_hides_a_slow_one",
     "fang::pool::pace::one_resting_worker_looks_for_reports_while_the_workers_call_on_demand",
