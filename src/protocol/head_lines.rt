@@ -3,6 +3,8 @@
 //! Line discipline of an HTTP/1 request head: where each line ends, which bytes it keeps, and the limits
 //! on the head, on its request line and on the number of its field lines.
 
+use std::simd::cmp::SimdPartialEq;
+use std::simd::u8x16;
 use std::vec::Vec;
 
 /// The most bytes in a head, with every line ending and the empty line that ends it.
@@ -85,6 +87,41 @@ impl Lines {
         Step::Field
     }
 
+    /// How many of the first 16 bytes come before a carriage return and a line feed.
+    #[total]
+    fn block_start(bytes: &[u8]) -> usize
+        requires { 16 ≤ length bytes.now }
+        ensures within { result ≤ 16 }
+        ensures plain { specs.head_lines.plain (take result bytes.now) ≡ true }
+    {
+        let block = u8x16::from_slice(bytes);
+        let carriages = block.simd_eq(u8x16::splat(b'\r'));
+        let feeds = block.simd_eq(u8x16::splat(b'\n'));
+        let ends = carriages | feeds;
+        let Some(at) = ends.first_set() else { return 16 };
+        at
+    }
+
+    /// How many of the first `most` bytes come before a carriage return and a line feed.
+    #[total]
+    fn plain_start(bytes: &[u8], most: usize) -> usize
+        ensures within { result ≤ most }
+        ensures fits { result ≤ length bytes.now }
+        ensures plain { specs.head_lines.plain (take result bytes.now) ≡ true }
+    {
+        let len = bytes.len();
+        let mut count = 0;
+        while len - count >= 16 {
+            let kept = Self::block_start(bytes.split_at(count).1);
+            count += kept;
+            if kept < 16 { return if count < most { count } else { most }; }
+        }
+        while count < len && bytes[count] != b'\r' && bytes[count] != b'\n' {
+            count += 1;
+        }
+        if count < most { count } else { most }
+    }
+
     /// Take the bytes that `bytes` starts with, up to a carriage return, a line feed or a limit, and say how
     /// many. That does exactly what `step` does with them one at a time, and `step` would keep each of them.
     #[total]
@@ -95,10 +132,7 @@ impl Lines {
         let mut most = bytes.len();
         if self.head < most { most = self.head; }
         if !self.started && self.line < most { most = self.line; }
-        let mut count = 0;
-        while count < most && bytes[count] != b'\r' && bytes[count] != b'\n' {
-            count += 1;
-        }
+        let count = Self::plain_start(bytes, most);
         if count == 0 { return 0; }
         if self.blank { line.clear(); }
         line.extend_from_slice(bytes.split_at(count).0);

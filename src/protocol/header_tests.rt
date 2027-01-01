@@ -1,4 +1,7 @@
-use super::{Progress, Request, parse};
+use super::framing::{self, Coding, Field, Fields, Name, Verdict};
+use super::head_lines::{Lines, Step};
+use super::{Expectation, Head, Progress, Request, Version, parse, routed_method, target, token, transfer_coding,
+    trim_ows, valid_host};
 use crate::{BODY_LIMIT, hpack, http2_fields};
 
 fn lookup(request: &Request) {
@@ -41,4 +44,312 @@ fn borrowed_fields_follow_http2_mapping_and_omit_pseudo_fields() {
     assert_eq!(request.unique_header(b"host"), Ok(Some(b"x".as_slice())));
     assert!(!request.has_header(b":authority"));
     lookup(&request);
+}
+
+/// Everything that a request head decides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Decision {
+    More,
+    Complete { http11: bool, method: Vec<u8>, target: Vec<u8>, fields: Vec<(Vec<u8>, Vec<u8>)>, upgrade: bool,
+        chunked: bool, length: usize, expectation: usize },
+    Reject(bool),
+    Unsupported(bool),
+}
+
+fn expectation_number(expectation: Expectation) -> usize {
+    match expectation {
+        Expectation::Disabled => 0,
+        Expectation::Absent => 1,
+        Expectation::Continue => 2,
+        Expectation::Refuse => 3,
+    }
+}
+
+/// How a listener reads heads.
+#[derive(Clone, Copy, Debug)]
+struct Mode { routed: bool, upgrade: bool, expect: bool }
+
+const MODES: [Mode; 4] = [Mode { routed: false, upgrade: false, expect: false },
+    Mode { routed: true, upgrade: false, expect: false }, Mode { routed: true, upgrade: true, expect: false },
+    Mode { routed: true, upgrade: false, expect: true }];
+
+/// The earlier parser, which takes one byte at a time and copies the method, the target and every name and value
+/// into its own vector. It is the reference for `Head`.
+struct Reference {
+    mode: Mode,
+    lines: Lines,
+    line: Vec<u8>,
+    request: Option<(bool, Vec<u8>, Vec<u8>)>,
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    fields: Fields,
+    expectation: Expectation,
+}
+
+impl Reference {
+    fn new(mode: Mode) -> Self {
+        Self { mode, lines: Lines::new(), line: Vec::new(), request: None, headers: Vec::new(), fields: Fields::new(),
+            expectation: if mode.expect { Expectation::Absent } else { Expectation::Disabled } }
+    }
+
+    fn is_head(&self) -> bool { matches!(&self.request, Some((_, method, _)) if method.as_slice() == b"HEAD") }
+
+    fn reject(&mut self) -> Decision {
+        self.lines.stop();
+        Decision::Reject(self.is_head())
+    }
+
+    fn request_line(line: &[u8]) -> Option<(bool, Vec<u8>, Vec<u8>)> {
+        let mut words = line.split(|b| *b == b' ');
+        let method = words.next()?;
+        if !routed_method(method) { return None; }
+        let raw = words.next()?;
+        if !target(raw) { return None; }
+        let word = words.next()?;
+        if words.next().is_some() { return None; }
+        let http11 = if word == b"HTTP/1.1" { true } else if word == b"HTTP/1.0" { false } else { return None };
+        Some((http11, method.to_vec(), raw.to_vec()))
+    }
+
+    fn accept(&mut self, http11: bool) -> bool {
+        let line = self.line.as_slice();
+        let Some(colon) = line.iter().position(|b| *b == b':') else { return false };
+        let name = &line[..colon];
+        let value = &line[colon + 1..];
+        if name.is_empty() || !name.iter().all(|b| token(*b))
+            || !value.iter().all(|b| *b == b'\t' || (*b >= b' ' && *b <= b'~')) {
+            return false;
+        }
+        let field = match framing::classify(name) {
+            Name::Host => Field::Host(valid_host(value)),
+            Name::ContentLength => framing::content_length(trim_ows(value)),
+            Name::TransferEncoding => Field::TransferEncoding(transfer_coding(value)),
+            Name::Upgrade => framing::upgrade(trim_ows(value)),
+            Name::Trailer => Field::Trailer,
+            Name::Expect if self.mode.expect => {
+                let value = trim_ows(value);
+                if matches!(self.expectation, Expectation::Absent) && http11 && value.eq_ignore_ascii_case(b"100-continue") {
+                    self.expectation = Expectation::Continue;
+                    self.headers.push((name.to_vec(), value.to_vec()));
+                } else {
+                    self.expectation = Expectation::Refuse;
+                }
+                return true;
+            }
+            Name::Expect => Field::Expect,
+            Name::Other => Field::Other,
+        };
+        if !self.fields.admit(field, self.mode.routed, http11, self.mode.upgrade) { return false; }
+        self.headers.push((name.to_vec(), trim_ows(value).to_vec()));
+        true
+    }
+
+    fn push(&mut self, byte: u8) -> Decision {
+        match self.lines.step(&mut self.line, byte) {
+            Step::Keep | Step::Hold => Decision::More,
+            Step::RequestLine => {
+                let Some(request) = Self::request_line(&self.line) else { return self.reject() };
+                let method = request.1.clone();
+                if !self.mode.routed && method.as_slice() != b"GET" {
+                    self.lines.stop();
+                    return Decision::Reject(method.as_slice() == b"HEAD");
+                }
+                self.request = Some(request);
+                Decision::More
+            }
+            Step::Field => {
+                let http11 = matches!(&self.request, Some((true, _, _)));
+                if !self.accept(http11) { return self.reject(); }
+                Decision::More
+            }
+            Step::End => {
+                self.lines.stop();
+                let is_head = self.is_head();
+                let Some((http11, method, target)) = self.request.take() else { return self.reject() };
+                let upgrade = match self.fields.finish(http11, method.as_slice() == b"GET") {
+                    Verdict::Reject => return Decision::Reject(is_head),
+                    Verdict::Unsupported => return Decision::Unsupported(is_head),
+                    Verdict::Upgrade => true,
+                    Verdict::Proceed => false,
+                };
+                Decision::Complete { http11, method, target, fields: self.headers.clone(), upgrade,
+                    chunked: self.fields.chunked(), length: self.fields.length(),
+                    expectation: expectation_number(self.expectation) }
+            }
+            Step::Reject => self.reject(),
+        }
+    }
+
+    /// The first decision about `wire` and how many bytes it takes.
+    fn read(wire: &[u8], mode: Mode) -> (usize, Decision) {
+        let mut head = Self::new(mode);
+        for (index, &byte) in wire.iter().enumerate() {
+            let decision = head.push(byte);
+            if decision != Decision::More { return (index + 1, decision); }
+        }
+        (wire.len(), Decision::More)
+    }
+}
+
+/// Read `wire` as the listeners do, when it arrives in reads that end at `ends`.
+fn read_in_parts(wire: &[u8], ends: &[usize], mode: Mode) -> (usize, Decision) {
+    let mut head = Head::new(mode.routed);
+    if mode.upgrade { head.enable_upgrade(); }
+    if mode.expect { head.expectation = Expectation::Absent; }
+    let mut next = 0;
+    for &end in ends {
+        while next < end {
+            next += head.run(&wire[next..end]);
+            if next == end { break; }
+            let byte = wire[next];
+            next += 1;
+            let decision = match head.push(byte) {
+                Progress::More => continue,
+                Progress::Complete(version, request) => {
+                    // The public accessors, not only the stored fields.
+                    for (name, value) in request.fields() {
+                        assert!(request.has_header(name) && request.header_values(name).contains(&value));
+                    }
+                    Decision::Complete { http11: matches!(version, Version::V11), method: request.method().to_vec(),
+                        target: request.target().to_vec(),
+                        fields: request.fields().map(|(name, value)| (name.to_vec(), value.to_vec())).collect(),
+                        upgrade: request.upgrade, chunked: head.chunked(), length: head.length(),
+                        expectation: expectation_number(head.expectation) }
+                }
+                Progress::Reject(is_head) => Decision::Reject(is_head),
+                Progress::Unsupported(is_head) => Decision::Unsupported(is_head),
+                _ => panic!("a head makes no other decision"),
+            };
+            return (next, decision);
+        }
+    }
+    (next, Decision::More)
+}
+
+fn agree(wire: &[u8], ends: &[usize], mode: Mode, expected: &(usize, Decision)) {
+    let actual = read_in_parts(wire, ends, mode);
+    assert!(actual == *expected, "{:?} read to {:?} as {:?}: {:?}, not {:?}", wire, ends, mode, actual, expected);
+}
+
+/// A fixed sequence of numbers, so that a failure repeats.
+struct Numbers(u64);
+
+impl Numbers {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % limit as u64) as usize
+    }
+}
+
+fn sample_heads() -> Vec<Vec<u8>> {
+    let mut heads = Vec::new();
+    for text in [
+        "GET / HTTP/1.1\r\nHost: x\r\n\r\nGET /next",
+        "HEAD /a%2Fb?c=d&e HTTP/1.0\r\nHost:\t x.example:80 \r\nEmpty:\r\nX-Many: a, b\r\nx-many:\t \r\n\r\n",
+        "POST /p HTTP/1.1\r\nHOST: x\r\nContent-Length: 0012\r\nExpect: 100-Continue\r\n\r\nbody",
+        "PUT /p HTTP/1.1\r\nhost: x\r\nTransfer-Encoding: Chunked\r\n\r\n0\r\n\r\n",
+        "PUT /p HTTP/1.1\r\nhost: x\r\nTransfer-Encoding: gzip;q=\"a,\\\"b\", chunked\r\n\r\n",
+        "GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: WebSocket\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nHost: x\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nTrailer: y\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nName : y\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nName: a\r\n folded\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\nName: a\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost: x\r\nName: a\rb\r\n\r\n",
+        "GET  / HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET / HTTP/1.1 \r\nHost: x\r\n\r\n",
+        "GET /%zz HTTP/1.1\r\nHost: x\r\n\r\n",
+        "CONNECT /x HTTP/1.1\r\nHost: x\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\n",
+        "\r\nGET / HTTP/1.1\r\nHost: x\r\n\r\n",
+    ] {
+        heads.push(text.as_bytes().to_vec());
+    }
+    heads
+}
+
+#[test]
+fn every_split_of_a_head_decides_like_the_reference() {
+    for wire in sample_heads() {
+        for mode in MODES {
+            let expected = Reference::read(&wire, mode);
+            for first in 0..=wire.len() {
+                agree(&wire, &[first, wire.len()], mode, &expected);
+            }
+            for size in 1..9 {
+                let mut ends = Vec::new();
+                while ends.len() * size < wire.len() { ends.push(((ends.len() + 1) * size).min(wire.len())); }
+                agree(&wire, &ends, mode, &expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn changed_heads_decide_like_the_reference() {
+    let mut numbers = Numbers(0x9e3779b97f4a7c15);
+    let pieces: &[&[u8]] = &[b"\r", b"\n", b"\r\n", b":", b" ", b"\t", b"\0", b"\x7f", b"\xff", b"%", b"\"", b",", b"a", b"Host: x\r\n",
+        b"Content-Length: 1\r\n", b"Transfer-Encoding: chunked\r\n", b"Upgrade: websocket\r\n", b"Expect: 100-continue\r\n"];
+    let heads = sample_heads();
+    let (mut complete, mut refused) = (0, 0);
+    for round in 0..20000 {
+        let mut wire = heads[numbers.below(heads.len())].clone();
+        // Most changes spoil a head, so every other round adds a letter to it, which most places allow.
+        let letter = round % 2 == 0;
+        for _ in 0..if letter { 1 } else { 1 + numbers.below(3) } {
+            let at = numbers.below(wire.len() + 1);
+            let rest = wire[at..].to_vec();
+            wire.truncate(at);
+            // Insert a piece, replace one byte by it, or only leave the byte out.
+            let change = if letter { 0 } else { numbers.below(3) };
+            if letter { wire.push(b'a'); }
+            else if change != 2 { wire.extend_from_slice(pieces[numbers.below(pieces.len())]); }
+            let skipped = if change == 0 { 0 } else { rest.len().min(1) };
+            wire.extend_from_slice(&rest[skipped..]);
+        }
+        let mode = MODES[numbers.below(MODES.len())];
+        let expected = Reference::read(&wire, mode);
+        match &expected.1 {
+            Decision::Complete { .. } => complete += 1,
+            Decision::Reject(_) => refused += 1,
+            _ => (),
+        }
+        agree(&wire, &[wire.len()], mode, &expected);
+        let first = numbers.below(wire.len() + 1);
+        let second = first + numbers.below(wire.len() + 1 - first);
+        agree(&wire, &[first, second, wire.len()], mode, &expected);
+    }
+    assert!(complete > 1000 && refused > 1000, "{} heads complete and {} refused", complete, refused);
+}
+
+#[test]
+fn head_limits_decide_like_the_reference() {
+    let routed = MODES[1];
+    for excess in 0..3 {
+        let mut wires = Vec::new();
+        // The request line, the whole head and the number of fields, each at its limit and up to two beyond.
+        let mut line = b"GET /".to_vec();
+        line.resize(2048 - 11 + excess, b'a');
+        line.extend_from_slice(b" HTTP/1.1\r\nHost: x\r\n\r\n");
+        wires.push(line);
+        for tail in [b"\r\n\r\n".as_slice(), b" \t\r\n\r\n"] {
+            let mut head = b"HEAD / HTTP/1.1\r\nHost: x\r\nX: ".to_vec();
+            head.resize(8192 - tail.len() + excess, b'v');
+            head.extend_from_slice(tail);
+            wires.push(head);
+        }
+        let mut many = b"GET / HTTP/1.1\r\nHost: x\r\n".to_vec();
+        for index in 0..30 + excess { many.extend_from_slice(format!("X-{}: {}\r\n", index, index).as_bytes()); }
+        many.extend_from_slice(b"\r\n");
+        wires.push(many);
+        for wire in wires {
+            let expected = Reference::read(&wire, routed);
+            for size in [1, 7, 1023, 1024, 8191, 8192, wire.len()] {
+                let mut ends = Vec::new();
+                while ends.len() * size < wire.len() { ends.push(((ends.len() + 1) * size).min(wire.len())); }
+                agree(&wire, &ends, routed, &expected);
+            }
+        }
+    }
 }

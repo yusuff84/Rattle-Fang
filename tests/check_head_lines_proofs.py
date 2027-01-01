@@ -29,7 +29,9 @@ CONTRACTS = (
     ("step", "        self.head -= 1;\n", "", "taken byte not counted"),
     ("step", "                self.fields -= 1;\n", "", "field line not counted"),
     ("run", "        if self.head < most { most = self.head; }\n", "", "run past the head limit"),
-    ("run", " && bytes[count] != b'\\n' {", " {", "run takes a line feed"),
+    ("block_start", "        let ends = carriages | feeds;\n", "        let ends = carriages;\n", "a block hides a line feed"),
+    ("block_start", "        let ends = carriages | feeds;\n", "        let ends = feeds;\n", "a block hides a carriage return"),
+    ("plain_start", " && bytes[count] != b'\\n' {", " {", "run takes a line feed"),
 )
 
 # A limit changed in the code alone. The contracts follow the constant, so
