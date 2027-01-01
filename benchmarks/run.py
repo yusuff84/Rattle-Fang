@@ -892,7 +892,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
             try:
                 port = await_port(server, stdout)
                 check_descriptor_budget(report, server.pid)
-                for phase, count in (("readiness", 1), ("warmup", max(4, 1024 // clients))):
+                for phase, count in (("readiness", 1), ("warmup", max(4, (diagnostic or {}).get("warmup_requests", 1024) // clients))):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
                         count, 1 if phase == "readiness" else batch, logs, phase, env, cpus=client_cpus,
@@ -925,7 +925,7 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
                     server.pid, diagnostic, report.get("listener"), client_cpus,
                 )
                 report["server_peak_rss_bytes"] = peak_rss(server.pid)
-                if diagnostic and diagnostic.get("fang_only"):
+                if diagnostic and (diagnostic.get("fang_only") or diagnostic.get("memory_after")):
                     report["memory_after"] = process_memory(server.pid, logs, "after")
                 if diagnostic and diagnostic.get("memory_profile"):
                     report["memory"]["after"] = process_memory(
