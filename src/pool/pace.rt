@@ -61,8 +61,8 @@ const AWAY_NANOS: u64 = 200_000;
 /// After such a surprise the workers call in advance for this long times its harm. Requests then wait
 /// for less than a microsecond longer on average.
 const ADVANCE_NANOS: u64 = 100_000;
-/// They do so for this many times as long if the last surprise was not long ago, but not longer than
-/// the limit. Without this factor the limit matters only after 2 ms or more.
+/// This is so many times as long if calls on demand have lasted for less than the time after the last surprise,
+/// but not longer than the limit. Without this factor the limit matters only after 2 ms or more.
 const SOON_FACTOR: u64 = 4;
 const MAX_ADVANCE_NANOS: u64 = 4_000_000_000;
 /// A worker that calls on demand and has found so many reports without a rest takes many of them from
@@ -244,7 +244,8 @@ impl Pace {
         let now = worker.now;
         self.activate(worker);
         self.count(now);
-        self.taken = now;
+        // Another worker may have read the clock later and got the lock first.
+        self.taken = self.taken.max(now);
         let is_on_demand = self.is_on_demand(now);
         // With so many overlaps they also save breaks while they call in advance after a surprise.
         worker.saves_breaks = self.on_demand_from != u64::MAX || now < self.saves_breaks_until;
@@ -264,7 +265,8 @@ impl Pace {
     }
 
     /// A worker makes sure that another one waits for reports. This is no call to save, but its report has
-    /// needed only one. `is_first` tells that the worker has not done this for the same report before.
+    /// needed only one. `is_first` tells that the worker has not done this for the same request before. It may do
+    /// so for a report that did not count, or more than once for an upgrade. Then calls on demand only begin later.
     /// `is_unwatched` tells that nobody waits, because it could not call anybody.
     pub(super) fn cover(&mut self, is_first: bool, is_unwatched: bool) {
         if is_first { self.overlaps = self.overlaps.saturating_sub(1); }
@@ -287,12 +289,19 @@ impl Pace {
         self.overlaps = self.overlaps.max(many_overlaps(self.cpus) - count);
     }
 
+    /// Nobody seems to be away for long until a worker takes another report.
+    #[cfg(test)]
+    pub(super) fn forget_last_report(&mut self) { self.taken = 0; }
+
     fn count(&mut self, now: u64) {
         if now < self.next_count { return; }
-        if self.overlaps < many_overlaps(self.cpus) { self.on_demand_from = u64::MAX; }
+        let time = (now - self.next_count).saturating_add(COUNT_NANOS);
+        // After a quiet time the count is late. Then there must be enough for each ten milliseconds of it.
+        let enough = (time / COUNT_NANOS).saturating_mul(u64::from(many_overlaps(self.cpus)));
+        if u64::from(self.overlaps) < enough { self.on_demand_from = u64::MAX; }
         else if self.on_demand_from == u64::MAX { self.on_demand_from = now.max(self.in_advance_until); }
         self.overlaps = 0;
-        self.share_work((now - self.next_count).saturating_add(COUNT_NANOS));
+        self.share_work(time);
         self.next_count = now.saturating_add(COUNT_NANOS);
     }
 
@@ -377,19 +386,20 @@ impl Pace {
     /// A worker did not expect that it would be busy from `start` until now. If nobody waits for reports
     /// although a worker rests, because the workers call on demand, requests may have waited since somebody
     /// last took a report. If that is long, end calls on demand for much longer, and even more so if they have
-    /// not lasted as long as they were off before. Returns the time that counts, or zero. If a resting worker
-    /// has noticed a surprise since `start`, all of it counts.
+    /// lasted for less than the time after the last surprise. Returns the time that counts, or zero. If a
+    /// resting worker has noticed a surprise since `start`, all of it counts.
     pub(super) fn surprise(&mut self, start: u64, now: u64, is_unwatched: bool) -> u64 {
         let time = now.saturating_sub(start.max(self.taken));
+        let noticed = if self.surprised >= start { now.saturating_sub(start) } else { 0 };
         if is_unwatched && self.is_on_demand(now) && is_slow(time) {
             let factor = if now - self.on_demand_from < self.advance { SOON_FACTOR } else { 1 };
             self.advance = harm(time).saturating_mul(ADVANCE_NANOS * factor).min(MAX_ADVANCE_NANOS);
             self.in_advance_until = now.saturating_add(self.advance);
             self.on_demand_from = self.in_advance_until;
             self.surprised = now;
-            return time;
+            return noticed.max(time);
         }
-        if self.surprised >= start { now.saturating_sub(start) } else { 0 }
+        noticed
     }
 }
 
@@ -848,6 +858,20 @@ fn workers_call_on_demand_only_with_many_overlaps() {
 }
 
 #[test]
+fn a_burst_that_is_long_over_does_not_start_calls_on_demand() {
+    let now = START;
+    // How many reports come during a step, when the next one comes, and whether the workers call on demand then.
+    for (overlaps, micros, is_on_demand) in [(20, 19_999, true), (20, 20_000, false), (39, 29_999, false),
+        (40, 29_999, true), (40, 30_000, false), (1_000, 60_000_000, false)] {
+        let (mut pace, mut one) = (Pace::new(2, 2).unwrap(), worker());
+        for _ in 0..overlaps { takes(&mut pace, &mut one, now); }
+        let end = after(now, micros);
+        takes(&mut pace, &mut one, end);
+        assert_eq!((overlaps, micros, pace.is_on_demand(end)), (overlaps, micros, is_on_demand));
+    }
+}
+
+#[test]
 fn a_worker_calls_another_only_if_somebody_rests() {
     let now = START;
     for (watchers, resting) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
@@ -1192,6 +1216,18 @@ fn a_slow_request_has_a_part_in_every_surprise_since_its_start() {
         let counted = if is_surprise { 1_000 * (micros + 50) } else { 0 };
         assert_eq!((micros, is_unwatched, pace.surprise(now - 50_000, end, false)), (micros, is_unwatched, counted));
     }
+    // All of it counts too if the workers call on demand again before it ends. Requests have waited at its end only
+    // since another worker took a report, so this does not last longer.
+    let (mut pace, mut one) = (busy(1, now), worker());
+    pace.next_count = u64::MAX;
+    takes(&mut pace, &mut worker(), now);
+    rests(&mut pace, &mut one, now, 0);
+    looks(&mut pace, &mut one, after(now, 200), true);
+    assert_on_demand_from(&pace, after(now, 200 + 40_000));
+    let end = after(now, 41_000);
+    takes(&mut pace, &mut worker(), end - 10_000);
+    assert_eq!(pace.surprise(now, end, true), 41_000_000);
+    assert_on_demand_from(&pace, after(end, 400));
 }
 
 #[test]
@@ -1267,6 +1303,22 @@ fn workers_call_in_advance_after_nobody_has_waited_for_a_while() {
     rests(&mut pace, &mut one, now, 0);
     looks(&mut pace, &mut one, after(now, 9_000), true);
     assert!(pace.is_on_demand(after(now, 9_000)));
+}
+
+#[test]
+fn the_last_report_is_the_one_with_the_latest_time() {
+    let now = START;
+    for (micros, is_surprise) in [(199, false), (200, true)] {
+        let (mut pace, mut one) = (busy(2, now), worker());
+        rests(&mut pace, &mut one, now, 0);
+        let last = after(now, 300);
+        takes(&mut pace, &mut worker(), last);
+        // This worker has read the clock before, but got the lock after the other one.
+        takes(&mut pace, &mut worker(), now);
+        let end = after(last, micros);
+        looks(&mut pace, &mut one, end, true);
+        assert_eq!((micros, pace.is_on_demand(end)), (micros, !is_surprise));
+    }
 }
 
 #[test]

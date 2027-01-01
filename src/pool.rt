@@ -1555,8 +1555,10 @@ impl<'a> Pool<'a> {
     pub(super) fn close(&self) {
         self.open.store(false, Ordering::Release);
         *self.gate.lock().unwrap() = None;
-        // From now on the workers call each other in advance, so that all of them see the end soon.
+        // From now on the workers call each other in advance, so that all of them see the end soon. If those
+        // that waited for reports have failed, nobody else is left to call the first one that rests.
         self.watch.lock().unwrap().pace = None;
+        self.call.notify_one();
         let mut lingering = {
             let mut room = self.room.lock().unwrap();
             self.closed.store(true, Ordering::Release);
