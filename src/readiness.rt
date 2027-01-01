@@ -135,8 +135,18 @@ impl Readiness {
 
     /// Take the oldest reports that there are now, and return how many. Whoever waits does not see them.
     pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
+        self.next_ones(reports, 0)
+    }
+
+    /// Wait for the oldest reports, and return how many there are then. Whoever else waits does not see them. Zero means that a
+    /// signal interrupted the wait.
+    pub(super) fn wait_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
+        self.next_ones(reports, NO_TIMEOUT)
+    }
+
+    fn next_ones(&self, reports: &mut [u64; MANY_REPORTS], timeout_ms: u32) -> io::Result<usize> {
         let mut events = [0; 12 * MANY_REPORTS];
-        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, MANY_REPORTS as u32, 0);
+        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, MANY_REPORTS as u32, timeout_ms);
         if answer == INTERRUPTED { return Ok(0); }
         let count = checked(answer)?;
         let bytes: &[u8] = &events;

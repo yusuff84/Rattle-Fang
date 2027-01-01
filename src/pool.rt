@@ -775,8 +775,8 @@ impl<'a> Pool<'a> {
         // report may already be queued. BELL, EINTR and errors flow through
         // the normal path with exactly one matching leave_watch.
         let report = loop {
-            match self.readiness.wait() {
-                Ok(Some(LISTENER_HINT)) => (),
+            match worker.wait(&self.readiness) {
+                Ok(Some(LISTENER_HINT)) if !worker.has_more() => (),
                 other => break other,
             }
         };
