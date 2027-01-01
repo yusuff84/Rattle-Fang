@@ -190,7 +190,7 @@ impl Server {
     /// unparsed. The first request's read budget includes its wait for a worker. A
     /// follow-up can wait for one more read timeout, and its read budget starts when
     /// a worker receives it.
-    /// If the server may run on at most three CPUs and has at least one worker for each,
+    /// If the server may run only on one or two CPUs and has at least one worker for each,
     /// the workers accept connections themselves. While they are too busy or no slot is
     /// free, a new connection can then wait about 20 ms, rarely 30 ms, in the listen queue
     /// before the server takes or closes it.
@@ -223,7 +223,7 @@ impl Server {
     /// owns the socket. Wait from dispatch is at most read_timeout or the
     /// earlier handler_timeout (sampled, not hard real-time). No normal,
     /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
-    /// On at most three CPUs the workers accept connections as in run_concurrent.
+    /// On one or two CPUs the workers accept connections as in run_concurrent.
     /// Returns `InvalidInput` before any worker starts if a completion route
     /// can never fit `response_body_limit` or `CompletionConfig::initialized_bytes`.
     pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
@@ -327,7 +327,7 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
 /// Whether the workers accept connections themselves. On few CPUs, an acceptor would have to take turns with
 /// them for each connection. If there are fewer workers than CPUs, it has a CPU of its own.
 fn workers_accept(cpus: Option<usize>, workers: usize) -> bool {
-    matches!(cpus, Some(cpus) if cpus <= 3 && workers >= cpus)
+    matches!(cpus, Some(cpus) if cpus <= 2 && workers >= cpus)
 }
 
 /// The number of CPUs that this thread may use. None means that the system does not tell.
@@ -717,7 +717,7 @@ fn constant_arrivals_do_not_postpone_deadlines() {
 #[test]
 fn the_workers_accept_only_on_few_cpus() {
     for (cpus, workers, is_shared) in [(None, 4, false), (Some(1), 1, true), (Some(2), 1, false), (Some(2), 2, true),
-        (Some(3), 2, false), (Some(3), 3, true), (Some(4), 64, false)] {
+        (Some(3), 3, false), (Some(4), 64, false)] {
         assert_eq!((cpus, workers, workers_accept(cpus, workers)), (cpus, workers, is_shared));
     }
 }
