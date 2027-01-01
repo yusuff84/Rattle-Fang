@@ -157,10 +157,6 @@ def take(arm, cell, repetition, diagnostic, binaries, output, env):
             result.update(quantiles("first", [time for time, dial in zip(raw["wire_ns"], raw["dial_ns"]) if dial]))
             result.update(quantiles("open", [time for time, dial in zip(raw["wire_ns"], raw["dial_ns"]) if not dial]))
             result.update(late_p99_us=round(1000 * load["late_p99_ms"], 3), rate_met=load["rate_met"], client_limits=load["client_limits"])
-    # Diagnosis: number of counts by kind of calls, number of workers and percent of one CPU.
-    lines = (logs / "server.stdout.log").read_text().splitlines() if (logs / "server.stdout.log").is_file() else []
-    for word in ("busy", "caught", "limits"):
-        result[word] = [[int(n) for n in line.split()[1:]] for line in lines if line.startswith(word + " ")]
     shutil.rmtree(logs, ignore_errors=True)
     result["seconds"] = round(time.monotonic() - started, 2)
     return result
