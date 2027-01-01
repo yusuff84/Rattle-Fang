@@ -1,0 +1,169 @@
+name: Test and build both steps on v0.3.0
+on:
+  push:
+    branches: [chore/425-sweep]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    name: test (${{ matrix.name }})
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: four and three CPUs, sets: '0-3 0-2' }
+          - { name: two and one CPU, sets: '0,1 0' }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: 8ce3bd72234aeb71f86c9fd9b2442c15d8aa9895
+          persist-credentials: false
+      - run: git log -1 --format='%H %s'
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      # The proofs of the pinned standard library, made like those of proof-cache.yml. No result of Fang is among them.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rattle-proofs
+          run-id: 52426585879
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/proofs
+      - name: Unpack the proofs of the standard library
+        run: |
+          mkdir -p "$HOME/.cache/rattle-proofs"
+          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
+          rm -r "$RUNNER_TEMP/proofs"; du -sh "$HOME/.cache/rattle-proofs"
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Run the tests on these CPUs
+        run: |
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false --test_output=all --nocache_test_results)
+          failed=0
+          for cpus in ${{ matrix.sets }}; do
+            for repetition in 1 2 3 4 5; do
+              status=0
+              bazel test "${options[@]}" --run_under="/usr/bin/taskset -c $cpus" //:protocol_test //tests:exchange_loopback_test > "$RUNNER_TEMP/log" 2>&1 || status=$?
+              echo "== $cpus -> status $status, $(grep -c '^ok ' "$RUNNER_TEMP/log") tests passed"
+              grep -E 'FAILED|panicked|test result|goals that|^error|^warning' "$RUNNER_TEMP/log" | head -40 || true
+              if [ "$status" != 0 ]; then failed=1; tail -c 6000 "$RUNNER_TEMP/log"; fi
+            done
+          done
+          exit "$failed"
+  build:
+    name: build (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: release, ref: eb3c017963684453df0273cc1ec884357ebb72ba, server: a283e6255a58d01b34db8105f84c6be3a6e6cb69dac72aaa017de4e871e223e7, slow: 047e12cdda08a990b04952a0d6730e663c1daa0937415a4bdcdb2b55969665c9, old: '53044366677' }
+          - { name: both, ref: 8ce3bd72234aeb71f86c9fd9b2442c15d8aa9895, server: f2c1329a4151bc20239ccdb4cadb106f8e48bb205137bca597c1aff89e918f71, slow: 17a655b96db83c1766a6d4c2f97082d1ffc1191a77ee54de8f6d1af0cbc4a626, old: '53206076860' }
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ matrix.ref }}
+          path: measured
+          persist-credentials: false
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      # The proofs of the pinned standard library, made like those of proof-cache.yml. No result of Fang is among them.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: rattle-proofs
+          run-id: 52426585879
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/proofs
+      - name: Unpack the proofs of the standard library
+        run: |
+          mkdir -p "$HOME/.cache/rattle-proofs"
+          zstd -dc "$RUNNER_TEMP/proofs/proofs.tar.zst" | tar -C "$HOME/.cache/rattle-proofs" -xf -
+          rm -r "$RUNNER_TEMP/proofs"; du -sh "$HOME/.cache/rattle-proofs"
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Build the benchmark server and the server with slow handlers
+        run: |
+          mkdir "$RUNNER_TEMP/built"
+          git -C measured log -1 --format='%H %s'; git -C measured rev-parse HEAD:src
+          cd measured/benchmarks
+          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
+          options=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          bazel --batch build "${options[@]}" //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/built/${{ matrix.name }}"
+          cp "$GITHUB_WORKSPACE/.github/side/echo_server.rt" fang_server.rt
+          bazel --batch build "${options[@]}" //:fang_server
+          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/built/slow-${{ matrix.name }}"
+          sha256sum "$RUNNER_TEMP"/built/*
+          # v0.3.0 changes only the code of HTTP/2. Report whether the programs are still those of v0.2.1.
+          cd "$RUNNER_TEMP/built"
+          printf '%s\n' '${{ matrix.server }}  ${{ matrix.name }}' '${{ matrix.slow }}  slow-${{ matrix.name }}' | sha256sum -c || echo "== the programs differ from those on v0.2.1"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bin-827-${{ matrix.name }}
+          path: ${{ runner.temp }}/built/
+          retention-days: 90
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bin-827-${{ matrix.name }}
+          run-id: ${{ matrix.old }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/old
+      - name: Compare the code with that on v0.2.1
+        run: |
+          for program in ${{ matrix.name }} slow-${{ matrix.name }}; do
+            for section in .text .rodata .data.rel.ro .eh_frame; do
+              for side in old built; do objcopy -O binary --only-section="$section" "$RUNNER_TEMP/$side/$program" "$RUNNER_TEMP/$side$section" || true; done
+              if cmp -s "$RUNNER_TEMP/old$section" "$RUNNER_TEMP/built$section"; then same=same; else same=DIFFERENT; fi
+              echo "== $program $section $same, $(stat -c %s "$RUNNER_TEMP/old$section") and $(stat -c %s "$RUNNER_TEMP/built$section") bytes"
+            done
+            # The instructions of each function without addresses, so that a shifted function still counts as the same one.
+            for side in old built; do
+              chmod +x "$RUNNER_TEMP/$side/$program"
+              objdump -d --no-show-raw-insn "$RUNNER_TEMP/$side/$program" | python3 -I -c '
+          import hashlib, re, sys
+          functions = {}
+          name = None
+          for line in sys.stdin:
+              found = re.match(r"[0-9a-f]+ <(.+)>:$", line)
+              if found: name = re.sub(r"17h[0-9a-f]{16}E$|[.]llvm[.][0-9]+$|Cs[0-9A-Za-z]+_", "", found[1]); functions.setdefault(name, []).append([]); continue
+              if name and ":" in line:
+                  text = re.sub(r"17h[0-9a-f]{16}E|[.]llvm[.][0-9]+|Cs[0-9A-Za-z]+_", "", line.split(":", 1)[1]).strip()
+                  text = re.sub(r"\b[0-9a-f]+ <", "<", text)
+                  text = re.sub(r"(# )?-?0x[0-9a-f]+\(%rip\)|# [0-9a-f]+", "RIP", text)
+                  functions[name][-1].append(text)
+          for name in sorted(functions): print(name, sorted(hashlib.sha256(chr(10).join(x).encode()).hexdigest()[:16] for x in functions[name]))' > "$RUNNER_TEMP/$side.functions"
+            done
+            echo "== $program functions: $(wc -l < "$RUNNER_TEMP/old.functions") and $(wc -l < "$RUNNER_TEMP/built.functions"), lines that differ: $(diff "$RUNNER_TEMP/old.functions" "$RUNNER_TEMP/built.functions" | grep -c '^[<>]' || true)"
+            diff "$RUNNER_TEMP/old.functions" "$RUNNER_TEMP/built.functions" | cut -c1-200 | head -40 || true
+          done
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq valgrind
+      - name: Measure the path of one request on four, three, two and one CPU
+        run: |
+          cd measured
+          gcc -O1 -Wall -Wextra -Werror -static -o "$RUNNER_TEMP/loader" tools/hot-path/loader.c
+          for cpus in 0-3 0-2 0,1 0; do
+            taskset -c "$cpus" python3 -I tools/hot-path/hot_path.py measure "$RUNNER_TEMP/built/${{ matrix.name }}" "$RUNNER_TEMP/loader" "$RUNNER_TEMP/path-$cpus"
+            status=0
+            python3 -I tools/hot-path/hot_path.py check "$RUNNER_TEMP/path-$cpus/result.json" tools/hot-path/budget.json > "$RUNNER_TEMP/path.md" || status=$?
+            echo "== CPUS $cpus, status $status"; grep -E '^\| (plaintext|json|---|Path)' "$RUNNER_TEMP/path.md" | sed "s/^/CPUS $cpus /" || true
+            # The budget check of the project covers four CPUs.
+            if [ "$cpus" = 0-3 ] && [ "$status" != 0 ]; then exit "$status"; fi
+          done
