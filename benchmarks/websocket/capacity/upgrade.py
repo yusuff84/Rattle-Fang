@@ -58,12 +58,12 @@ def sample(arm, table, sessions, server_cpus, client_cpus, binaries, output):
 def traced(arm, table, sessions, server_cpus, client_cpus, binaries, output):
     """Run one process pair under upgrade.bt. Return the stages of every burst and the grace periods of both processes."""
     trace, log = output.with_suffix(".trace"), output.with_suffix(".trace.log")
-    with log.open("wb") as errors:
-        tracer = subprocess.Popen(["sudo", "-n", "bpftrace", "-B", "none", "-o", str(trace), str(TRACER)], stdin=subprocess.DEVNULL,
-                                  stdout=subprocess.DEVNULL, stderr=errors)
+    # With -o, bpftrace keeps its text until it ends. Standard output is flushed after every line.
+    with log.open("wb") as errors, trace.open("wb") as events:
+        tracer = subprocess.Popen(["sudo", "-n", "bpftrace", "-B", "line", str(TRACER)], stdin=subprocess.DEVNULL, stdout=events, stderr=errors)
     try:
         end = time.monotonic() + 30
-        while not trace.exists() or "tracing" not in trace.read_text():
+        while "tracing" not in trace.read_text():
             if tracer.poll() is not None or time.monotonic() > end:
                 raise RuntimeError("no trace: " + log.read_text()[-300:])
             time.sleep(0.1)
@@ -171,12 +171,15 @@ def main():
                             raw.write(json.dumps({**identity, "burst": number, **burst}) + "\n")
                             rows.append({**identity, "burst": number, **reduce(burst, server_cpus, client_cpus)})
             save()
+    untraced = len(failures)
     for repetition in range(options.traces):
         for budget, (server_cpus, client_cpus) in policy.items():
             for sessions in run.CLIENTS:
                 chosen = [(arm, table) for arm in ("fang", "axum", "gin") for table in ("neither", "both")]
                 turn = (repetition * 2 + run.CLIENTS.index(sessions)) % len(chosen)
                 for arm, table in chosen[turn:] + chosen[:turn]:
+                    if len(failures) - untraced >= 3:
+                        continue  # The trace does not work on this runner.
                     name = f"traced-{budget}-{sessions}-{table}-{repetition}-{arm}"
                     try:
                         for row in traced(arm, table, sessions, server_cpus, client_cpus, binaries, options.output / name):

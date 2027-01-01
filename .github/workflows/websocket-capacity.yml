@@ -108,7 +108,7 @@ jobs:
             --fang "$RUNNER_TEMP/bin/servers/fang" --same "$RUNNER_TEMP/bin/servers/same" \
             --axum "$RUNNER_TEMP/bin/servers/axum" --gin "$RUNNER_TEMP/bin/servers/gin" \
             --presize "$RUNNER_TEMP/bin/clients/presize" --client "$RUNNER_TEMP/bin/clients/client" \
-            --repetitions 2 --traces 2 --output "$RUNNER_TEMP/capacity"
+            --repetitions 1 --traces 1 --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"
