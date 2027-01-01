@@ -35,6 +35,11 @@ impl Call<'_> {
         if self.transport.is_cancelled() { return Err(Status::Cancelled); }
         Ok(())
     }
+
+    /// Expiration and cancellation override a status that the wrapper itself finds.
+    fn refuse(&self, request: &Request, status: Status) -> Result<Response, ApplicationError> {
+        status_reply(request, self.check().err().unwrap_or(status))
+    }
 }
 
 /// Status-only errors by default. Explicit public messages are bounded and
@@ -165,8 +170,11 @@ fn call<'a>(request: &'a Request, transport: &'a Http2Context) -> Result<Call<'a
     let origin_deadline = transport.admitted_at().checked_add(Duration::from_nanos(budget))
         .ok_or(Status::Internal)?;
     let deadline = origin_deadline.min(transport.deadline());
-    let call = Call { transport, deadline, metadata: metadata(request, transport)? };
+    let mut call = Call { transport, deadline, metadata: Metadata::new(0) };
+    let metadata = metadata(request, transport);
+    // An expired call gets status 4 even if its metadata is invalid.
     call.check()?;
+    call.metadata = metadata?;
     Ok(call)
 }
 
@@ -194,11 +202,11 @@ fn dispatch(methods: &[Method], request: &Request) -> Result<Response, Applicati
     };
     let encoding = match one_text(request, b"grpc-encoding") {
         Ok(value) => value,
-        Err(status) => return status_reply(request, status),
+        Err(status) => return call.refuse(request, status),
     };
     let payload = match decode_unary(request.body(), encoding) {
         Ok(payload) => payload,
-        Err(status) => return status_reply(request, status),
+        Err(status) => return call.refuse(request, status),
     };
     if let Err(status) = call.check() { return status_reply(request, status); }
     let result = (entry.handler)(&call, payload);
@@ -212,7 +220,7 @@ fn dispatch(methods: &[Method], request: &Request) -> Result<Response, Applicati
                 if let Err(status) = call.check() { return status_reply(request, status); }
                 Ok(draft)
             },
-            Err(status) => status_reply(request, status),
+            Err(status) => call.refuse(request, status),
         },
         Err(error) => {
             let draft = grpc_reply(request, Vec::new(), &error.trailers)?;

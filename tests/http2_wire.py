@@ -219,6 +219,19 @@ def padded_echo(port):
         assert receive(sock) == (PING, ACK, 0, b"afterend")
 
 
+def whole_body(sock, stream, length):
+    """The DATA payload up to END_STREAM. A body of the right length without that end is an error."""
+    body, ended = bytearray(), False
+    while not ended:
+        k, f, sid, payload = receive(sock)
+        assert k == DATA and sid == stream, (k, sid)
+        body.extend(payload)
+        assert len(body) <= length, "the body is too long"
+        ended = bool(f & END)
+    assert len(body) == length, ("the body is too short", len(body))
+    return bytes(body)
+
+
 def slow_stream(port):
     with connect(port, initial_window=0) as sock:
         send(sock, HEADERS, END | END_HEADERS, 1, request(b"/large"))
@@ -237,14 +250,7 @@ def slow_stream(port):
         k, f, sid, payload = receive(sock)
         assert (k, f, sid, payload) == (DATA, END, 3, b"ok")
         send(sock, WINDOW, 0, 1, struct.pack("!I", 32768))
-        body = bytearray()
-        for _ in range(4):
-            k, f, sid, payload = receive(sock)
-            assert k == DATA and sid == 1
-            body.extend(payload)
-            if f & END:
-                break
-        assert body == b"x" * 32768
+        assert whole_body(sock, 1, 32768) == b"x" * 32768
 
 
 def invalid_length_isolated(port):
@@ -424,14 +430,7 @@ def drain(port, process):
         assert (k, sid) == (GOAWAY, 0)
         assert struct.unpack("!II", payload[:8]) == (1, 0)
         send(sock, WINDOW, 0, 1, struct.pack("!I", 32768))
-        body = bytearray()
-        for _ in range(4):
-            k, f, sid, payload = receive(sock)
-            assert k == DATA and sid == 1
-            body.extend(payload)
-            if f & END:
-                break
-        assert body == b"x" * 32768
+        assert whole_body(sock, 1, 32768) == b"x" * 32768
 
 
 def trailer_fields(block):
@@ -546,10 +545,10 @@ def main(binary):
         with connect(port) as idle:
             drain(port, process)
             stopped = True
-            results["drain"] = "passed"
             assert codes(to_the_end(idle)) == [0]
             # This client never closes. The server must not wait for it until the drain ends after 8 seconds.
             assert process.wait(timeout=5) == 0
+            results["drain"] = "passed"
     finally:
         if process.poll() is None:
             if not stopped:
