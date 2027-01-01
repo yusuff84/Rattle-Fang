@@ -109,6 +109,11 @@ pub struct StreamWriter<'a> {
 
 pub(super) fn send(socket: StreamTransport<'_>, head: &[u8], is_head: bool, mut producer: crate::protocol::Producer,
     config: &ServerConfig) -> Option<()> {
+    if let StreamTransport::Tcp(socket) = &socket {
+        // A unit must not wait until the client has acknowledged the one before it. Without the option the
+        // stream is late but still correct, so a refusal does not end it.
+        let _ = socket.set_nodelay(true);
+    }
     let options = producer.options();
     let clock = Budget::new(Instant::try_now().ok()?, options, config.write_timeout);
     let mut writer = StreamWriter { socket, clock, remaining: options.content_length,
