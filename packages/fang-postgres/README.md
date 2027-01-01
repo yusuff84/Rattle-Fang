@@ -30,9 +30,10 @@ Use `execute_many_in_transaction(sql, rows, timeout)` after `begin()` on a sessi
 
 The experimental [transaction helper](src/transaction.rt) takes an idle
 lease by value and calls the application at most once. The callback borrows
-only `select`, counted `execute` and batched `execute_many`. Keep authorization,
-trusted single-statement SQL, application refusals and conflict handling in
-the application. An ordinary write uses the strict reset policy.
+only `select`, counted `execute`, batched `execute_many` and
+`execute_returning`. Keep authorization, trusted single-statement SQL,
+application refusals and conflict handling in the application. An ordinary
+write uses the strict reset policy.
 
 ```rust
 use fang_postgres::{Decision, DmlPolicy, Parameter, TransactionMode, TransactionOutcome};
@@ -92,6 +93,96 @@ let report = lease.transaction(TransactionMode::ScopedReadCommittedWrite, wait, 
   rejected and discarded without running the callback or opening a nested
   transaction. Existing lower-level methods remain available.
 
+### Return rows from a write
+
+`select` admits only reads, and `execute` and `execute_many` return counts.
+Use `execute_returning` in a write transaction for an INSERT, UPDATE or
+DELETE with `RETURNING`, or for a `WITH` whose data-modifying statements a
+final SELECT reads. The policy declares the only acceptable result.
+
+```rust
+use fang_postgres::{ReturningPolicy, Type, WriteCommand};
+
+const REAP: &str = "WITH expired AS (DELETE FROM public.sessions WHERE user_id = $1 AND NOT live
+    RETURNING user_id) SELECT count(*) FROM expired";
+const ADD: &str = "INSERT INTO public.sessions(user_id, digest) VALUES ($1, $2)
+    ON CONFLICT DO NOTHING RETURNING id";
+let report = lease.transaction(TransactionMode::ReadCommittedWrite, wait, &stop, |tx| {
+    tx.execute_returning(REAP, &[Parameter::I64(user)], ReturningPolicy {
+        command: WriteCommand::WithSelect, columns: &[Type::I64], minimum: 1, maximum: 1 })?;
+    let added = tx.execute_returning(ADD, &[Parameter::I64(user), Parameter::Bytes(&digest)], ReturningPolicy {
+        command: WriteCommand::Insert, columns: &[Type::I64], minimum: 0, maximum: 1 })?;
+    if added.rows.is_empty() { return Ok(Decision::Refuse("duplicate")); }
+    Ok(Decision::Commit(added.rows))
+});
+```
+
+* The SQL starts with the declared uppercase keyword and a space, and has no
+  semicolon. `WithSelect` also needs an uppercase INSERT, UPDATE or DELETE
+  directly after an opening parenthesis. These checks catch mistakes. They
+  do not parse or authorize SQL.
+* `columns` lists 1–128 types in order. Cast other types in the SQL. A value
+  can still be `Field::Null`. A different column count or type, or a
+  command tag that does not name the command and count the received rows,
+  fails with `Error::Protocol` and closes the transport.
+* `minimum` and `maximum` bound the returned rows, up to 1,024. A number
+  outside the range fails with `Error::Limit` after synchronization. Declare
+  a minimum of zero if the application decides what a missing row means.
+* Each call spends one execution of the transaction. As with every other
+  failed statement, the callback cannot commit after an error.
+* A read-only mode refuses the call before it sends SQL. So does
+  `ScopedReadCommittedWrite`, unless the exact INSERT is registered with
+  `with_scoped_inserts`. The insert then runs as an unnamed statement. It
+  does not enter the read cache or make other writes eligible.
+
+### Retire a session on refusal or failure
+
+`transaction` returns the session to the pool after every confirmed rollback.
+Use `settle_transaction` if a failure, a cancellation or a particular refusal
+must also close the physical session. It takes the same arguments and sends
+the same statements. The callback returns a `Settlement`.
+
+```rust
+use fang_postgres::{Disposition, Settlement};
+
+let report = pool.checkout(wait)?.settle_transaction(TransactionMode::ReadCommittedWrite, wait, &stop, |tx| {
+    let policy = tx.select("SELECT current_setting('row_security')", &[])?;
+    if policy.rows != vec![vec![Field::Text(b"on".to_vec())]] { return Ok(Settlement::Retire("policy")); }
+    let rows = tx.execute(INSERT, &[Parameter::I32(44)], DmlPolicy::InsertOne)?;
+    if rows == 0 { return Ok(Settlement::Refuse("duplicate")); }
+    Ok(Settlement::Commit(rows))
+});
+if report.disposition == Disposition::Retired { /* count or log it */ }
+```
+
+On a scoped pool, pass `TransactionMode::ScopedReadCommittedWrite` and use
+registered templates only. The retirement rules are the same.
+
+| End of the work | `outcome` | Rollback | Session |
+| --- | --- | --- | --- |
+| Acknowledged commit | `Committed` | none | returned |
+| `Refuse`, no failed statement | `Refused` | yes | returned |
+| `Retire` | `Refused` | yes | retired |
+| `Refuse` after a failed statement | `Refused` | if synchronized | retired |
+| Driver error, expired deadline | `Failed` | if synchronized | retired |
+| Cancellation | `Cancelled` | if synchronized | retired |
+| COMMIT without acknowledgement | `CommitUnknown` | never | retired |
+| Failed rollback or reset | unchanged | not repeated | retired |
+
+* `failure` holds the first error of BEGIN, a statement or the deadline, or
+  the cancellation. A statement that the driver refuses locally counts too.
+  A refusal that the callback derives from a failed statement stays in
+  `outcome`. The deadline and the cancellation count when they stop a
+  statement or the commit, not when a refusal follows them.
+* `cleanup` is `Ok` if no transaction of this lease is left open and the
+  reset, if one was due, succeeded. `Err(Error::Closed)` means that the
+  transport closed before a rollback could be confirmed.
+* A returned session follows the mode: `DISCARD ALL` after a strict
+  transaction, no reset after a scoped one. A retired session is closed
+  without a reset. Its slot is free before the call returns.
+* One lease, at most one BEGIN, one callback and one COMMIT. Nothing is
+  replayed. The commit path has the same exchanges and resets as `transaction`.
+
 The [backend](tests/backend.rt) and [peer](tests/peer.rt) fixtures include
 refusal with same-PID reuse and missing final synchronization. The
 [comparison](tests/transaction_bench.py) takes the built
@@ -99,7 +190,49 @@ refusal with same-PID reuse and missing final synchronization. The
 available backend slots. It holds waves of 1 or 100 leases and executes
 them serially. Each mode warms one wave and records 1,000 transactions.
 P99 spans BEGIN through release. Client CPU includes setup, checkout, warmup
-and output, excluding the server. No hosted results or measurements yet.
+and output, excluding the server. The [PostgreSQL package job](https://github.com/hvckfy/Rattle-Fang/actions/runs/52776702394/job/163354934517)
+passed at `138d5383fe201a5f723e470c9daa3877cbd1a5bf`. The separate
+[paired measurements](../../benchmarks/optional/postgres.md) report
+six rounds of direct and managed transactions per case on PostgreSQL 17.6.
+Even the 100-connection case has only one active client.
+
+### Start a transaction with its first read
+
+A scoped transaction that begins with a registered read can send both in one
+exchange. This opt-in saves one round trip. On one shared runner a read and an
+insert finished 24% more transactions per second with one connection and 17%
+more with 100, and [P99 fell by 16% and 14%](../../benchmarks/optional/postgres.md#opt-in-variants).
+A read before a batch of 100 rows showed no clear difference.
+`settle_transaction` stays the default and the control.
+
+```rust
+let report = scoped.checkout(wait)?.settle_transaction_with_read(COUNT, &[], wait, &stop, |tx, first| {
+    if first.rows != vec![vec![Field::I64(0)]] { return Ok(Settlement::Refuse("not empty")); }
+    Ok(Settlement::Commit(tx.execute(INSERT, &[Parameter::I32(45)], DmlPolicy::InsertOne)?))
+});
+```
+
+* The request holds the fixed BEGIN of `ScopedReadCommittedWrite`, then the
+  read, then one Sync. These are two separate extended-protocol statements.
+  PostgreSQL skips everything up to Sync after an error, so a failed BEGIN
+  never runs the read outside a transaction.
+* The callback receives the rows only after both command tags, the row count
+  and the final transaction state are valid. No write is sent before that.
+* The read uses the prepared reads and spends one of the 1,024 executions.
+  BEGIN and the read share one operation limit and the transaction deadline.
+* An error in BEGIN or in the read, a partial reply, a changed setting or an
+  expired deadline closes the session. PostgreSQL then rolls back. `cleanup` is
+  `Err(Error::Closed)`. Nothing is replayed.
+* A cancellation during the exchange takes effect after the complete reply:
+  the driver rolls back and retires the session.
+* A pool without `with_scoped_inserts`, a lease that ran a strict statement
+  and an unregistered read fail with `Error::InvalidInput` before any SQL.
+  The rest follows the [retirement policy](#retire-a-session-on-refusal-or-failure).
+
+[`transaction_bench.py`](tests/transaction_bench.py) compares both paths with
+the arguments `pipelined mixed mixed-batch` after the executable. The
+[secure probe](../fang-postgres-secure/README.md#measure-synchronization) has
+the modes `managed-write` and `pipelined-write`.
 
 ## Session synchronization
 

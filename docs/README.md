@@ -1,8 +1,8 @@
 # Fang documentation
 
-Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). To compare servers under load, read the [benchmark results](benchmarks.md), starting with the [comparison with Axum](benchmarks.md#comparison-with-axum-on-a-separate-machine).
+Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). For measured throughput and P99 latency, start with the [four-server results](benchmarks.md#latest-verified-results).
 
-The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
+This checkout describes the [v0.3.0 candidate](VERSIONING.md#v030-http2-transport). The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows development. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
 ## Index
 
@@ -23,12 +23,13 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Optional package measurements](../benchmarks/optional/README.md) | Reproduce matched package comparisons and inspect the available paired observations. |
-| [Benchmarks](benchmarks.md) | Loopback comparison with Gin, Axum and Keratine: methodology, hosted reproduction, measured results and limitations. |
+| [Benchmarks](benchmarks.md) | Compare [routine](benchmarks.md#routine-matrix) and [higher-concurrency](benchmarks.md#extended-scaling-matrix) HTTP workloads, [CPU placement](benchmarks.md#comparison-with-axum-on-a-separate-machine) and [optional packages](../benchmarks/optional/README.md#find-a-comparison). |
 | [Built with Fang](BUILT_WITH_FANG.md) | Matched application workloads for RattleForge and Fang-Atuin, with exact inputs and measurement limits. |
 | [Manual batch diagnostics](../benchmarks/diagnostics.md) | Hosted diagnostic matrix and interpretation of batch and connection-lifecycle timing. |
 | [RSS diagnostics](../benchmarks/rss-diagnostic.md) | Candidate manual diagnostic of one recorded peak-memory difference; not a performance result or gate. |
 | [Strike comparison](../benchmarks/strike/README.md) | Optional diagnostic against an external Strike build with proofs disabled; not equivalent proof coverage or a default comparator. |
 | [Sync operations](../benchmarks/sync/README.md) | Compare JSON writers, HTTP completion bodies and four PostgreSQL operations. |
+| [JSON string diagnostics](../benchmarks/json-strings/README.md) | CPU, latency and heap requests of unread and borrowed strings on pages of 1, 10 and 100 records. |
 | [JSON codec diagnostics](../benchmarks/json-codec/README.md) | Matched default codec and candidate-only large buffered HTTP/1 profiles; exact hosted evidence pending. |
 | [WebSocket diagnostics](../benchmarks/websocket/README.md) | Matched echo/session measurements and limits. |
 | [Ordinary request path budget](../tools/hot-path/README.md) | Emulated count of the machine code, instructions and stack of one ordinary request. Version 1 is checked against a reviewed budget. Version 2 is a separate diagnostic without one. |
@@ -50,6 +51,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | HTTP/1 over TLS, streaming and persistence, transport choices, ownership and remaining security gates. |
+| [Hybrid TLS evaluation](HYBRID_TLS_EVALUATION.md) | Negotiated groups, client compatibility and measured cost for isolated OpenSSL 3.5.10. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
@@ -61,7 +63,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Redis/Valkey](../packages/fang-redis/README.md) and [TLS](../packages/fang-redis/tls/README.md) | Bounded RESP2 client, pipeline and pool; optional authenticated TLS. |
-| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), exchange timing, optional TLS with SCRAM and [opt-in readiness](../packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
+| [PostgreSQL](../packages/fang-postgres/README.md) and [secure transport](../packages/fang-postgres-secure/README.md) | Typed queries, [audited write leases](../packages/fang-postgres/README.md#keep-prepared-reads-across-typed-writes), [settled transactions](../packages/fang-postgres/README.md#retire-a-session-on-refusal-or-failure), [returned rows](../packages/fang-postgres/README.md#return-rows-from-a-write), exchange timing, optional TLS with SCRAM and [opt-in readiness](../packages/fang-postgres-secure/README.md#check-database-readiness-before-serving). |
 | [MySQL / MariaDB](../packages/fang-mysql/README.md) | Experimental native prepared statements, typed values, transactions and bounded pool over mandatory verified TLS. |
 | [Generate SQLite result-row models](../packages/fang-sqlite/tools/row-codegen/README.md) | Write an ordered result snapshot and generate a typed, strict row decoder without opening a database. |
 | [SQLite](../packages/fang-sqlite/README.md) | Bounded typed prepared statements, transactions, [positional result-row decoding](../packages/fang-sqlite/README.md#decode-a-typed-result-row) and explicit synchronous storage limits; conditional foreign contracts. |
@@ -77,15 +79,17 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | Document | Contents |
 | --- | --- |
 | [Outbound HTTP client](../packages/fang-http-client/README.md) | Native bounded HTTP/1.1 streams, per-origin pool, cooperative cancellation and pure bounded query-pair encoding; separate HTTPS/HTTP/2 work remains open. |
-| [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoint registration, circuit and bulkhead admission, deadlines, retry budget and health metrics. |
+| [Resilience policies](../packages/fang-resilience/README.md) | Fixed endpoints, circuit breaking, [owned permit lifetimes](../packages/fang-resilience/ADMISSION.md), deadline and retry budgets. |
+| [Application error logging](../packages/fang-log/README.md) | Caller-selected writers, level filters and bounded causal context with explicit source locations. |
 | [Bounded configuration](../packages/fang-config/README.md) | Flat TOML parsing, typed defaults, file, environment and explicit overrides with an opt-in caller-supplied secret reader. |
-| [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Hosted transport evidence pending. |
+| [Git Smart HTTP](../packages/fang-git-http/README.md) | Optional discovery, fetch and push routes with caller-owned repository resolution and access decisions. Readiness mounts accept a numeric key or an [owned lookup](../packages/fang-git-http/README.md#carry-an-owned-lookup). Hosted transport evidence pending. |
 | [Process response streams](../packages/fang-process-stream/README.md) | Optional synchronous adapter for prepared child stdout with admission ownership, a deadline and total byte limits. HTTP and HTTPS qualification pending. |
 | [Application job queue](../packages/fang-workers/README.md) | Owned bounded FIFO admission, logical queued-cost accounting, ownership-preserving refusal and closing/draining; separate single-owner running-accounting candidate. |
 | [Static endpoint selection](../packages/fang-discovery/README.md) | Optional numerical endpoint validation, bounded unique static membership and Ready-only round robin; no DNS, identity verification or network operation. Candidate pending exact hosted checks. |
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts, HTTP/1 persistence, admitted completions and [binary streams](DESIGN.md#nonblocking-binary-streams) over TLS. |
+| [H2-only TLS](../packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) | Candidate listener, credential policy, ALPN and trust boundary |
 | [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that secure and integrity packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
 
 ### Manage identity and sessions
@@ -111,7 +115,7 @@ The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`
 | [gRPC wire helpers](../packages/fang-grpc/README.md) | Independent native protocol primitives and Protobuf consumer; no listener dependency. |
 | [Unary gRPC server pilot](../packages/fang-grpc/server/README.md) | Separate experimental cleartext unary service router; independent raw-wire, curl and pinned official grpcio unary checks, cooperative callback deadlines and remaining streaming/TLS gates. |
 | [UUID values](../packages/fang-uuid/README.md) | Optional fixed 16-octet value, exact ASCII parse/format, four-form compatibility and checked explicit UUIDv7 fields with [hosted proof and fixture evidence](https://github.com/hvckfy/Rattle-Fang/actions/runs/51533349361). |
-| [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Separate optional caller-timestamp generator using the existing canonical provider; dedicated conditional proof, independent and real-failure fixture scope. Results pending. |
+| [Random UUIDv7 adapter](../packages/fang-uuid-random/README.md) | Caller-supplied timestamps, bounded batches, separate provider proofs and real failure fixtures. See the [batch measurements](../benchmarks/optional/uuid-batch.jsonl). |
 
 ### Contribute to Fang
 

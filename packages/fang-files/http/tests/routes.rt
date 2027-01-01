@@ -2,9 +2,9 @@
 
 //! Loopback only. These fixed IDs belong to one fresh disposable directory.
 use fang::{App, ApplicationError, BodyLimits, BodyReader, Request, RequestValues, Response};
-use fang_files::Uploads;
-use fang_files_http::{Asset, MAX_STREAM_BYTES, stage_body, stage_part};
-use fang_files_linux::Root;
+use fang_files::{Uploads, directory::Manifest};
+use fang_files_http::{Asset, Site, MAX_STREAM_BYTES, stage_body, stage_part};
+use fang_files_linux::{Root, Tree};
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +32,9 @@ fn releases(app: &mut App, root: &Arc<Root>) -> io::Result<()> {
         let original = Asset::streamed(path, 8, 1_048_576).unwrap();
         let replacement = Asset::streamed(path, 9, 1_048_576).unwrap();
         app.route(method, path, move |request: &Request, _: &mut RequestValues| {
-            let access = request.header_values(b"X-Fixture-Access");
-            if access.len() != 1 || access[0] != b"granted" { return Err(ApplicationError::NotFound); }
+            if !matches!(request.unique_header(b"X-Fixture-Access"), Ok(Some(b"granted"))) {
+                return Err(ApplicationError::NotFound);
+            }
             let asset = if current.load(Ordering::Acquire) { &replacement } else { &original };
             asset.respond(&directory, request)
         })?;
@@ -42,6 +43,19 @@ fn releases(app: &mut App, root: &Arc<Root>) -> io::Result<()> {
         replaced.store(true, Ordering::Release);
         Ok(Response::no_content())
     })?;
+    Ok(())
+}
+
+fn mount(app: &mut App, paths: &[&[u8]], site: Site) -> io::Result<()> {
+    let shared = Arc::new(site);
+    for path in paths {
+        for method in [b"GET".as_slice(), b"HEAD".as_slice()] {
+            let site = shared.clone();
+            app.route(method, path, move |request: &Request, _: &mut RequestValues| {
+                site.respond(request)
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -56,6 +70,14 @@ fn main() -> io::Result<()> {
     let root = Arc::new(Root::open(&std::env::args().nth(1).unwrap()).unwrap());
     let pool = Arc::new(Uploads::new(1, 8200).unwrap());
     let mut app = App::new();
+    let deployed = std::env::args().nth(2).unwrap();
+    let tree = Tree::open(&deployed, b"/docs", Some(b"index.html"), Some(b"app.html"), 1).unwrap();
+    mount(&mut app, &[b"/docs", b"/docs/", b"/docs/*path"],
+        Site::directory(tree, 1, 1_048_576).unwrap())?;
+    let mut files = Manifest::new(b"/public", Some(b"index.txt"), None).unwrap();
+    files.insert(b"v1/index.txt", 12).unwrap();
+    mount(&mut app, &[b"/public", b"/public/", b"/public/*path"],
+        Site::published(root.clone(), files, 1, 16).unwrap())?;
     register(&mut app, &root, b"/static/report.TXT", 1, 16)?;
     register(&mut app, &root, b"/static/part.bin", 2, 8200)?;
     register(&mut app, &root, b"/static/link", 3, 16)?;
@@ -63,6 +85,9 @@ fn main() -> io::Result<()> {
     register(&mut app, &root, b"/static/hard", 5, 16)?;
     register(&mut app, &root, b"/static/large", 6, 8)?;
     register(&mut app, &root, b"/static/empty", 7, 0)?;
+    register(&mut app, &root, b"/static/directory", 10, 16)?;
+    register(&mut app, &root, b"/static/writable", 11, 16)?;
+    register(&mut app, &root, b"/static/plain.unknownext", 12, 16)?;
     releases(&mut app, &root)?;
     let limits = BodyLimits { bytes: 16384, time: Duration::from_secs(5) };
     let destination = root.clone();

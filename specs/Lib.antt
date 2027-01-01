@@ -4,6 +4,7 @@ pub mod Framing
 pub mod HeadLines
 pub mod Html
 pub mod InputErrors
+pub mod JsonStrings
 pub mod Mime
 pub mod RecordErrors
 pub mod TextInput
@@ -11,13 +12,15 @@ pub mod TrustedProxies
 pub mod Whitespace
 
 pub from RattleIntegers.Integer use leb_ℤ, positive_part
-from Prim.Native.Nat use min, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌^◌
+pub from Rattle.alloc.specs.Vec use swap_remove as h2_swap_remove, HasAt as H2At
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌^◌
 from Rattle.fang.types use MAX_STREAM_LIMIT, protocol-QueryIntegerError as QueryIntegerError
 from RattleGenerated.Prelude use Err, None, Ok, Option, Result, Some
 from native.Bool use eqb, leb, ltb
 from native.List use length
-from Rattle.fang.types use hpack-Header
-from std.Bool use Bool, cond, false, true
+from Rattle.fang.types use hpack-Header, hpack-Error as HpackError, hpack_integer-Integer, hpack-MAX_FIELD_BYTES
+from Prim.Native.Nat use ◌/◌
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
 from std.List use List, [], ◌++◌, ◌∷◌
 from std.Logic use ◌⊎◌
 from Rattle.core.specs.Text.Str use SameButCase
@@ -27,6 +30,7 @@ pub use Rattle.fang.specs.Framing as framing
 pub use Rattle.fang.specs.HeadLines as head_lines
 pub use Rattle.fang.specs.Html as html
 pub use Rattle.fang.specs.InputErrors as input_errors
+pub use Rattle.fang.specs.JsonStrings as json_strings
 pub use Rattle.fang.specs.Mime as mime
 pub use Rattle.fang.specs.RecordErrors as record_errors
 pub use Rattle.fang.specs.TextInput as text_input
@@ -65,6 +69,38 @@ unsigned text =
           | Some n ↦ cond (ltb n (2 ^ 64)) (Ok n) (Err QueryIntegerError.OutOfRange)
         ])
 
+-- The first byte is already consumed by the representation parser. Count
+-- only bytes examined from its suffix, including a rejected final digit.
+abbrev pub hpack_done : Result ℕ HpackError → ℕ → hpack_integer-Integer
+hpack_done answer count = record { value = answer; used = count }
+
+-- RFC 7541 §5.1, with natural-number arithmetic before the u32 bound.
+abbrev pub hpack_digits : (value factor used : ℕ) → List ℕ → hpack_integer-Integer
+hpack_digits _ _ used [] = hpack_done (Err HpackError.Truncated) used
+hpack_digits value factor used (byte ∷ rest) =
+    let next = value + (byte % 128) * factor in
+    cond (ltb 4294967295 next) (hpack_done (Err HpackError.Integer) (used + 1))
+        (cond (ltb byte 128) (hpack_done (Ok next) (used + 1))
+            (cond (ltb used 4 && leb (factor * 128) 4294967295)
+                (hpack_digits next (factor * 128) (used + 1) rest)
+                (hpack_done (Err HpackError.Integer) (used + 1))))
+
+abbrev pub hpack_integer : ℕ → ℕ → List ℕ → hpack_integer-Integer
+hpack_integer first mask suffix =
+    let prefix = first % (mask + 1) in
+    cond (ltb prefix mask) (hpack_done (Ok prefix) 0) (hpack_digits prefix 1 0 suffix)
+
+-- Literal strings of at most 8192 octets require at most two continuations.
+abbrev pub hpack_length : ℕ → List ℕ
+hpack_length size = cond (ltb size 127) [ size ]
+    (cond (ltb size 255) [ 127, size - 127 ]
+        [ 127, 128 + (size - 127) % 128, (size - 127) / 128 ])
+
+-- Interpret the actual writer's prefix in front of an arbitrary payload.
+abbrev pub hpack_read_length : List ℕ → hpack_integer-Integer
+hpack_read_length [] = hpack_done (Err HpackError.Truncated) 0
+hpack_read_length (first ∷ suffix) = hpack_integer first 127 suffix
+
 -- Charge the actual stored fields in their oldest-first order.
 abbrev pub hpack_sum {ℓ} : {A : Type ℓ} → (A → ℕ) → List A → ℕ
 hpack_sum _ [] = 0
@@ -72,6 +108,13 @@ hpack_sum width (field ∷ rest) = width field + hpack_sum width rest
 
 abbrev pub hpack_width : hpack-Header → ℕ
 hpack_width field = length field.name + length field.value + 32
+
+-- A small aggregate alone does not imply the separate per-field bound.
+-- Shared by the HPACK decoder and the HTTP/2 field validator.
+abbrev pub h2_field_sizes : List hpack-Header → Bool
+h2_field_sizes [] = true
+h2_field_sizes (field ∷ rest) =
+    leb (length field.name + length field.value) hpack-MAX_FIELD_BYTES && h2_field_sizes rest
 
 -- Stop at the first fitting suffix; this rules out evicting an extra entry.
 abbrev pub hpack_trim : (budget used : ℕ) → List hpack-Header → List hpack-Header
@@ -102,3 +145,34 @@ abbrev pub hpack_literal_prefix : ℕ → Bool → List ℕ
 hpack_literal_prefix index sensitive =
     let first = min index 15 + cond sensitive 16 0 in
     cond (ltb index 15) [ first ] [ first, index - 15 ]
+
+-- Each ID strictly exceeds its predecessor. The final ID is the owner's
+-- high-water mark, or zero when no stream has been presented.
+abbrev pub h2_history : (previous : ℕ) → List ℕ → (highest : ℕ) → Bool
+h2_history previous [] highest = eqb previous highest
+h2_history previous (id ∷ rest) highest =
+    ltb previous id && leb id 2147483647 && eqb (id % 2) 1 && h2_history id rest highest
+
+-- Search must distinguish a recorded ID from a gap below the high-water mark.
+abbrev pub h2_seen : List ℕ → ℕ → Bool
+h2_seen [] _ = false
+h2_seen (first ∷ rest) id = eqb first id || h2_seen rest id
+
+-- Elapsed time is clamped before multiplying by either configured rate.
+abbrev pub h2_refill : ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+h2_refill last now tokens rate burst =
+    cond (ltb now last || ltb burst tokens) None
+        (cond (eqb rate 256 && eqb burst 64000)
+            (Some (min (tokens + min (now - last) burst * 256) burst))
+            (cond (eqb rate 64 && eqb burst 32000)
+                (Some (min (tokens + min (now - last) burst * 64) burst))
+                None))
+
+-- RFC 9113 §8.2.1: HTAB and SP are allowed only inside the field value.
+-- An empty sequence has neither a leading nor a trailing whitespace octet.
+abbrev pub h2_field_value : Bool → Bool → List ℕ → Bool
+h2_field_value _ trailing [] = cond trailing false true
+h2_field_value first _ (byte ∷ rest) =
+    let space = eqb byte 32 || eqb byte 9 in
+    let valid = cond (eqb byte 9) true (cond (eqb byte 127) false (leb 32 byte)) in
+    cond (first && space) false (cond valid (h2_field_value false space rest) false)

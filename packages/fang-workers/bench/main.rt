@@ -3,7 +3,9 @@
 //! Fixed-work comparison against a count-only application FIFO matching
 //! Fang-Atuin's admission and wakeup pattern, with a finite drain.
 
-use fang_workers::{Executor, ExecutorConfig, Refusal, SubmissionError};
+mod intervals;
+
+use fang_workers::{AdmissionCounts, AdmissionError, Executor, ExecutorConfig, Refusal, SubmissionError, Submitter};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,14 +30,14 @@ fn perform(job: Job) {
     job.done.1.notify_one();
 }
 
-struct Local {
-    queue: Mutex<VecDeque<Job>>,
+struct Local<J> {
+    queue: Mutex<VecDeque<J>>,
     ready: Condvar,
     closed: AtomicBool,
 }
 
-impl Local {
-    fn offer(&self, job: Job) -> Result<bool, Job> {
+impl<J> Local<J> {
+    fn offer(&self, job: J) -> Result<bool, J> {
         let Ok(mut queue) = self.queue.try_lock() else { return Err(job); };
         if queue.len() >= CAPACITY { return Ok(false); }
         queue.push_back(job);
@@ -44,7 +46,7 @@ impl Local {
         Ok(true)
     }
 
-    fn work(&self) {
+    fn work(&self, run: fn(J)) {
         loop {
             let mut queue = self.queue.lock().unwrap();
             while queue.is_empty() {
@@ -53,7 +55,7 @@ impl Local {
             }
             let job = queue.pop_front().unwrap();
             drop(queue);
-            perform(job);
+            run(job);
         }
     }
 
@@ -110,18 +112,53 @@ where F: Fn(Job) -> Result<bool, Job> + Sync {
     (start, refused.load(Ordering::Relaxed), contended.load(Ordering::Relaxed))
 }
 
+/// `Ok(false)` is a full queue. `Err` returns a job that met a busy lock. With
+/// `waiting` the executor retries a busy lock itself and never returns one.
+fn submit<J>(producer: &Submitter<J>, waiting: bool, job: J) -> Result<bool, J> {
+    let timeout = Duration::from_secs(30);
+    let refused = if waiting {
+        match producer.submit_within(job, 1, timeout, Duration::from_secs(2), |_| false) {
+            Ok(_) => return Ok(true),
+            Err(AdmissionError::Refused(rejected)) => rejected,
+            Err(_) => panic!("the admission wait ended without an answer"),
+        }
+    } else {
+        match producer.try_submit(job, 1, timeout) {
+            Ok(_) => return Ok(true),
+            Err(SubmissionError::Contended(returned, _)) => return Err(returned),
+            Err(SubmissionError::Refused(rejected)) => rejected,
+            Err(_) => panic!("invalid benchmark timeout"),
+        }
+    };
+    assert_eq!(refused.reason, Refusal::Full);
+    Ok(false)
+}
+
+/// Every refusal has a cause. Only a full queue may refuse here.
+fn check_causes(counts: AdmissionCounts, refused: u64, contended: u64) {
+    assert_eq!((counts.full, counts.contended), (refused, contended));
+    assert_eq!(counts.cost_limit + counts.closed + counts.cancelled + counts.invalid_timeout, 0);
+    assert_eq!(counts.expired, 0);
+}
+
 fn main() {
-    let local = std::env::args().nth(1).unwrap() == "local";
+    let arm = std::env::args().nth(1).unwrap();
+    assert!(matches!(arm.as_str(), "local" | "executor" | "waiting"));
+    let local = arm == "local";
+    let waiting = arm == "waiting";
     let clients = std::env::args().nth(2).unwrap().parse::<usize>().unwrap();
-    let flood = std::env::args().nth(3).unwrap() == "saturated";
+    let load = std::env::args().nth(3).unwrap();
     assert!(matches!(clients, 1 | 4 | 16));
+    if load == "intervals" { return intervals::run(local, waiting, clients); }
+    assert!(load == "steady" || load == "saturated");
+    let flood = load == "saturated";
     let samples = Arc::new(Mutex::new(Vec::with_capacity(clients * OFFERS)));
     let (start, refused, contended) = if local {
         let fifo = Local {
             queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), closed: AtomicBool::new(false),
         };
         thread::scope(|scope| {
-            for _ in 0..WORKERS { scope.spawn(|| fifo.work()); }
+            for _ in 0..WORKERS { scope.spawn(|| fifo.work(perform)); }
             let result = produce(clients, flood, samples.clone(), |job| fifo.offer(job));
             fifo.close();
             result
@@ -130,20 +167,14 @@ fn main() {
         let owner = Executor::new(ExecutorConfig { workers: WORKERS, max_queued: CAPACITY, max_cost: 40 },
             |job, _| perform(job)).unwrap();
         let producer = owner.submitter();
-        let result = produce(clients, flood, samples.clone(), |job| {
-            match producer.try_submit(job, 1, Duration::from_secs(30)) {
-                Ok(_) => Ok(true),
-                Err(SubmissionError::Contended(returned, _)) => Err(returned),
-                Err(SubmissionError::Refused(rejected)) => {
-                    assert_eq!(rejected.reason, Refusal::Full);
-                    Ok(false)
-                }
-                Err(_) => panic!("invalid benchmark timeout"),
-            }
-        });
+        let (start, refused, contended) = produce(clients, flood, samples.clone(),
+            |job| submit(&producer, waiting, job));
+        let counts = producer.admission();
+        check_causes(counts, refused as u64, contended as u64);
         let stats = owner.drain();
         assert_eq!(stats.skipped, 0);
-        result
+        // A waiting producer retries inside the executor, which counts the same busy attempts.
+        (start, refused, if waiting { counts.busy_attempts as usize } else { contended })
     };
     let elapsed = start.elapsed().as_nanos();
     let waits = samples.lock().unwrap();

@@ -5,6 +5,7 @@ import math
 import os
 import importlib.util
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,32 @@ def postgres(exe, arm, case):
     sample.update(exchanges=sum(exchanges), resets=sum(resets), hits=sum(hits),
                   latency_ns=times, p99_us=sorted(times)[989] / 1000,
                   completed=len(times), ops_s=len(times)*1e9/sum(times))
+    return sample
+
+
+def server_cpu_us():
+    """CPU time of the disposable PostgreSQL container, with all of its processes."""
+    path = Path(f"/sys/fs/cgroup/system.slice/docker-{os.environ['PG_CONTAINER']}.scope/cpu.stat")
+    return int(re.search(r"^usage_usec (\d+)$", path.read_text(), re.M)[1])
+
+
+def variants(exe, arm, case):
+    """One opt-in of the managed scoped transaction, or the control that repeats the baseline."""
+    pool, change, work = case
+    api = change if arm == "changed" and change != "control" else "managed"
+    before = server_cpu_us()
+    rows, sample = child([exe, pool, "scoped", api, work])
+    server = server_cpu_us() - before
+    assert len(rows) == 1000 and all(len(row) == 4 for row in rows)
+    exchanges, resets, hits, times = zip(*rows)
+    begin, read = 1, work.startswith("mixed")
+    # BEGIN, the insert or its batch, COMMIT, and the read unless BEGIN carries it.
+    assert set(exchanges) == {begin + 2 + (read and api != "pipelined")}, set(exchanges)
+    assert sum(resets) == 0 and sum(hits) == 1000 * read
+    ordered = sorted(times)
+    sample.update(api=api, exchanges=sum(exchanges), hits=sum(hits), server_cpu_us=server,
+                  server_cpu_us_op=server / len(times), latency_ns=times, p50_us=ordered[499] / 1000, p95_us=ordered[949] / 1000,
+                  p99_us=ordered[989] / 1000, completed=len(times), ops_s=len(times) * 1e9 / sum(times))
     return sample
 
 
@@ -88,6 +115,9 @@ def main(name, exe):
     table = {
         "postgres": (postgres, ["direct", "managed"], itertools.product(
             ["1", "100"], ["strict", "scoped"], ["single", "batch", "mixed"])),
+        "postgres-variants": (variants, ["baseline", "changed"], [
+            (pool, change, work) for pool in ("1", "100") for change, works in (
+                ("control", ("mixed", "mixed-batch")), ("pipelined", ("mixed", "mixed-batch"))) for work in works]),
         "workers": (workers, ["local", "executor"], itertools.product(
             ["1", "4", "16"], ["steady", "saturated"])),
         "secrets": (secrets, ["local", "owned"], [("96",)]),

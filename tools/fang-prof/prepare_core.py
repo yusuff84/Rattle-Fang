@@ -48,7 +48,8 @@ INJECTIONS = {
          "DISPATCH", "0"),
         ("posts: &mut Vec<ContextPostMiddleware>) -> Result<Option<Response>, ErrorClass> {",
          "PRE_MIDDLEWARE", "0"),
-        ("        while let Some(post) = posts.pop() {", "POST_MIDDLEWARE", "0"),
+        # The start of a binary route has such a loop too, for an early response.
+        ("        };\n        while let Some(post) = posts.pop() {", "POST_MIDDLEWARE", "0"),
         ("Handler::Context(f, pre) => {\n            for &callback in pre {",
          "CONTEXT_PRE", "0"),
     ],
@@ -501,16 +502,16 @@ H2_SESSION = {
         "        drop(profile_wait);\n"
         "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WORKER_RUN, 0);",
-    "        Completion { identity, id, method, result, reservation }":
-        "        Completion { identity, id, method, result, reservation, profile_generation }",
+    "        Completion { identity, id, is_head, result, reservation }":
+        "        Completion { identity, id, is_head, result, reservation, profile_generation }",
     "pub(super) struct Session<'a> {\n    identity: Identity,":
         "pub(super) struct Session<'a> {\n"
         "    profile_generation: Option<u64>,\n"
         "    profile_lifetime: Option<crate::profile_meter::Scope>,\n"
         "    identity: Identity,",
-    "let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),":
+    "let mut session = Self { identity, budget, peer, scheme, state: Connection::new(now), field_block: FieldBlock::new(),":
         "let mut session = Self { profile_generation: crate::profile_meter::next_generation(), profile_lifetime: None,\n"
-        "            identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),",
+        "            identity, budget, peer, scheme, state: Connection::new(now), field_block: FieldBlock::new(),",
     "        session.queue(Control::Settings)?;\n        Ok(session)":
         "        let _context = session.profile_context(0);\n"
         "        session.profile_lifetime = Some(crate::profile_meter::span(&crate::profile_meter::H2_CONNECTION, 0));\n"
@@ -551,8 +552,8 @@ H2_SESSION = {
         "        if now >= self.slots[index].deadline || !self.state.dispatch(id)",
     "Some(Work { identity: self.identity, id, request, reservation, gate, deadline:":
         "Some(Work { profile_generation: self.profile_generation, profile_wait: None, identity: self.identity, id, request, reservation, gate, deadline:",
-    "        let Completion { identity, id, method, result, reservation } = completion;":
-        "        let Completion { identity, id, method, result, reservation, profile_generation } = completion;\n"
+    "        let Completion { identity, id, is_head, result, reservation } = completion;":
+        "        let Completion { identity, id, is_head, result, reservation, profile_generation } = completion;\n"
         "        let _context = crate::profile_meter::enter_h2(identity.slot(), profile_generation, id);",
     "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {":
         "    fn header_output(&mut self, id: u32) -> Result<bool, Fatal> {\n"
@@ -576,7 +577,7 @@ H2_SESSION = {
         "                    let id = match control { Control::Window(id, _) | Control::Reset(id, _) => id, _ => 0 };\n"
         "                    let _context = self.profile_context(id);\n"
         "                    let bytes = control_wire(control)?;",
-    "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let Some(current) = &mut self.current":
+    "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let current = self.current.as_ref().ok_or(Fatal(INTERNAL))?;":
         "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n"
         "        let id = match self.current.as_ref().map(|current| current.sent) {\n"
         "            Some(Sent::Header { id, .. }) | Some(Sent::Data { id, .. }) => id,\n"
@@ -584,11 +585,11 @@ H2_SESSION = {
         "            _ => 0,\n"
         "        };\n"
         "        let _context = self.profile_context(id);\n"
-        "        let Some(current) = &mut self.current",
-    "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n        if current.offset == 0 {":
-        "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n"
+        "        let current = self.current.as_ref().ok_or(Fatal(INTERNAL))?;",
+    "        let next = transport_cursor::advance(current.offset, count, current.bytes.len()).ok_or(Fatal(INTERNAL))?;\n        self.start_output()?;":
+        "        let next = transport_cursor::advance(current.offset, count, current.bytes.len()).ok_or(Fatal(INTERNAL))?;\n"
         "        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WRITE_PROGRESS, count);\n"
-        "        if current.offset == 0 {",
+        "        self.start_output()?;",
     "                    Control::Window(0, bytes) => if !self.state.credit_connection(bytes as usize) { return Err(Fatal(INTERNAL)); },":
         "                    Control::Window(0, bytes) => {\n"
         "                        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_CREDIT_WRITTEN, bytes as usize);\n"
@@ -632,6 +633,21 @@ H2_SESSION = {
     "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {":
         "fn wire(kind: Kind, flags: u8, id: u32, payload: &[u8]) -> Result<Vec<u8>, Fatal> {\n"
         "    let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WIRE_ENCODE, payload.len());",
+}
+
+# The original pre-TLS session and the shared typed TLS session have exactly
+# three reviewed differing source anchors. Match one complete variant, never a
+# mixture or substring guess. Both emit the identical meter vocabulary.
+H2_SESSION_PRIOR = {
+    "let mut session = Self { identity, budget, peer, scheme, state: Connection::new(now), field_block: FieldBlock::new(),": (
+        "let mut session = Self { identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),",
+        "let mut session = Self { profile_generation: crate::profile_meter::next_generation(), profile_lifetime: None,\n            identity, budget, peer, state: Connection::new(now), field_block: FieldBlock::new(),"),
+    "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let current = self.current.as_ref().ok_or(Fatal(INTERNAL))?;": (
+        "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let Some(current) = &mut self.current",
+        "    pub(super) fn wrote(&mut self, count: usize) -> Result<(), Fatal> {\n        let id = match self.current.as_ref().map(|current| current.sent) {\n            Some(Sent::Header { id, .. }) | Some(Sent::Data { id, .. }) => id,\n            Some(Sent::Control(Control::Window(id, _))) | Some(Sent::Control(Control::Reset(id, _))) => id,\n            _ => 0,\n        };\n        let _context = self.profile_context(id);\n        let Some(current) = &mut self.current"),
+    "        let next = transport_cursor::advance(current.offset, count, current.bytes.len()).ok_or(Fatal(INTERNAL))?;\n        self.start_output()?;": (
+        "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n        if current.offset == 0 {",
+        "        if count == 0 || count > current.bytes.len() - current.offset { return Err(Fatal(INTERNAL)); }\n        let _profile = crate::profile_meter::span(&crate::profile_meter::H2_WRITE_PROGRESS, count);\n        if current.offset == 0 {"),
 }
 
 H2_SERVER_STAGES = ["H2_QUEUE_WAIT", "H2_OWNER_READ", "H2_OWNER_WRITE", "H2_OWNER_SUBMIT", "H2_OWNER_TICK",
@@ -747,8 +763,8 @@ TLS_PROVIDER = {
         "        };",
     "        if answer < 0 {\n            self.close();":
         "        if answer < 0 {\n            drop(profile_tls_span(TlsPhase::ReadError, 0));\n            self.close();",
-    "        if got > count {\n            self.close();":
-        "        if got > count {\n            drop(profile_tls_span(TlsPhase::ReadError, 0));\n            self.close();",
+    "        if !handshake::progress(count, got, false) {\n            self.close();":
+        "        if !handshake::progress(count, got, false) {\n            drop(profile_tls_span(TlsPhase::ReadError, 0));\n            self.close();",
     "        if got == 0 { self.eof = true; }":
         "        if got == 0 { drop(profile_tls_span(TlsPhase::ReadEof, 0)); self.eof = true; }",
     "        let answer = ffi::fang_https_write(self.handle, &data[..count], ms);":
@@ -760,8 +776,8 @@ TLS_PROVIDER = {
         "        };",
     "        if answer <= 0 {\n            self.close();":
         "        if answer <= 0 {\n            drop(profile_tls_span(TlsPhase::WriteError, 0));\n            self.close();",
-    "        if sent > count {\n            self.close();":
-        "        if sent > count {\n            drop(profile_tls_span(TlsPhase::WriteError, 0));\n            self.close();",
+    "        if !handshake::progress(count, sent, true) {\n            self.close();":
+        "        if !handshake::progress(count, sent, true) {\n            drop(profile_tls_span(TlsPhase::WriteError, 0));\n            self.close();",
     "pub enum Outcome { Served, HandshakeRejected, ExchangeFailed, Cancelled }":
         "pub enum Outcome { Served, HandshakeRejected, ExchangeFailed, Cancelled }\n\n"
         "fn profile_outcome(outcome: Outcome) -> Outcome {\n"
@@ -777,8 +793,8 @@ TLS_PROVIDER = {
     "fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {":
         "fn reserve_slot(active: &Mutex<usize>, capacity: usize) -> io::Result<Permit<'_>> {\n"
         "    let _profile = profile_tls_span(TlsPhase::Reserve, 0);",
-    "    if *held >= capacity { return Err(io::ErrorKind::WouldBlock.into()); }":
-        "    if *held >= capacity {\n"
+    "    if !handshake::reserve(&mut *held, capacity, false) { return Err(io::ErrorKind::WouldBlock.into()); }":
+        "    if !handshake::reserve(&mut *held, capacity, false) {\n"
         "        drop(profile_tls_span(TlsPhase::ReserveRefused, 0));\n"
         "        return Err(io::ErrorKind::WouldBlock.into());\n"
         "    }",
@@ -1012,12 +1028,66 @@ def trace_config(sample_rate, capacity):
         raise ValueError("trace rate and capacity must be in 1..65536")
 
 
+# Recognize the reviewed TLS-only readiness method, not just an arbitrary
+# extra MOD call or a comment mentioning it.
+TLS_SOCKET_ARM = """    pub(super) fn arm_tls_socket(&self, fd: RawFd, token: u64, read: bool, write: bool) -> io::Result<()> {
+        if !read && !write { return Err(io::ErrorKind::InvalidInput.into()); }
+        let interest = (if read { READABLE | PEER_CLOSED } else { 0 }) | (if write { WRITABLE } else { 0 });
+        let event = encode(interest | ONE_SHOT, token);
+        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
+        checked(answer).map(|_| ())
+    }"""
+
+
+# Newer owners commit the fragment and clear its lock only after validating
+# both cursor progress and the final-fragment flag. Emit the meter after both.
+CHECKED_FRAGMENT = """                let complete = if trailing {
+                    let Some(fields) = &reply.trailers else { return Err(Fatal(INTERNAL)); };
+                    transitions::advance(&mut reply.trailer_pos, fields.len(), length)
+                } else {
+                    transitions::advance(&mut reply.header_pos, reply.fields.len(), length)
+                };
+                if complete != Some(last) || !transitions::finish_fragment(&mut self.header_lock, id, last) {
+                    return Err(Fatal(INTERNAL));
+                }
+"""
+
+
+def h2_session_pairs(text):
+    current = [text.count(anchor) for anchor in H2_SESSION_PRIOR]
+    previous = [text.count(pair[0]) for pair in H2_SESSION_PRIOR.values()]
+    if current == [1, 1, 1] and previous == [0, 0, 0]:
+        prior = False
+    elif current == [0, 0, 0] and previous == [1, 1, 1]:
+        prior = True
+    else:
+        raise ValueError("expected exactly one complete reviewed H2 session variant")
+    pairs = []
+    for anchor, replacement in H2_SESSION.items():
+        if prior and anchor in H2_SESSION_PRIOR:
+            anchor, replacement = H2_SESSION_PRIOR[anchor]
+        if "reply.trailer_pos" in anchor and "transitions::finish_fragment" in text:
+            if prior or anchor in text or text.count(CHECKED_FRAGMENT) != 1:
+                raise ValueError("unexpected checked H2 trailer context")
+            previous = anchor.removesuffix("                if last {")
+            anchor = anchor.replace(previous, CHECKED_FRAGMENT)
+            replacement = replacement.replace(previous, CHECKED_FRAGMENT)
+        pairs.append((anchor, replacement))
+    return tuple(pairs)
+
+
 def replace_mod_calls(text, original, replacement):
-    # The reviewed lasting-registration variant adds exactly one additional MOD
-    # callsite. Unexpected wrappers/anchors fail preparation instead of silently
-    # creating incomplete call counters.
+    # Historical legacy/lasting variants have two/three MOD callsites. TLS
+    # H2 adds exactly the reviewed fourth on top of lasting readiness only.
+    # Unexpected wrappers/anchors fail preparation instead of silently
+    # producing incomplete or opportunistically counted calls.
     lasting = "fn arm_lasting(&self, fd: RawFd, token: u64) -> io::Result<()> {" in text
-    expected = 3 if lasting else 2
+    tls_mentions = text.count("fn arm_tls_socket(")
+    tls = tls_mentions != 0
+    if tls and (not lasting or tls_mentions != 1 or text.count(TLS_SOCKET_ARM) != 1
+                or TLS_SOCKET_ARM.count(original) != 1):
+        raise ValueError("unexpected TLS socket MOD method")
+    expected = 4 if tls else (3 if lasting else 2)
     if text.count(original) != expected:
         raise ValueError(f"expected {expected} exact epoll MOD callsites")
     return text.replace(original, replacement)
@@ -1130,7 +1200,18 @@ def add_meter_proof_import(text):
 
 
 def instrument_tls_provider(text):
+    checks = (
+        ("!handshake::progress(count, got, false)", "got > count"),
+        ("!handshake::progress(count, sent, true)", "sent > count"),
+        ("!handshake::reserve(&mut *held, capacity, false)", "*held >= capacity"),
+    )
+    checked = [condition in text for condition, _ in checks]
+    if any(checked) and not all(checked):
+        raise ValueError("mixed TLS progress and admission policies")
     for old, new in TLS_PROVIDER.items():
+        if not any(checked):
+            for condition, legacy in checks:
+                old, new = old.replace(condition, legacy), new.replace(condition, legacy)
         text = replace_once(text, old, new)
     for old, new, count in TLS_OUTCOMES:
         if text.count(old) != count:
@@ -1182,7 +1263,7 @@ def transform(root, sample_rate=16, capacity=16384):
                 text = replace_once(text, old, new)
             stages.extend(H2_SERVER_STAGES)
         if path == "src/http2_session.rt":
-            for old, new in H2_SESSION.items():
+            for old, new in h2_session_pairs(text):
                 text = replace_once(text, old, new)
             stages.extend(H2_SESSION_STAGES)
         if path == "src/websocket.rt":
