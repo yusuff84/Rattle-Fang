@@ -38,9 +38,9 @@ const LOCK:&str="SELECT pg_catalog.pg_try_advisory_lock($1::bigint)";
 const UNLOCK:&str="SELECT pg_catalog.pg_advisory_unlock($1::bigint)";
 const INSERT_SQL:&[u8]=b"INSERT INTO public._sqlx_migrations(version,description,success,checksum,execution_time) VALUES ($1,$2,true,$3,-1)";
 const TIMING_SQL:&[u8]=b"UPDATE public._sqlx_migrations SET execution_time=$1 WHERE version OPERATOR(pg_catalog.=) $2::pg_catalog.int8";
-const DIGEST_SQL:&[u8]=b"SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS digest";
-// Six files, and only version 5 has more than one span: 6 sources and 2 spans.
-const DIGEST_REQUESTS:usize=8;
+const DIGEST_SQL:&[u8]=b"SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS d1";
+// Six files. Version 5 sends its source and both spans in one request.
+const DIGEST_REQUESTS:usize=6;
 const EMPTY:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NULL AS admitted"];
 const PREFIX1:&[&str]=&["SELECT pg_catalog.to_regclass('public.apply_rows') IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND NOT attisdropped) AS admitted"];
 const PREFIX2:&[&str]=&["SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid='public.apply_rows'::pg_catalog.regclass AND attname='flag' AND atttypid=16 AND NOT attisdropped) AND pg_catalog.to_regclass('public.done_witness') IS NULL AS admitted"];
@@ -130,7 +130,7 @@ impl Transport for FaultTransport {
         if self.left==0 {
             self.inserting=parse_eq(bytes,INSERT_SQL);
             if parse_eq(bytes,b"ROLLBACK"){self.trace.rollbacks.fetch_add(1,Ordering::SeqCst);}
-            if parse_eq(bytes,DIGEST_SQL){self.trace.digests.fetch_add(1,Ordering::SeqCst);}
+            if bytes.len()>6 && bytes[0]==b'P' && bytes[6..].starts_with(DIGEST_SQL){self.trace.digests.fetch_add(1,Ordering::SeqCst);}
             if parse_eq(bytes,b"COMMIT") {
                 self.trace.commits.fetch_add(1,Ordering::SeqCst);
                 if self.fault==Fault::AfterCommitSend {self.armed=true;}

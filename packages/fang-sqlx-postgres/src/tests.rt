@@ -30,14 +30,44 @@ fn scalar_reply_is_exact() {
 }
 
 #[test]
+fn digest_request_text_and_bounds() {
+    assert_eq!(digest_sql(1),"SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS d1");
+    assert_eq!(digest_sql(2),"SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS d1, pg_catalog.sha384($2::pg_catalog.bytea) AS d2");
+    // The largest admitted file stays inside the driver limits of 128
+    // parameters, 64 KiB of SQL and a 1 MiB frame.
+    let values=fang_sqlx_profile::MAX_SPANS_PER_MIGRATION+1;
+    assert!(values<=128 && digest_sql(values).len()<=64*1024);
+    assert!(2*fang_sqlx_profile::MAX_SOURCE_BYTES+4*values<fang_postgres::MAX_FRAME_BYTES);
+}
+
+fn digests(names:&[&[u8]],values:Vec<Field>)->QueryResult {
+    let mut columns=Vec::new();
+    for name in names {columns.push(column(name,17));}
+    select(columns,vec![values])
+}
+
+#[test]
 fn typed_digest_reply_shape() {
-    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;48])]])),
-        Ok(Digest384::from_bytes([3;48])));
-    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;47])]])),
-        Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
-    assert_eq!(digest_reply(&select(vec![column(b"digest",17)],vec![vec![Field::Bytes(vec![3;49])]])),
-        Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth)));
-    assert_eq!(digest_reply(&select(vec![column(b"digest",25)],vec![vec![Field::Bytes(vec![3;48])]])),Err(Error::UnexpectedReply));
+    let d=|byte:u8,width:usize|Field::Bytes(vec![byte;width]);
+    let width=Err(Error::Profile(fang_sqlx_profile::Error::DigestWidth));
+    let refused=Err(Error::UnexpectedReply);
+    assert_eq!(digest_reply(&digests(&[b"d1"],vec![d(3,48)]),1),Ok(vec![Digest384::from_bytes([3;48])]));
+    for count in [0usize,47,49] {
+        assert_eq!(digest_reply(&digests(&[b"d1"],vec![d(3,count)]),1),width);
+        assert_eq!(digest_reply(&digests(&[b"d1",b"d2"],vec![d(3,48),d(4,count)]),2),width);
+    }
+    assert_eq!(digest_reply(&select(vec![column(b"d1",25)],vec![vec![d(3,48)]]),1),refused);
+    assert_eq!(digest_reply(&digests(&[b"d1",b"d2",b"d3"],vec![d(3,48),d(4,48),d(5,48)]),3),
+        Ok(vec![Digest384::from_bytes([3;48]),Digest384::from_bytes([4;48]),Digest384::from_bytes([5;48])]));
+    // Missing, extra, reordered, duplicated and null values.
+    assert_eq!(digest_reply(&digests(&[b"d1"],vec![d(3,48)]),2),refused);
+    assert_eq!(digest_reply(&digests(&[b"d1",b"d2",b"d3"],vec![d(3,48),d(4,48),d(5,48)]),2),refused);
+    assert_eq!(digest_reply(&digests(&[b"d2",b"d1"],vec![d(4,48),d(3,48)]),2),refused);
+    assert_eq!(digest_reply(&digests(&[b"d1",b"d1"],vec![d(3,48),d(3,48)]),2),refused);
+    assert_eq!(digest_reply(&digests(&[b"d1",b"d2"],vec![d(3,48)]),2),refused);
+    assert_eq!(digest_reply(&digests(&[b"d1",b"d2"],vec![d(3,48),Field::Null]),2),refused);
+    let two=vec![vec![d(3,48)],vec![d(3,48)]];
+    assert_eq!(digest_reply(&select(vec![column(b"d1",17)],two),1),refused);
 }
 
 fn ledger_columns()->Vec<Column> {

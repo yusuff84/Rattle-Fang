@@ -21,7 +21,6 @@ use std::time::{Duration, Instant};
 const IDENTITY: &str = "SELECT pg_catalog.current_database()::pg_catalog.text AS database_name, CURRENT_USER::pg_catalog.text AS role_name, SESSION_USER::pg_catalog.text AS session_role, pg_catalog.current_setting('server_version_num') AS server_version, pg_catalog.current_setting('client_encoding') AS client_encoding, pg_catalog.current_setting('server_encoding') AS server_encoding, pg_catalog.pg_my_temp_schema() OPERATOR(pg_catalog.=) 0::pg_catalog.oid AS no_temp, NOT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() AND locktype OPERATOR(pg_catalog.=) 'advisory'::pg_catalog.text) AS no_advisory";
 const LOCK: &str = "SELECT pg_catalog.pg_try_advisory_lock($1::pg_catalog.int8) AS locked";
 const UNLOCK: &str = "SELECT pg_catalog.pg_advisory_unlock($1::pg_catalog.int8) AS unlocked";
-const DIGEST: &str = "SELECT pg_catalog.sha384($1::pg_catalog.bytea) AS digest";
 const SETTINGS: &str = "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation, pg_catalog.current_setting('transaction_read_only') AS read_only, pg_catalog.current_setting('search_path') AS path, pg_catalog.current_setting('row_security') AS row_security";
 const PRESENT: &str = "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relname='_sqlx_migrations') AS present";
 const LEDGER: &str = "SELECT version, description, success, checksum, execution_time FROM public._sqlx_migrations ORDER BY version LIMIT 65";
@@ -180,23 +179,30 @@ impl<T: Transport> Run<'_, T> {
         }
     }
 
-    fn sha384(&mut self, source: &[u8]) -> Result<Digest384, Error> {
-        let reply = self.query(DIGEST,&[Parameter::Bytes(source)],TransactionStatus::InTransaction,false)?;
-        digest_reply(&reply)
+    // Real PG-native SHA-384 of each part, in the order of the parts.
+    fn sha384(&mut self, parts: &[&[u8]]) -> Result<Vec<Digest384>, Error> {
+        let mut params = Vec::new();
+        for part in parts { params.push(Parameter::Bytes(*part)); }
+        let reply = self.query(&digest_sql(parts.len()),&params,TransactionStatus::InTransaction,false)?;
+        digest_reply(&reply,parts.len())
     }
 
-    // Execute actual PG-native SHA-384 on every exact source/span byte
-    // inside the read-only snapshot, before touching ledger rows.
+    // Hash every exact source/span byte range inside the read-only snapshot,
+    // before touching ledger rows. One request carries the source of a file
+    // and its spans: at most 65 values and twice the 64 KiB source bound.
     fn verify_digests(&mut self, manifest: &CheckedManifest<'_>) -> Result<(), Error> {
         for migration in manifest.migrations() {
             let source = migration.source;
-            let whole = self.sha384(source)?;
-            if whole != migration.digest { return Err(Error::Profile(fang_sqlx_profile::Error::SourceDigest)); }
-            for span in migration.spans {
-                // A span as long as the source has the bytes just hashed.
-                // Its own expected digest is still compared.
-                let digest = if span.end - span.start == source.len() { whole }
-                    else { self.sha384(&source[span.start..span.end])? };
+            let mut parts = vec![source];
+            // A single checked span is the whole source, so one value is
+            // compared with both expected digests.
+            if migration.spans.len() > 1 {
+                for span in migration.spans { parts.push(&source[span.start..span.end]); }
+            }
+            let digests = self.sha384(&parts)?;
+            if digests[0] != migration.digest { return Err(Error::Profile(fang_sqlx_profile::Error::SourceDigest)); }
+            for (index, span) in migration.spans.iter().enumerate() {
+                let digest = if digests.len() == 1 { digests[0] } else { digests[index + 1] };
                 if digest != span.digest { return Err(Error::Profile(fang_sqlx_profile::Error::SpanDigest)); }
             }
         }
@@ -241,11 +247,31 @@ fn boolean(reply:&QueryResult,name:&[u8]) -> Result<bool,Error> {
     }
 }
 
-fn digest_reply(reply:&QueryResult) -> Result<Digest384,Error> {
-    match one(reply,&[(b"digest".as_slice(),17)])? {
-        [Field::Bytes(value)]=>Digest384::try_from_bytes(value).map_err(Error::Profile),
-        _=>Err(Error::UnexpectedReply),
+// One named column for each parameter. Only these numbers vary in the text.
+fn digest_sql(count:usize) -> String {
+    let mut sql=String::from("SELECT ");
+    for n in 1..=count {
+        if n>1 {sql.push_str(", ");}
+        sql.push_str(&format!("pg_catalog.sha384(${}::pg_catalog.bytea) AS d{}",n,n));
     }
+    sql
+}
+
+// Exactly `count` digests in the order of the parameters. A missing, extra,
+// reordered or malformed column refuses the whole reply before any comparison.
+fn digest_reply(reply:&QueryResult,count:usize) -> Result<Vec<Digest384>,Error> {
+    let mut names=Vec::new();
+    for n in 1..=count {names.push(format!("d{}",n).into_bytes());}
+    let mut expected=Vec::new();
+    for name in &names {expected.push((name.as_slice(),17u32));}
+    let mut digests=Vec::new();
+    for field in one(reply,&expected)? {
+        match field {
+            Field::Bytes(value)=>digests.push(Digest384::try_from_bytes(value).map_err(Error::Profile)?),
+            _=>return Err(Error::UnexpectedReply),
+        }
+    }
+    Ok(digests)
 }
 
 fn validate_prefix(reply:&QueryResult,manifest:&CheckedManifest<'_>)->Result<usize,Error> {
