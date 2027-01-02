@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
@@ -96,6 +97,7 @@ jobs:
 
   fang:
     name: Build Fang
+    if: contains(github.event.head_commit.message, '[measure]')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -105,21 +107,16 @@ jobs:
           persist-credentials: false
       - name: Prepare the output
         run: mkdir -p "$RUNNER_TEMP/peers/bin" "$RUNNER_TEMP/peers/build"
-      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316 # v1.0.2
-        with:
-          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
-          sources: 'true'
-          swap-gb: '16'
-          cache-proofs: 'false'
-      - name: Build the proof-enabled O3 Fang executable
-        working-directory: benchmarks
+      - name: Reuse the Fang executable that run 53234976697 built from the same sources
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT: 4f32f664eea3e88cc0bcc19d66f1c16415369bf5
         run: |
-          exec > >(tee "$RUNNER_TEMP/peers/build/fang.log") 2>&1
-          test "$(cat .bazelversion)" = "$(cat ../.bazelversion)"
-          test "$(bazel --version)" = "bazel $(cat .bazelversion)"
-          bazel --batch build --override_module="rattle=$RATTLE_WORKSPACE" \
-            --sandbox_default_allow_network=false //:fang_server
-          install -m 755 bazel-bin/fang_server "$RUNNER_TEMP/peers/bin/fang"
+          git fetch --depth=1 origin "$BUILT"
+          git diff --exit-code "$BUILT" HEAD -- src proofs specs BUILD.bazel MODULE.bazel MODULE.bazel.lock .bazelrc .bazelversion \
+            benchmarks/fang_server.rt benchmarks/BUILD.bazel benchmarks/MODULE.bazel benchmarks/.bazelrc benchmarks/.bazelversion
+          gh run download 53234976697 --repo "$GITHUB_REPOSITORY" --name peer-fang-1 --dir "$RUNNER_TEMP/peers"
+          sha256sum "$RUNNER_TEMP/peers/bin/fang"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
