@@ -24,7 +24,7 @@ import apart
 import run
 
 
-PEERS = {"fiber": "Fiber"}
+PEERS = {"fiber": "Fiber", "kestrel": "Kestrel"}
 OTHERS = {"fang": "Fang", "gin": "Gin", "axum": "Axum"}
 BACKLOG = 4096
 REQUESTS = 65536

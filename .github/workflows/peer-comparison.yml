@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'benchmarks/fiber/**'
+      - 'benchmarks/kestrel/**'
       - 'benchmarks/fixture_contract.py'
       - 'benchmarks/peers.py'
       - 'benchmarks/test_peers.py'
@@ -13,7 +14,7 @@ on:
       peer:
         description: Server to compare with Fang, Gin and Axum
         type: choice
-        options: [fiber]
+        options: [fiber, kestrel]
         default: fiber
       runners:
         description: Runners as a JSON list; a result needs at least six
@@ -36,7 +37,8 @@ defaults:
     shell: bash
 
 env:
-  PEER: ${{ inputs.peer || 'fiber' }}
+  DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+  DOTNET_NOLOGO: '1'
 
 jobs:
   servers:
@@ -89,8 +91,22 @@ jobs:
           rustc -Vv
           cargo build --release --locked
           install -m 755 target/release/axum-server "$RUNNER_TEMP/peers/bin/axum"
-      - name: Check the response bytes and the lifecycle of the new server first
-        run: python3 -I benchmarks/fixture_contract.py --output "$RUNNER_TEMP/peers/build/$PEER-contract" "$PEER=$RUNNER_TEMP/peers/bin/$PEER"
+      - name: Build Kestrel with the pinned SDK and no package source
+        working-directory: benchmarks/kestrel
+        run: |
+          exec > >(tee "$RUNNER_TEMP/peers/build/kestrel.log") 2>&1
+          bash install-sdk.sh "$RUNNER_TEMP/dotnet"
+          export DOTNET_ROOT="$RUNNER_TEMP/dotnet" PATH="$RUNNER_TEMP/dotnet:$PATH"
+          dotnet --info
+          dotnet publish kestrel.csproj --configuration Release --output "$RUNNER_TEMP/peers/bin/kestrel"
+          cat "$RUNNER_TEMP/peers/bin/kestrel/kestrel.runtimeconfig.json"
+      - name: Check the response bytes and the lifecycle of the new servers first
+        env:
+          DOTNET_ROOT: ${{ runner.temp }}/dotnet
+        run: |
+          bin="$RUNNER_TEMP/peers/bin"
+          python3 -I benchmarks/fixture_contract.py --output "$RUNNER_TEMP/peers/build/new-contract" \
+            "fiber=$bin/fiber" "kestrel=$bin/kestrel/kestrel"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -146,15 +162,19 @@ jobs:
           pattern: peer-*
           merge-multiple: true
           path: ${{ runner.temp }}/peers
+      - name: Install the pinned .NET runtime
+        run: bash benchmarks/kestrel/install-sdk.sh "$RUNNER_TEMP/dotnet"
       - name: Compare the fixtures
+        env:
+          DOTNET_ROOT: ${{ runner.temp }}/dotnet
         run: |
           bin="$RUNNER_TEMP/peers/bin"
-          chmod +x "$bin"/*
+          chmod +x "$bin"/{fang,gin,axum,client,fiber,kestrel/kestrel}
           python3 -I benchmarks/fixture_contract.py --without-timeouts axum --output "$RUNNER_TEMP/peers/build/contract" \
-            "fang=$bin/fang" "gin=$bin/gin" "axum=$bin/axum" "$PEER=$bin/$PEER"
+            "fang=$bin/fang" "gin=$bin/gin" "axum=$bin/axum" "fiber=$bin/fiber" "kestrel=$bin/kestrel/kestrel"
           cat "$RUNNER_TEMP/peers/build/contract.md" >> "$GITHUB_STEP_SUMMARY"
-          cp "$bin/$PEER" "$bin/$PEER-copy"
-          (cd "$RUNNER_TEMP/peers" && sha256sum bin/*) | tee "$RUNNER_TEMP/peers/build/SHA256SUMS"
+          for peer in fiber kestrel; do cp -r "$bin/$peer" "$bin/$peer-copy"; done
+          (cd "$RUNNER_TEMP/peers" && find bin -type f -exec sha256sum {} +) | tee "$RUNNER_TEMP/peers/build/SHA256SUMS"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
@@ -183,13 +203,17 @@ jobs:
           pattern: peer-binaries-*
           merge-multiple: true
           path: ${{ runner.temp }}/peers
+      - name: Install the pinned .NET runtime
+        run: bash benchmarks/kestrel/install-sdk.sh "$RUNNER_TEMP/dotnet"
       - name: Run the servers in shuffled order
         env:
+          DOTNET_ROOT: ${{ runner.temp }}/dotnet
+          PEER: ${{ inputs.peer || 'fiber' }}
           RUNNER: ${{ matrix.runner }}
           REPETITIONS: ${{ inputs.repetitions || '1' }}
         run: |
           (cd "$RUNNER_TEMP/peers" && sha256sum -c build/SHA256SUMS)
-          chmod +x "$RUNNER_TEMP"/peers/bin/*
+          chmod +x "$RUNNER_TEMP"/peers/bin/{fang,gin,axum,client,fiber,fiber-copy,kestrel/kestrel,kestrel-copy/kestrel}
           # A separate network namespace keeps the connection tracking of the runner out of the measurement.
           sudo ip netns add peers
           sudo ip -n peers link set lo up
