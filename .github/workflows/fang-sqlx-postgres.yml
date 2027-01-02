@@ -45,8 +45,7 @@ jobs:
         with:
           path: ~/.cache/rattle-proofs
           key: rattle-proofs-v1-${{ env.RATTLE_COMMIT }}-${{ hashFiles('.bazelversion') }}
-      - if: github.event_name == 'pull_request'
-        run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
       - name: Pinned native proofs and reply tests
         working-directory: packages/fang-sqlx-postgres
         env:
