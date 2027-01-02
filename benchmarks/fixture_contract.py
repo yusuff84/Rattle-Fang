@@ -6,6 +6,7 @@ on it, so that a comparison can name these differences.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import socket
@@ -228,10 +229,17 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("servers", nargs="+", metavar="NAME=EXECUTABLE")
     args = parser.parse_args()
+    binaries = dict(server.split("=", 1) for server in args.servers)
+    # The checks mostly wait for timeouts, so the servers do not need to take turns.
+    with ThreadPoolExecutor(len(binaries)) as executor:
+        pending = {name: executor.submit(check, str(Path(binary).resolve()), name not in args.without_timeouts)
+                   for name, binary in binaries.items()}
     reports = {}
-    for server in args.servers:
-        name, _, binary = server.partition("=")
-        reports[name] = check(str(Path(binary).resolve()), name not in args.without_timeouts)
+    for name, result in pending.items():
+        try:
+            reports[name] = result.result()
+        except Exception as error:
+            raise RuntimeError(f"{name} does not match the other fixtures") from error
     args.output.with_suffix(".json").write_text(json.dumps(reports, indent=2) + "\n")
     args.output.with_suffix(".md").write_text(summary(reports))
 

@@ -90,6 +90,15 @@ class Harness(unittest.TestCase):
         self.assertNotIn("memory_after", found)
 
 
+class Executables(unittest.TestCase):
+    def test_a_server_is_a_file_or_a_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "kestrel-copy").mkdir()
+            self.assertEqual(peers.executable(root, "kestrel-copy"), root / "kestrel-copy" / "kestrel")
+            self.assertEqual(peers.executable(root, "fiber-copy"), root / "fiber-copy")
+
+
 class Judgement(unittest.TestCase):
     limit = peers.LIMITS["p99_ms"]
 

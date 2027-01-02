@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compare one more HTTP server with Fang, Gin and Axum, next to a second copy of its own executable.
 
-`run` takes the samples of one runner. `pool` combines runners and applies the limits below. They are fixed here,
+`warmup` shows how many requests a fresh server needs to reach its speed. `run` takes the samples of one runner. `pool` combines runners and applies the limits below. They are fixed here,
 before any result of a counted run is known. This comparison is separate from the default matrix.
 """
 
@@ -37,6 +37,9 @@ CALIBRATIONS = 2
 CLOSED_CELLS = [("shared", workload, mode, clients, 0)
                 for workload in run.WORKLOADS for mode in ("keep-alive", "new-tcp") for clients in CLIENTS]
 CLOSED_CELLS += [("split", "plaintext", mode, clients, 0) for mode in ("keep-alive", "new-tcp") for clients in CLIENTS]
+# Bursts on one fresh server, to see when its speed stops changing.
+WARMUP_BURSTS = 24
+WARMUP_BURST_REQUESTS = 8192
 RATED_CELLS = [("split", "plaintext", "keep-alive", RATED_CLIENTS, share) for share in SHARES]
 
 MIN_RUNNERS = 6
@@ -123,6 +126,47 @@ def compact(row, output):
     return dict(result, values=values, successes=measurement["successes"], connections=measurement["connections"])
 
 
+def warmup(names, bin_dir, output):
+    """Send bursts to one fresh process of each server. The last bursts show the speed that a warm-up has to reach."""
+    output.mkdir(parents=True, exist_ok=True)
+    lines = ["## Speed of a fresh server", "", f"64 keep-alive clients send `/plaintext` in bursts of {WARMUP_BURST_REQUESTS:,} requests. "
+             "CPU time has a resolution of 10 ms.", "", "| Requests before | " + " | ".join(
+                 f"{name} req/s | {name} CPU µs/req" for name in names) + " |", "| ---: |" + " ---: | ---: |" * len(names)]
+    columns = []
+    for name in names:
+        logs = output / f"warmup-{name}"
+        logs.mkdir()
+        with (logs / "server.log").open("w") as out:
+            server = subprocess.Popen([executable(bin_dir.resolve(), name)], stdin=subprocess.PIPE, stdout=out)
+        try:
+            port = run.await_port(server, logs / "server.log")
+            rows = []
+            for burst in range(WARMUP_BURSTS):
+                before = run.cpu_ticks(server.pid)
+                found, _ = run.request_phase(bin_dir.resolve() / "client", port, "plaintext", RATED_CLIENTS,
+                                             WARMUP_BURST_REQUESTS // RATED_CLIENTS, 16, logs, f"burst-{burst}", dict(os.environ))
+                if found["status"] != "passed":
+                    raise RuntimeError(f"{name}: burst {burst} failed")
+                used = 1e6 * (run.cpu_ticks(server.pid) - before) / os.sysconf("SC_CLK_TCK") / WARMUP_BURST_REQUESTS
+                rows.append(f"{found['requests_per_second']:,.0f} | {used:.1f}")
+            columns.append(rows)
+            server.stdin.close()
+            if server.wait(timeout=run.SERVER_TIMEOUT):
+                raise RuntimeError(f"{name} did not stop cleanly")
+        finally:
+            if server.poll() is None:
+                server.kill()
+                server.wait()
+    lines += [f"| {burst * WARMUP_BURST_REQUESTS:,} | " + " | ".join(row) + " |" for burst, row in enumerate(zip(*columns))]
+    (output / "warmup.md").write_text("\n".join(lines) + "\n")
+
+
+def executable(bin_dir, name):
+    """A server is one file, or a directory with its executable and the files that this needs."""
+    path = bin_dir / name
+    return path / name.removesuffix("-copy") if path.is_dir() else path
+
+
 def host(cpus, client):
     """Describe this runner. The build job records the toolchains."""
     lines = Path("/proc/cpuinfo").read_text().splitlines()
@@ -136,7 +180,7 @@ def host(cpus, client):
 
 def measure(peer, runner, repetitions, bin_dir, output):
     output.mkdir(parents=True, exist_ok=True)
-    binaries = {name: bin_dir.resolve() / name for name in (*arms(peer), "client")}
+    binaries = {name: executable(bin_dir.resolve(), name) for name in (*arms(peer), "client")}
     identity = run.binary_identity(binaries)
     if identity[peer] != identity[f"{peer}-copy"]:
         raise ValueError(f"the copy of the {peer} executable differs")
@@ -306,12 +350,18 @@ def main():
     one.add_argument("--repetitions", type=int, required=True)
     one.add_argument("--bin-dir", type=Path, required=True)
     one.add_argument("--output", type=Path, required=True)
+    fresh = commands.add_parser("warmup")
+    fresh.add_argument("--bin-dir", type=Path, required=True)
+    fresh.add_argument("--output", type=Path, required=True)
+    fresh.add_argument("servers", nargs="+")
     several = commands.add_parser("pool")
     several.add_argument("--output", type=Path, required=True)
     several.add_argument("results", type=Path, nargs="+", help="peers-results.json of each runner")
     args = parser.parse_args()
     if args.command == "run":
         return measure(args.peer, args.runner, args.repetitions, args.bin_dir, args.output)
+    if args.command == "warmup":
+        return warmup(args.servers, args.bin_dir, args.output)
     return pool(args.output, args.results)
 
 
