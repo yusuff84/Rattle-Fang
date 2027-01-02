@@ -28,7 +28,9 @@ PEERS = {"fiber": "Fiber", "kestrel": "Kestrel"}
 OTHERS = {"fang": "Fang", "gin": "Gin", "axum": "Axum"}
 BACKLOG = 4096
 REQUESTS = 65536
-WARMUP_REQUESTS = 32768
+# Every server of a comparison gets the same warm-up. Kestrel compiles its code in steps while it serves: with separate CPUs it reached
+# its speed only after about 400,000 keep-alive requests or 200,000 new connections. The other servers start at their speed.
+WARMUP_REQUESTS = {"fiber": {"keep-alive": 32768, "new-tcp": 32768}, "kestrel": {"keep-alive": 524288, "new-tcp": 262144}}
 CLIENTS = (16, 64, 256)
 RATED_CLIENTS = 64
 SHARES = (50, 80)  # Percent of the throughput of the slowest server.
@@ -77,9 +79,9 @@ def order(peer, runner, repetition, cell):
     return shuffled
 
 
-def options(places, cell, **rest):
-    placement, _, _, _, share = cell
-    common = dict(placement=placement, cpus=places[placement], requested_backlog=BACKLOG, warmup_requests=WARMUP_REQUESTS,
+def options(peer, places, cell, **rest):
+    placement, _, mode, _, share = cell
+    common = dict(placement=placement, cpus=places[placement], requested_backlog=BACKLOG, warmup_requests=WARMUP_REQUESTS[peer][mode],
                   sampling=False, memory_after=True, extended_tail=True, stagger_ms=0, trace=False, cell=list(cell))
     if share:
         return dict(common, variant=f"rate-{share}-{placement}", batch=run.RATE_BATCH, requests=run.RATE_REQUESTS, **rest)
@@ -91,7 +93,7 @@ def calibrations(peer, runner, places):
     cell = ("split", "plaintext", "keep-alive", RATED_CLIENTS, 0)
     for repetition in range(1, CALIBRATIONS + 1):
         for arm in order(peer, runner, repetition, ("calibration", *cell)):
-            yield arm, cell, repetition, dict(options(places, cell), variant="calibration", batch=run.RATE_BATCH,
+            yield arm, cell, repetition, dict(options(peer, places, cell), variant="calibration", batch=run.RATE_BATCH,
                                               requests=run.RATE_REQUESTS)
 
 
@@ -100,7 +102,7 @@ def cases(peer, runner, places, repetitions, capacity):
         for cell in CLOSED_CELLS + RATED_CELLS:
             rate = dict(offered_share=cell[-1], rate=int(capacity * cell[-1] / 100)) if cell[-1] else {}
             for arm in order(peer, runner, repetition, cell):
-                yield arm, cell, repetition, options(places, cell, **rate)
+                yield arm, cell, repetition, options(peer, places, cell, **rate)
 
 
 def compact(row, output):
@@ -114,6 +116,8 @@ def compact(row, output):
         path.unlink()
     if row["status"] != "passed":
         return result
+    # The times of the warm-up requests are large and not a result.
+    (path.parent / "warmup.json").unlink(missing_ok=True)
     measurement, memory = row["measurement"], row["memory_after"]
     pss = (memory["smaps_rollup"]["value"] or {}).get("Pss")
     values = dict(run.latency_metrics(row), **{"p99.9_ms": measurement["latency_ms"]["p99.9"]},
@@ -199,6 +203,7 @@ def measure(peer, runner, repetitions, bin_dir, output):
     env = dict(os.environ)
     calibration = run.calibrate_send_q()
     report = dict(schema_version=1, matrix="peers", peer=peer, runner=runner, repetitions=repetitions, status="incomplete",
+                  warmup_requests=WARMUP_REQUESTS[peer],
                   commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
                   metadata=host(cpus, binaries["client"]), binaries=identity, placements=places,
                   send_q_calibration=calibration, calibration=[], samples=[])
@@ -289,6 +294,7 @@ def summary(reports):
         f"## {PEERS[peer]} next to Fang, Gin and Axum: {len(reports)} runner(s)", "",
         f"Commit `{first['commit']}` · {first['metadata']['client_version']} · {len(rows)} samples, {len(failed)} failed · "
         f"{sum(row.get('successes', 0) for row in rows):,} measured requests", "",
+        "Warm-up of every server: " + ", ".join(f"{count:,} {mode} requests" for mode, count in WARMUP_REQUESTS[peer].items()), "",
         "CPU models: " + ", ".join(sorted(str(report["metadata"]["cpu_model"]) for report in reports)), "",
         "`shared`: server and client use the same CPUs. `split`: each has its own half. Values are medians over the runners "
         "of the median of their repetitions.", "",

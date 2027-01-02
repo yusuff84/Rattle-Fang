@@ -274,11 +274,12 @@ Both serve the [same two endpoints](#server-settings) from one process on an OS-
 
 The [fixture check](../benchmarks/fixture_contract.py) runs before any measurement. It requires the same status, content type, body, `Content-Length` and connection behavior from every server, as well as the backlog, a single process and a clean stop. These differences remain:
 
+- **Header limit.** Fang, Fiber and Kestrel reject a field of 9,000 bytes. Gin and Axum accept it. The client sends short headers.
 - **Header fields.** Fiber, Gin and Axum add `Date`. Kestrel adds `Date` and `Server`. Fang adds neither, so its responses are shorter.
 - **Connection limits.** Fang closes a connection after 100 requests and limits open connections. Fiber accepts 262,144 concurrent connections. The client sends at most 16 requests per connection, so the keep-alive cap of Fang does not apply.
 - **Timeouts.** Fiber has read, write and idle timeouts. Kestrel has no write timeout and keeps its minimum response data rate. It closes an idle connection after up to seven seconds. Axum has no timeouts.
 - **Threads.** Fang uses 64 workers. The other servers choose their own number.
-- **Runtime compilation.** Kestrel compiles code while it runs. Every server gets the same longer warm-up of 32,768 requests, and a separate step records the speed of a fresh server over its first requests.
+- **Runtime compilation.** Kestrel compiles its code in steps while it runs. In a [check with two CPUs each](https://github.com/yusuff84/Rattle-Fang/actions/runs/53238711118), a fresh Kestrel served about 40,000 keep-alive requests per second at first and 76,000 to 88,000 after about 400,000 requests. With new connections it needed about 200,000. Every server of the Kestrel comparison therefore gets 524,288 keep-alive or 262,144 new-TCP warm-up requests. The other four servers had their full speed within the first 32,768 requests, which is the warm-up of the Fiber comparison.
 
 ### How the peer comparison decides
 

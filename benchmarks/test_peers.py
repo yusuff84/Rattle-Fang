@@ -56,13 +56,15 @@ class Cases(unittest.TestCase):
         self.assertNotEqual(orders(1), orders(2))
 
     def test_all_servers_get_the_same_load(self):
-        for case in [*peers.cases("fiber", 1, PLACES, 1, 50000.0), *peers.calibrations("fiber", 1, PLACES)]:
-            cell, diagnostic = case[1], case[3]
-            self.assertEqual(diagnostic["requested_backlog"], 4096)
-            self.assertEqual(diagnostic["warmup_requests"], peers.WARMUP_REQUESTS)
-            self.assertEqual(diagnostic["requests"] % cell[3], 0)
-            self.assertEqual(diagnostic.get("rate"), {0: None, 50: 25000, 80: 40000}[cell[-1]])
-            self.assertEqual(run.server_command("server", diagnostic), ["server"])
+        for peer in peers.PEERS:
+            for case in [*peers.cases(peer, 1, PLACES, 1, 50000.0), *peers.calibrations(peer, 1, PLACES)]:
+                cell, diagnostic = case[1], case[3]
+                self.assertEqual(diagnostic["requested_backlog"], 4096)
+                self.assertEqual(diagnostic["warmup_requests"], peers.WARMUP_REQUESTS[peer][cell[2]])
+                self.assertEqual(diagnostic["warmup_requests"] % cell[3], 0)
+                self.assertEqual(diagnostic["requests"] % cell[3], 0)
+                self.assertEqual(diagnostic.get("rate"), {0: None, 50: 25000, 80: 40000}[cell[-1]])
+                self.assertEqual(run.server_command("server", diagnostic), ["server"])
 
 
 class Harness(unittest.TestCase):
@@ -81,9 +83,9 @@ class Harness(unittest.TestCase):
             return found, [call.args[4] for call in phase.call_args_list]
 
     def test_warmup_and_memory_are_options_of_a_sample(self):
-        found, counts = self.sample(peers.options(PLACES, peers.CLOSED_CELLS[0]))
+        found, counts = self.sample(peers.options("kestrel", PLACES, peers.CLOSED_CELLS[0]))
         self.assertEqual(found["status"], "passed", found["reason"])
-        self.assertEqual(counts, [1, peers.WARMUP_REQUESTS // 16, peers.REQUESTS // 16])
+        self.assertEqual(counts, [1, 524288 // 16, peers.REQUESTS // 16])
         self.assertEqual(found["memory_after"]["status"]["value"]["Threads"], 3)
         found, counts = self.sample(dict(variant="other", requests=4096, stagger_ms=0, trace=False))
         self.assertEqual(counts, [1, 64, 256])
