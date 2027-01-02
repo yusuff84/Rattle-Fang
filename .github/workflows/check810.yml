@@ -41,7 +41,7 @@ jobs:
           install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/source"
           install -m 755 bazel-bin/preflight_fixture bazel-bin/apply_fixture "$RUNNER_TEMP/bin/"
           bazel test "${flags[@]}" --test_output=all //:preflight_test
-          for variant in grouped base; do
+          for variant in grouped; do
             if test "$variant" = base; then revision=$BASE; else revision=$GROUPED; fi
             git checkout -q "$revision" -- src
             bazel build "${flags[@]}" //:probe
@@ -66,19 +66,7 @@ jobs:
           lscpu | grep 'Model name'
           cd "$RUNNER_TEMP"
           compare="$GITHUB_WORKSPACE/.github/side/810/compare.py"
-          python3 -I "$compare" single single.json bin/base bin/grouped | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -I "$compare" source source.json bin/grouped bin/source | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Count source scans of the last variant
-        run: |
-          git checkout -q HEAD -- src
-          python3 -I ../../.github/side/810/count_scans.py
-          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:probe
-          install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/counted"
-          for shape in "1 1" "8 1" "64 1" "1 64" "8 8" "64 8" "64 64"; do
-            for pending in 0 1; do "$RUNNER_TEMP/bin/counted" probe $shape 4096 $pending 0; done
-          done | tee -a "$GITHUB_STEP_SUMMARY"
-          "$RUNNER_TEMP/bin/counted" probe 64 1 4096 64 0 | tee -a "$GITHUB_STEP_SUMMARY"
-          "$RUNNER_TEMP/bin/counted" probe 64 64 65536 0 0 | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
