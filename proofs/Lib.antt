@@ -69,6 +69,8 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as protocol-framing-default_tact
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_credit-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as http2_state-admission-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as readiness-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as server-descriptor_limit-default_tactic
+pub from Rattle.core.specs.Lemmas.Auto use auto as server-reserve_descriptors-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-identity-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as pool-extra_budget-extra_policy-default_tactic
 pub from Rattle.core.specs.Lemmas.Auto use auto as json_bounds-default_tactic
@@ -218,6 +220,7 @@ suspend-arm_timer-timerfd_settime-requires-clause-buffer_4 _ = refl
 -- Linux prlimit64 fills a fixed-size x86-64 rlimit64. The output is a zeroed 16-byte array.
 pub server-descriptor_limit-prlimit64-requires-clause-buffer_4 {𝓁} :
     needs.server-descriptor_limit-prlimit64-requires-clause-buffer_4-goal {𝓁}
+unfolding native.List.replicate
 server-descriptor_limit-prlimit64-requires-clause-buffer_4 _ = refl
 
 pub context-slots-place-loop-index-preserved {𝓁} : needs.context-slots-place-loop-index-preserved-goal {𝓁}
