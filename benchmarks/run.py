@@ -892,7 +892,8 @@ def sample(framework, workload, clients, mode, repetition, binaries, output, env
             try:
                 port = await_port(server, stdout)
                 check_descriptor_budget(report, server.pid)
-                for phase, count in (("readiness", 1), ("warmup", max(4, (diagnostic or {}).get("warmup_requests", 1024) // clients))):
+                warmup = ("warmup", max(4, (diagnostic or {}).get("warmup_requests", 1024) // clients))
+                for phase, count in (("readiness", 1), *[warmup] * (diagnostic or {}).get("warmup_rounds", 1)):
                     report[phase], _ = request_phase(
                         binaries["client"], port, workload, 1 if phase == "readiness" else clients,
                         count, 1 if phase == "readiness" else batch, logs, phase, env, cpus=client_cpus,

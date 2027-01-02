@@ -28,6 +28,7 @@ PEERS = {"fiber": "Fiber", "kestrel": "Kestrel"}
 OTHERS = {"fang": "Fang", "gin": "Gin", "axum": "Axum"}
 BACKLOG = 4096
 REQUESTS = 65536
+CLIENT_REQUESTS = 4096  # The most requests that the load generator accepts for each client, so a long warm-up takes several rounds.
 # Every server of a comparison gets the same warm-up. Kestrel compiles its code in steps while it serves: with separate CPUs it reached
 # its speed only after about 400,000 keep-alive requests or 200,000 new connections. The other servers start at their speed.
 WARMUP_REQUESTS = {"fiber": {"keep-alive": 32768, "new-tcp": 32768}, "kestrel": {"keep-alive": 524288, "new-tcp": 262144}}
@@ -80,8 +81,11 @@ def order(peer, runner, repetition, cell):
 
 
 def options(peer, places, cell, **rest):
-    placement, _, mode, _, share = cell
-    common = dict(placement=placement, cpus=places[placement], requested_backlog=BACKLOG, warmup_requests=WARMUP_REQUESTS[peer][mode],
+    placement, _, mode, clients, share = cell
+    total = WARMUP_REQUESTS[peer][mode]
+    rounds = math.ceil(total / clients / CLIENT_REQUESTS)
+    common = dict(placement=placement, cpus=places[placement], requested_backlog=BACKLOG, warmup_requests=total // rounds,
+                  warmup_rounds=rounds,
                   sampling=False, memory_after=True, extended_tail=True, stagger_ms=0, trace=False, cell=list(cell))
     if share:
         return dict(common, variant=f"rate-{share}-{placement}", batch=run.RATE_BATCH, requests=run.RATE_REQUESTS, **rest)
