@@ -93,8 +93,8 @@ fn witness_head(bytes:&[u8])->bool {
 /// Exact source and metadata under explicitly trusted application review.
 /// Source and description are static immutable bytes; caller must never use
 /// dynamic/untrusted data, transaction commands, or side-effectful catalog
-/// admission functions. The span partition/digests are revalidated before
-/// the first write. The finite expected tags only check actual responses.
+/// admission functions. The span partition is checked when the plan is made and
+/// the digests before the first write. The finite expected tags only check actual responses.
 pub struct ReviewedMigration<'a> {
     pub version: i64,
     pub description: &'static str,
@@ -123,6 +123,7 @@ pub enum LedgerStart {
 /// caller is still responsible for the correctness of its checks and SQL.
 pub struct TrustedPlan<'a> {
     migrations: &'a [ReviewedMigration<'a>],
+    manifest: CheckedManifest<'a>,
     expected_prefix: usize,
     target_prefix: usize,
     start: LedgerStart,
@@ -130,53 +131,44 @@ pub struct TrustedPlan<'a> {
 }
 
 impl<'a> TrustedPlan<'a> {
+    /// Runs every source, range, digest-shape and command check. The plan keeps
+    /// the checked manifest and immutable borrows, so `apply` does not repeat them.
     pub fn from_reviewed_sources(migrations:&'a [ReviewedMigration<'a>],
         expected_prefix:usize,target_prefix:usize,start:LedgerStart,checks:&'a [&'static str])
         -> Result<Self,ApplyProblem> {
-        let plan=Self{migrations,expected_prefix,target_prefix,start,checks};
-        plan.check(&plan.descriptors()?)?;
-        Ok(plan)
-    }
-
-    // The result is unchecked. Only `check` makes it usable for a run.
-    fn descriptors(&self)->Result<Vec<Migration<'_>>,ApplyProblem> {
-        if !policy::prefix_range(self.expected_prefix,self.target_prefix,self.migrations.len())
-            || !policy::witness_count(self.checks.len()) {
+        if !policy::prefix_range(expected_prefix,target_prefix,migrations.len())
+            || !policy::witness_count(checks.len()) {
             return Err(ApplyProblem::InvalidPlan);
         }
-        if self.start==LedgerStart::InitializeEmpty && (self.expected_prefix!=0 || self.target_prefix==0) {
+        if start==LedgerStart::InitializeEmpty && (expected_prefix!=0 || target_prefix==0) {
             return Err(ApplyProblem::InvalidPlan);
         }
-        for check in self.checks {
+        for check in checks {
             if !policy::witness_bytes(check.len()) || check.as_bytes().contains(&0) || !witness_head(check.as_bytes()) {
                 return Err(ApplyProblem::InvalidPlan);
             }
         }
         let mut descriptors=Vec::new();
-        for entry in self.migrations {
+        for entry in migrations {
             if !policy::command_count(entry.commands.len(),entry.spans.len()) {
                 return Err(ApplyProblem::InvalidPlan);
             }
             descriptors.push(Migration{version:entry.version,description:entry.description,
                 source:entry.source,digest:entry.digest,spans:entry.spans});
         }
-        Ok(descriptors)
-    }
-
-    fn check<'m>(&self,descriptors:&'m [Migration<'m>])->Result<CheckedManifest<'m>,ApplyProblem> {
-        let manifest=CheckedManifest::check(descriptors)
+        let manifest=CheckedManifest::check(&descriptors)
             .map_err(|reason|ApplyProblem::Operation(Error::Profile(reason)))?;
         // Pure admission above established the exact nonempty in-bounds
         // UTF-8 byte partition. Reject mismatched leading DDL classes before
         // any database query, not after a possible transaction-control send.
-        for entry in self.migrations {
+        for entry in migrations {
             for (span,tag) in entry.spans.iter().zip(entry.commands.iter()) {
                 if !command_head(&entry.source[span.start..span.end],*tag) {
                     return Err(ApplyProblem::InvalidPlan);
                 }
             }
         }
-        Ok(manifest)
+        Ok(Self{migrations,manifest,expected_prefix,target_prefix,start,checks})
     }
 }
 
@@ -468,12 +460,10 @@ pub fn apply<T:Transport>(session:Session<T>,scope:&Scope<'_>,plan:&TrustedPlan<
     timeout:Duration,cancelled:&AtomicBool)->Result<ApplyReport,ApplyFailure> {
     let mut progress=Progress{prefix:None,created:false};
     let budget=Budget::new(timeout,cancelled).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
-    let descriptors=plan.descriptors().map_err(|reason|progress.failure(reason,false))?;
-    let manifest=plan.check(&descriptors).map_err(|reason|progress.failure(reason,false))?;
     let mut run=Run{db:session,budget};
     let key=run.identity(scope).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
     run.acquire(key).map_err(|reason|progress.failure(ApplyProblem::Operation(reason),false))?;
-    match apply_locked(&mut run,scope,key,plan,&manifest,&mut progress) {
+    match apply_locked(&mut run,scope,key,plan,&plan.manifest,&mut progress) {
         Ok(())=>{
             if run.release(key).is_err() {
                 return Err(progress.failure(ApplyProblem::Operation(Error::Finish),false));
