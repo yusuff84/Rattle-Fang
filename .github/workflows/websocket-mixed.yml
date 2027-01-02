@@ -1,0 +1,63 @@
+name: HTTP next to WebSocket
+run-name: ${{ github.event.head_commit.message }}
+
+on:
+  push:
+    branches: ['measure/798-mixed-http']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        runner: [1, 2]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      # Unchanged Fang of master at 23c87db9, built with proofs.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: bin-base
+          run-id: 53209152747
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/fang
+      # Axum and Gin of the earlier phases. Their sources have not changed.
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          name: binaries
+          run-id: 53178144926
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/others
+      - name: Measure
+        run: |
+          mkdir "$RUNNER_TEMP/bin"
+          install -m 755 "$RUNNER_TEMP/fang/websocket_server" "$RUNNER_TEMP/bin/fang"
+          install -m 755 "$RUNNER_TEMP/fang/websocket_server" "$RUNNER_TEMP/bin/same"
+          install -m 755 "$RUNNER_TEMP/others/servers/axum" "$RUNNER_TEMP/others/servers/gin" "$RUNNER_TEMP/bin/"
+          cc -std=c11 -D_GNU_SOURCE -O3 -Wall -Wextra -Werror -pthread benchmarks/websocket/capacity/client.c -o "$RUNNER_TEMP/bin/native"
+          sudo ip netns add mixed
+          sudo ip -n mixed link set lo up
+          # A new connection for each request needs many local ports.
+          sudo ip netns exec mixed sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+          sudo --preserve-env bash -c 'ulimit -n 16384; exec "$@"' - \
+            nsenter --net=/run/netns/mixed --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/mixed.py \
+            --fang "$RUNNER_TEMP/bin/fang" --same "$RUNNER_TEMP/bin/same" --axum "$RUNNER_TEMP/bin/axum" --gin "$RUNNER_TEMP/bin/gin" \
+            --native "$RUNNER_TEMP/bin/native" --repetitions 3 --output "$RUNNER_TEMP/capacity"
+      - name: Show the summary
+        if: always()
+        run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: capacity-${{ matrix.runner }}
+          path: ${{ runner.temp }}/capacity
+          retention-days: 90

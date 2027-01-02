@@ -8,7 +8,12 @@
 // KIND+NS spends NS more nanoseconds of client CPU time on each reply. If that
 // does not lower the rate, the client was not the limit.
 //
-// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE|+NS]...
+// idle sends no frames. RATE@ACTIVE sends them on the first ACTIVE sessions only.
+// /BATCHxCONNECTIONS adds GET /health on THREADS more threads: each connection
+// carries BATCH requests, one at a time, and is then replaced. The latency of its
+// first request includes the connect. Here +NS is client work for each answer.
+//
+// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE[@ACTIVE]|+NS][/BATCHxCONNECTIONS[+NS]]...
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -53,6 +58,21 @@ struct phase {
     uint8_t opcode, answer;
     int payload;
     int64_t rate, extra;
+    int active, batch, connections;
+    int64_t web_extra;
+};
+
+struct web {
+    int fd, left, have;
+    int64_t start;
+    char reply[1024];
+};
+
+struct web_loop {
+    pthread_t thread;
+    int index, poll, outstanding;
+    struct histogram latency;
+    uint64_t completed, run;
 };
 
 struct loop {
@@ -66,7 +86,8 @@ struct loop {
 
 static struct session *sessions;
 static struct loop *loops;
-static int count, threads;
+static struct web_loop *web_loops;
+static int count, threads, server_port;
 static struct phase phase;
 static int64_t begin, from, until;
 static pthread_barrier_t barrier;
@@ -81,6 +102,11 @@ static int64_t clock_ns(clockid_t clock) {
     return t.tv_sec * SECOND + t.tv_nsec;
 }
 static int64_t now(void) { return clock_ns(CLOCK_MONOTONIC); }
+
+static void sleep_until(int64_t time) {
+    struct timespec t = {.tv_sec = time / SECOND, .tv_nsec = time % SECOND};
+    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {}
+}
 
 static int bucket(uint64_t value) {
     if (value < SUB) return (int)value;
@@ -181,7 +207,7 @@ static void receive(struct loop *loop, struct session *s) {
     // A frame of this session that became due while it waited. Unsent at the end, it is missed.
     int64_t due = due_time(s->next);
     if (end < until && s->next < loop->cursor) {
-        s->next += count;
+        s->next += phase.active;
         loop->waited += due >= from;
         transmit(loop, s, due);
     }
@@ -191,12 +217,12 @@ static void pace(struct loop *loop) {
     for (;;) {
         int64_t due = due_time(loop->cursor);
         if (due >= until || due > now()) return;
-        struct session *s = &sessions[loop->cursor % count];
+        struct session *s = &sessions[loop->cursor % phase.active];
         int64_t number = loop->cursor;
         loop->cursor += threads;
         // A busy session sends this frame after its reply.
         if (s->busy || s->next != number) continue;
-        s->next += count;
+        s->next += phase.active;
         transmit(loop, s, due);
         // A frame that waited for its session's reply is not late because of the client, so only these count.
         if (due >= from) record(&loop->late, s->sent - due);
@@ -206,7 +232,7 @@ static void pace(struct loop *loop) {
 static void serve_phase(struct loop *loop) {
     struct epoll_event events[EVENTS];
     loop->cursor = loop->index;
-    for (int i = loop->index; i < count; i += threads) {
+    for (int i = loop->index; i < phase.active; i += threads) {
         sessions[i].next = i;
         if (!phase.rate) transmit(loop, &sessions[i], 0);
     }
@@ -226,8 +252,8 @@ static void serve_phase(struct loop *loop) {
         loop->waits++;
         for (int i = 0; i < ready; ++i) receive(loop, events[i].data.ptr);
     }
-    for (int i = loop->index; phase.rate && i < count; i += threads) {
-        for (; due_time(sessions[i].next) < until; sessions[i].next += count) {
+    for (int i = loop->index; phase.rate && i < phase.active; i += threads) {
+        for (; due_time(sessions[i].next) < until; sessions[i].next += phase.active) {
             loop->missed += due_time(sessions[i].next) >= from;
         }
     }
@@ -244,17 +270,106 @@ static void *work(void *argument) {
     }
 }
 
+static int dial(int port) {
+    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
+        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    int one = 1, fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0 || connect(fd, (struct sockaddr *)&address, sizeof address)) fatal("connect");
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) fatal("TCP_NODELAY");
+    return fd;
+}
+
+static void ask(struct web_loop *loop, struct web *web) {
+    static const char request[] = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        last[] = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    web->start = now();
+    web->have = 0;
+    if (web->fd < 0) {
+        web->fd = dial(server_port);
+        web->left = phase.batch;
+        struct epoll_event event = {.events = EPOLLIN, .data.ptr = web};
+        if (epoll_ctl(loop->poll, EPOLL_CTL_ADD, web->fd, &event)) fatal("epoll_ctl");
+    }
+    const char *text = web->left == 1 ? last : request;
+    size_t size = web->left == 1 ? sizeof last - 1 : sizeof request - 1;
+    if (send(web->fd, text, size, MSG_NOSIGNAL) != (ssize_t)size) fatal("send request");
+}
+
+static void answer(struct web_loop *loop, struct web *web) {
+    ssize_t got = recv(web->fd, web->reply + web->have, sizeof web->reply - 1 - (size_t)web->have, MSG_DONTWAIT);
+    if (got < 0 && errno == EAGAIN) return;
+    if (got <= 0) broken("the server closed before its answer");
+    web->have += (int)got;
+    web->reply[web->have] = 0;
+    char *body = strstr(web->reply, "\r\n\r\n");
+    if (body && strlen(body) < 6) body = NULL;
+    if (!body) {
+        if (web->have == sizeof web->reply - 1) broken("the HTTP answer is too long");
+        return;
+    }
+    int64_t end = now();
+    if (strncmp(web->reply, "HTTP/1.1 200 ", 13) || !strcasestr(web->reply, "\r\ncontent-length: 2\r\n") || strcmp(body + 4, "ok")) {
+        broken("incorrect HTTP answer");
+    }
+    if (end >= from && end < until) {
+        loop->completed++;
+        record(&loop->latency, end - web->start);
+    }
+    while (phase.web_extra && now() - end < phase.web_extra) {}
+    if (--web->left == 0) {
+        close(web->fd);
+        web->fd = -1;
+    }
+    if (end < until) ask(loop, web);
+    else loop->outstanding--;
+}
+
+static void serve_web(struct web_loop *loop) {
+    struct epoll_event events[EVENTS];
+    int own = phase.connections / threads;
+    struct web *webs = calloc((size_t)own, sizeof *webs);
+    if (!webs) fatal("allocation");
+    // The sessions may warm up before the first request.
+    sleep_until(begin);
+    for (int i = 0; i < own; ++i) {
+        webs[i].fd = -1;
+        loop->outstanding++;
+        ask(loop, &webs[i]);
+    }
+    uint64_t before = 0;
+    bool counted = false;
+    while (loop->outstanding) {
+        int64_t time = now();
+        if (!counted && time >= from) {
+            before = (uint64_t)clock_ns(CLOCK_THREAD_CPUTIME_ID);
+            counted = true;
+        }
+        if (time >= until + TIMEOUT) broken("HTTP answers are missing after the phase");
+        int ready = epoll_wait(loop->poll, events, EVENTS, 100);
+        if (ready < 0 && errno != EINTR) fatal("epoll_wait");
+        for (int i = 0; i < ready; ++i) answer(loop, events[i].data.ptr);
+    }
+    loop->run = (uint64_t)clock_ns(CLOCK_THREAD_CPUTIME_ID) - before;
+    for (int i = 0; i < own; ++i) if (webs[i].fd >= 0) close(webs[i].fd);
+    free(webs);
+}
+
+static void *web_work(void *argument) {
+    struct web_loop *loop = argument;
+    for (;;) {
+        pthread_barrier_wait(&barrier);
+        if (finished) return NULL;
+        if (phase.batch) serve_web(loop);
+        pthread_barrier_wait(&barrier);
+    }
+}
+
 static void connect_session(struct session *s, int port) {
     static const char request[] = "GET /echo HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
         "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
-    struct sockaddr_in address = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port),
-        .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
     char head[2048];
     size_t have = 0;
-    int one = 1;
-    s->fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (s->fd < 0 || connect(s->fd, (struct sockaddr *)&address, sizeof address)) fatal("connect");
-    if (setsockopt(s->fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) fatal("TCP_NODELAY");
+    s->fd = dial(port);
     if (send(s->fd, request, sizeof request - 1, MSG_NOSIGNAL) != sizeof request - 1) fatal("send upgrade");
     while (have < 4 || memcmp(head + have - 4, "\r\n\r\n", 4)) {
         if (have == sizeof head - 1 || recv(s->fd, head + have, 1, 0) != 1) broken("incomplete upgrade response");
@@ -369,20 +484,25 @@ static void print_histogram(const char *name, const struct histogram *h) {
     printf("]}");
 }
 
-static void sleep_until(int64_t time) {
-    struct timespec t = {.tv_sec = time / SECOND, .tv_nsec = time % SECOND};
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &t, NULL) == EINTR) {}
-}
-
 static void prepare(const char *word) {
     char name[16];
-    long long rate = 0, extra = 0;
-    if (sscanf(word, "%15[a-z]:%lld", name, &rate) == 1) sscanf(word, "%15[a-z]+%lld", name, &extra);
-    if (rate < 0 || extra < 0) broken("invalid phase");
+    long long rate = 0, extra = 0, web_extra = 0;
+    int active = count, batch = 0, connections = 0;
+    const char *web = strchr(word, '/');
+    if (sscanf(word, "%15[a-z]:%lld@%d", name, &rate, &active) == 1) sscanf(word, "%15[a-z]+%lld", name, &extra);
+    if (web && sscanf(web, "/%dx%d+%lld", &batch, &connections, &web_extra) < 2) broken("invalid HTTP load");
+    if (rate < 0 || extra < 0 || web_extra < 0) broken("invalid phase");
+    if (web && (batch < 1 || batch > 100 || connections < threads || connections % threads)) broken("invalid HTTP load");
     if (!strcmp(name, "text")) phase = (struct phase){.name = "text", .opcode = 1, .answer = 1, .payload = 64};
     else if (!strcmp(name, "binary")) phase = (struct phase){.name = "binary", .opcode = 2, .answer = 2, .payload = 64};
     else if (!strcmp(name, "ping")) phase = (struct phase){.name = "ping", .opcode = 9, .answer = 10, .payload = 16};
+    else if (!strcmp(name, "idle")) { phase = (struct phase){.name = "idle"}; active = 0; rate = extra = 0; }
     else broken("unknown phase");
+    if (phase.opcode && (active < threads || active > count || active % threads)) broken("invalid number of active sessions");
+    phase.active = active;
+    phase.batch = batch;
+    phase.connections = connections;
+    phase.web_extra = web_extra;
     phase.rate = rate;
     phase.extra = extra;
 }
@@ -394,13 +514,16 @@ int main(int words, char **word) {
     count = atoi(word[3]);
     threads = atoi(word[4]);
     int64_t warm = atoll(word[5]) * 1000000, measure = atoll(word[6]) * 1000000;
-    if (port <= 0 || atoi(pid) <= 0 || threads <= 0 || count < threads || count % threads || warm < 0 || measure <= 0) broken("invalid arguments");
-    sessions = calloc((size_t)count, sizeof *sessions);
+    if (port <= 0 || atoi(pid) <= 0 || threads <= 0 || count < 0 || count % threads || warm < 0 || measure <= 0) broken("invalid arguments");
+    server_port = port;
+    sessions = calloc((size_t)count + 1, sizeof *sessions);
+    web_loops = calloc((size_t)threads, sizeof *web_loops);
     loops = calloc((size_t)threads, sizeof *loops);
     static struct usage server[2], client[2];
-    if (!sessions || !loops) fatal("allocation");
+    if (!sessions || !loops || !web_loops) fatal("allocation");
     for (int t = 0; t < threads; ++t) {
-        loops[t].index = t;
+        loops[t].index = web_loops[t].index = t;
+        if ((web_loops[t].poll = epoll_create1(EPOLL_CLOEXEC)) < 0) fatal("epoll_create1");
         loops[t].random = UINT64_C(0x9e3779b97f4a7c15) * (uint64_t)(t + 1);
         if ((loops[t].poll = epoll_create1(EPOLL_CLOEXEC)) < 0) fatal("epoll_create1");
     }
@@ -410,8 +533,9 @@ int main(int words, char **word) {
         struct epoll_event event = {.events = EPOLLIN, .data.ptr = &sessions[i]};
         if (epoll_ctl(loops[i % threads].poll, EPOLL_CTL_ADD, sessions[i].fd, &event)) fatal("epoll_ctl");
     }
-    if (pthread_barrier_init(&barrier, NULL, (unsigned)threads + 1)) broken("barrier");
-    for (int t = 0; t < threads; ++t) if (pthread_create(&loops[t].thread, NULL, work, &loops[t])) broken("thread");
+    if (pthread_barrier_init(&barrier, NULL, 2 * (unsigned)threads + 1)) broken("barrier");
+    for (int t = 0; t < threads; ++t) if (pthread_create(&loops[t].thread, NULL, work, &loops[t]) ||
+        pthread_create(&web_loops[t].thread, NULL, web_work, &web_loops[t])) broken("thread");
     for (int p = 7; p < words; ++p) {
         prepare(word[p]);
         for (int t = 0; t < threads; ++t) {
@@ -419,6 +543,8 @@ int main(int words, char **word) {
             memset(&loop->latency, 0, sizeof loop->latency);
             memset(&loop->late, 0, sizeof loop->late);
             loop->completed = loop->waited = loop->missed = loop->waits = 0;
+            memset(&web_loops[t].latency, 0, sizeof web_loops[t].latency);
+            web_loops[t].completed = web_loops[t].run = 0;
         }
         struct cpu_time cpus[2][CPUS];
         begin = now() + 5000000;
@@ -446,6 +572,14 @@ int main(int words, char **word) {
             missed += loops[t].missed;
             waits += loops[t].waits;
         }
+        static struct histogram web;
+        memset(&web, 0, sizeof web);
+        uint64_t answers = 0, web_run = 0;
+        for (int t = 0; t < threads; ++t) {
+            merge(&web, &web_loops[t].latency);
+            answers += web_loops[t].completed;
+            web_run += web_loops[t].run;
+        }
         printf("{\"kind\":\"%s\",\"offered\":%" PRId64 ",\"extra_ns\":%" PRId64 ",\"measure_ns\":%" PRId64 ",\"completed\":%" PRIu64
             ",\"waited\":%" PRIu64 ",\"missed\":%" PRIu64 ",\"client_waits\":%" PRIu64 ",",
             phase.name, phase.rate, phase.extra, measure, completed, waited, missed, waits);
@@ -461,12 +595,22 @@ int main(int words, char **word) {
         print_histogram("latency", &latency);
         printf(",");
         print_histogram("late", &late);
+        if (phase.batch) {
+            printf(",\"http\":{\"batch\":%d,\"connections\":%d,\"extra_ns\":%" PRId64 ",\"completed\":%" PRIu64 ",\"run_ns\":%" PRIu64 ",",
+                phase.batch, phase.connections, phase.web_extra, answers, web_run);
+            print_histogram("latency", &web);
+            printf("}");
+        }
+        printf(",\"active\":%d", phase.active);
         printf("}\n");
         fflush(stdout);
     }
     finished = true;
     pthread_barrier_wait(&barrier);
-    for (int t = 0; t < threads; ++t) pthread_join(loops[t].thread, NULL);
+    for (int t = 0; t < threads; ++t) {
+        pthread_join(loops[t].thread, NULL);
+        pthread_join(web_loops[t].thread, NULL);
+    }
     for (int i = 0; i < count; ++i) close(sessions[i].fd);
     return 0;
 }
