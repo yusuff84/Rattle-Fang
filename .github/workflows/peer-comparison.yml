@@ -170,8 +170,11 @@ jobs:
       # Leave runners for other work.
       max-parallel: 3
       matrix:
-        runner: [1]
-        peer: [settling]
+        runner: [1, 2, 3, 4, 5, 6]
+        peer: [fiber]
+        repetitions: [5]
+        include:
+          - {runner: 1, peer: kestrel, repetitions: 1}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -188,27 +191,17 @@ jobs:
           DOTNET_ROOT: ${{ runner.temp }}/dotnet
           PEER: ${{ matrix.peer }}
           RUNNER: ${{ matrix.runner }}
-          REPETITIONS: ${{ inputs.repetitions || '1' }}
+          REPETITIONS: ${{ matrix.repetitions }}
         run: |
           (cd "$RUNNER_TEMP/peers" && sha256sum -c build/SHA256SUMS)
           chmod +x "$RUNNER_TEMP"/peers/bin/{fang,gin,axum,client,fiber,fiber-copy,kestrel/kestrel,kestrel-copy/kestrel}
           # A separate network namespace keeps the connection tracking of the runner out of the measurement.
           sudo ip netns add peers
           sudo ip -n peers link set lo up
-          fresh() {
-            local name=$1; shift
-            sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
-              nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
-              env "PATH=$PATH" "HOME=$HOME" $SETTINGS python3 -I benchmarks/peers.py warmup --bin-dir "$RUNNER_TEMP/peers/bin" \
-              --output "$RUNNER_TEMP/samples/$name" "$@"
-            { echo "# $name"; cat "$RUNNER_TEMP/samples/$name/warmup.md"; } | tee -a "$RUNNER_TEMP/samples/summary.md"
-          }
-          SETTINGS= fresh default kestrel kestrel-copy
-          SETTINGS=DOTNET_TieredCompilation=0 fresh no-tiers kestrel
-          SETTINGS=DOTNET_TieredPGO=0 fresh no-pgo kestrel
-          SETTINGS=DOTNET_GCDynamicAdaptationMode=0 fresh no-adaptation kestrel
-          SETTINGS=DOTNET_gcServer=0 fresh workstation-gc kestrel
-          SETTINGS= fresh others fiber gin fang axum
+          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+            nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/peers.py run --peer "$PEER" --runner "$RUNNER" \
+            --repetitions "$REPETITIONS" --bin-dir "$RUNNER_TEMP/peers/bin" --output "$RUNNER_TEMP/samples"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/samples/summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -217,4 +210,28 @@ jobs:
         with:
           name: peer-samples-${{ matrix.peer }}-${{ matrix.runner }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/samples
+          retention-days: 90
+
+  pool:
+    name: Combine the runners
+    needs: measure
+    if: ${{ !cancelled() && needs.measure.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: peer-samples-fiber-*
+          path: ${{ runner.temp }}/samples
+      - name: Apply the limits to all runners
+        run: |
+          python3 -I benchmarks/peers.py pool --output "$RUNNER_TEMP/pooled.md" "$RUNNER_TEMP"/samples/*/peers-results.json
+          cat "$RUNNER_TEMP/pooled.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: peer-comparison-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/pooled.md
           retention-days: 90
