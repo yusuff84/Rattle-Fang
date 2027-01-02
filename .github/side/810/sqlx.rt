@@ -42,7 +42,7 @@ impl Transport for Probe {
         let mut calls = self.calls.lock().unwrap();
         if self.reading {
             // A request starts with an unnamed Parse: header, empty name, SQL.
-            calls.push(Call { kind: kind(&bytes[6..]), sent: count, start: now, end: now });
+            calls.push(Call { kind: if bytes.len() > 6 { kind(&bytes[6..]) } else { 0 }, sent: count, start: now, end: now });
             self.reading = false;
         } else if let Some(call) = calls.last_mut() { call.sent += count; }
         Ok(count)
