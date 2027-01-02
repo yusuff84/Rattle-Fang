@@ -6,7 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
-- `fang_sqlx_postgres` 0.1.0 asks PostgreSQL for the digest of a migration file and of all its spans in one request instead of one request for each. Every digest is still compared with the reviewed value. A backend error, deadline or cancellation can no longer be observed between the spans of one file. See [the adapter README](packages/fang-sqlx-postgres/README.md#source-check-and-ledger-checks) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
+- `fang_sqlx_postgres` 0.1.0 asks PostgreSQL for the digest of a migration file and of all its spans in one request instead of one request for each. Every digest is still compared with the reviewed value. A backend error, deadline or cancellation can no longer be observed between the spans of one file. `TrustedPlan` keeps the manifest that `from_reviewed_sources` has checked, so `apply` does not scan the migration sources again. See [the adapter README](packages/fang-sqlx-postgres/README.md#source-check-and-ledger-checks) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
 
 ## 0.3.0
 
