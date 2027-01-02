@@ -258,6 +258,36 @@ To pick a method for your handler, see [how a handler waits](ASYNC_HANDLERS.md#c
 
 [Fang-Atuin](https://github.com/hvckfy/Fang-Atuin) is an experimental Atuin-compatible sync server on Fang. Its repository measures it against the original Atuin server, which is built on Axum. See its [README](https://github.com/hvckfy/Fang-Atuin#readme) for the results and conditions. That comparison covers two servers with different database access and application code. It does not compare the two frameworks.
 
+## Comparison with Fiber and Kestrel
+
+The [peer comparison](../.github/workflows/peer-comparison.yml) measures one more server next to Fang, Gin and Axum: [Fiber](../benchmarks/fiber/main.go) or an ASP.NET Core Minimal API on [Kestrel](../benchmarks/kestrel/Program.cs). Both are selectable there and are not part of the default matrix.
+
+### Fixtures of Fiber and Kestrel
+
+Both serve the [same two endpoints](#server-settings) from one process on an OS-assigned port of `127.0.0.1`, request a backlog of 4,096, and have no middleware, access log, compression or TLS. Both use five-second idle and header timeouts and a header limit of 8,192 bytes.
+
+| Input | Pin and settings |
+| --- | --- |
+| Fiber | [`v3.8.0`](https://github.com/gofiber/fiber/releases/tag/v3.8.0) with the version of fasthttp that it requires, [`v1.83.0`](https://github.com/valyala/fasthttp/releases/tag/v1.83.0), both MIT-licensed. Go 1.26.12 as for Gin. [`go.sum`](../benchmarks/fiber/go.sum) pins every module. No prefork. |
+| Kestrel | .NET 10 LTS: [SDK 10.0.405](../benchmarks/kestrel/global.json) with runtime and ASP.NET Core 10.0.16, MIT-licensed. The [installer](../benchmarks/kestrel/install-sdk.sh) checks the [SHA-512 checksum](../benchmarks/kestrel/SHA512SUMS) of the SDK. The project uses no NuGet package. |
+| Kestrel runtime | Release build without AOT. The [project file](../benchmarks/kestrel/kestrel.csproj) states the defaults of the web SDK: server garbage collection that adapts to the application size, concurrent collection, tiered compilation and dynamic PGO. |
+
+The [fixture check](../benchmarks/fixture_contract.py) runs before any measurement. It requires the same status, content type, body, `Content-Length` and connection behavior from every server, as well as the backlog, a single process and a clean stop. These differences remain:
+
+- **Header fields.** Fiber, Gin and Axum add `Date`. Kestrel adds `Date` and `Server`. Fang adds neither, so its responses are shorter.
+- **Connection limits.** Fang closes a connection after 100 requests and limits open connections. Fiber accepts 262,144 concurrent connections. The client sends at most 16 requests per connection, so the keep-alive cap of Fang does not apply.
+- **Timeouts.** Fiber has read, write and idle timeouts. Kestrel has no write timeout and keeps its minimum response data rate. It closes an idle connection after up to seven seconds. Axum has no timeouts.
+- **Threads.** Fang uses 64 workers. The other servers choose their own number.
+- **Runtime compilation.** Kestrel compiles code while it runs. Every server gets the same longer warm-up of 32,768 requests, and a separate step records the speed of a fresh server over its first requests.
+
+### How the peer comparison decides
+
+Each runner takes samples of five servers in a shuffled order: Fang, Gin, Axum, the new server and a second copy of the new server. The two copies show how much the results vary without any difference between the servers. [The limits](../benchmarks/peers.py) for that variation, for the number of runners and for the smallest reported difference are constants in the source.
+
+- **Shared CPUs:** server and client share all CPUs, for both payloads, both connection modes and 16, 64 and 256 clients.
+- **Separate CPUs:** two CPUs each for server and client, for plaintext.
+- **Equal rate:** 50% and 80% of the throughput of the slowest server, with 64 keep-alive clients on separate CPUs.
+
 ## Historical Fang and Gin baseline
 
 These two hosted runs at [`6cfd196`](https://github.com/hvckfy/Rattle-Fang/commit/6cfd1966e0ea8b962b177dda29c8ef8bee654af5) preserve the original two-server comparison. See the [four-server measurements](#latest-verified-results) for the newer workload. Separate experiments cover [Axum](#axum), [Keratine](#keratine-comparison) and [equal request rates](#equal-request-rates).
