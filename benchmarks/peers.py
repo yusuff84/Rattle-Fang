@@ -38,8 +38,8 @@ CLOSED_CELLS = [("shared", workload, mode, clients, 0)
                 for workload in run.WORKLOADS for mode in ("keep-alive", "new-tcp") for clients in CLIENTS]
 CLOSED_CELLS += [("split", "plaintext", mode, clients, 0) for mode in ("keep-alive", "new-tcp") for clients in CLIENTS]
 # Bursts on one fresh server, to see when its speed stops changing.
-WARMUP_BURSTS = 24
-WARMUP_BURST_REQUESTS = 8192
+WARMUP_BURSTS = 32
+WARMUP_BURST_REQUESTS = 32768
 RATED_CELLS = [("split", "plaintext", "keep-alive", RATED_CLIENTS, share) for share in SHARES]
 
 MIN_RUNNERS = 6
@@ -127,38 +127,47 @@ def compact(row, output):
 
 
 def warmup(names, bin_dir, output):
-    """Send bursts to one fresh process of each server. The last bursts show the speed that a warm-up has to reach."""
+    """Send bursts to one fresh process of each server on its own CPUs, as in the split cells.
+
+    The bursts show how many requests a server needs until neither its speed nor its tail changes any more.
+    """
     output.mkdir(parents=True, exist_ok=True)
-    lines = ["## Speed of a fresh server", "", f"64 keep-alive clients send `/plaintext` in bursts of {WARMUP_BURST_REQUESTS:,} requests. "
-             "CPU time has a resolution of 10 ms.", "", "| Requests before | " + " | ".join(
-                 f"{name} req/s | {name} CPU µs/req" for name in names) + " |", "| ---: |" + " ---: | ---: |" * len(names)]
-    columns = []
-    for name in names:
-        logs = output / f"warmup-{name}"
-        logs.mkdir()
-        with (logs / "server.log").open("w") as out:
-            server = subprocess.Popen([executable(bin_dir.resolve(), name)], stdin=subprocess.PIPE, stdout=out)
-        try:
-            port = run.await_port(server, logs / "server.log")
-            rows = []
-            for burst in range(WARMUP_BURSTS):
-                before = run.cpu_ticks(server.pid)
-                found, _ = run.request_phase(bin_dir.resolve() / "client", port, "plaintext", RATED_CLIENTS,
-                                             WARMUP_BURST_REQUESTS // RATED_CLIENTS, 16, logs, f"burst-{burst}", dict(os.environ))
-                if found["status"] != "passed":
-                    raise RuntimeError(f"{name}: burst {burst} failed")
-                used = 1e6 * (run.cpu_ticks(server.pid) - before) / os.sysconf("SC_CLK_TCK") / WARMUP_BURST_REQUESTS
-                rows.append(f"{found['requests_per_second']:,.0f} | {used:.1f}")
-            columns.append(rows)
-            server.stdin.close()
-            if server.wait(timeout=run.SERVER_TIMEOUT):
-                raise RuntimeError(f"{name} did not stop cleanly")
-        finally:
-            if server.poll() is None:
-                server.kill()
-                server.wait()
-    lines += [f"| {burst * WARMUP_BURST_REQUESTS:,} | " + " | ".join(row) + " |" for burst, row in enumerate(zip(*columns))]
+    cpus = run.placements(sorted(os.sched_getaffinity(0)))["split"]
+    lines = ["## Speed of a fresh server", "", f"{RATED_CLIENTS} clients send `/plaintext` in bursts of {WARMUP_BURST_REQUESTS:,} requests. "
+             "Server and client have separate CPUs. Each value is req/s / P99 ms / server CPU µs per request."]
+    for mode, batch in (("keep-alive", 16), ("new-tcp", 1)):
+        columns = [fresh_bursts(name, mode, batch, bin_dir.resolve(), output, cpus) for name in names]
+        lines += ["", f"### {mode}", "", "| Requests before | " + " | ".join(names) + " |", "| ---: |" + " ---: |" * len(names)]
+        lines += [f"| {burst * WARMUP_BURST_REQUESTS:,} | " + " | ".join(row) + " |" for burst, row in enumerate(zip(*columns))]
     (output / "warmup.md").write_text("\n".join(lines) + "\n")
+
+
+def fresh_bursts(name, mode, batch, bin_dir, output, cpus):
+    logs = output / f"warmup-{mode}-{name}"
+    logs.mkdir()
+    command, env = run.pinned([executable(bin_dir, name)], dict(os.environ), cpus["server"])
+    with (logs / "server.log").open("w") as out:
+        server = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=out, env=env)
+    try:
+        port = run.await_port(server, logs / "server.log")
+        rows = []
+        for burst in range(WARMUP_BURSTS):
+            before = run.cpu_ticks(server.pid)
+            found, _ = run.request_phase(bin_dir / "client", port, "plaintext", RATED_CLIENTS, WARMUP_BURST_REQUESTS // RATED_CLIENTS,
+                                         batch, logs, f"burst-{burst}", dict(os.environ), cpus=cpus["client"])
+            (logs / f"burst-{burst}.json").unlink()
+            if found["status"] != "passed":
+                raise RuntimeError(f"{name}: burst {burst} failed")
+            used = 1e6 * (run.cpu_ticks(server.pid) - before) / os.sysconf("SC_CLK_TCK") / WARMUP_BURST_REQUESTS
+            rows.append(f"{found['requests_per_second']:,.0f} / {found['latency_ms']['p99']:.2f} / {used:.1f}")
+        server.stdin.close()
+        if server.wait(timeout=run.SERVER_TIMEOUT):
+            raise RuntimeError(f"{name} did not stop cleanly")
+        return rows
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait()
 
 
 def executable(bin_dir, name):
