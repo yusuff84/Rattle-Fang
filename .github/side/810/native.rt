@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 15432;
-const WAIT: Duration = Duration::from_secs(20);
+fn wait() -> Duration { Duration::from_secs(20) }
 
 struct Call { kind: usize, sent: usize, start: Instant, end: Instant }
 
@@ -77,13 +77,13 @@ fn main() {
     let repeats = args[5].parse::<usize>().unwrap();
     let text = source(total);
     let manifest = Manifest::parse(&text).unwrap();
-    let mut admin = Connection::connect_loopback_trust(PORT, "fang", database, WAIT).unwrap();
+    let mut admin = Connection::connect_loopback_trust(PORT, "fang", database, wait()).unwrap();
     let address: SocketAddr = "127.0.0.1:15432".parse().unwrap();
-    let stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
+    let stream = TcpStream::connect_timeout(&address, wait()).unwrap();
     stream.set_nodelay(true).unwrap();
     let calls = Arc::new(Mutex::new(Vec::new()));
     let mut db = Session::authenticate(Probe { stream, calls: calls.clone(), reading: false }, "fang", database,
-        &mut Trust, WAIT, WAIT).unwrap();
+        &mut Trust, wait(), wait()).unwrap();
     let rows = db.query("SELECT pg_catalog.pg_backend_pid()", &[]).unwrap().rows;
     let pid = match rows[0].as_slice() { [Field::I32(pid)] => pid.to_string(), _ => panic!("pid") };
     // The first two rounds warm the backend caches and are not reported.
