@@ -451,7 +451,9 @@ const LINES: usize = 200_000;
 fn many_lines(count: usize) -> String {
     let mut text = String::new();
     for index in 0..count {
-        if index != 0 { text.push_str(["\n", "\r\n", "\r"][index % 3]); }
+        // A CR before an empty line and the LF after it would be one separator.
+        let separator = if index % 17 == 0 { "\n" } else { ["\n", "\r\n", "\r"][index % 3] };
+        if index != 0 { text.push_str(separator); }
         text.push_str(&"abcdefghijklmnop"[..index % 17]);
     }
     text
