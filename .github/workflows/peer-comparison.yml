@@ -247,7 +247,9 @@ jobs:
           path: ${{ runner.temp }}/samples
       - name: Apply the limits to all runners
         run: |
-          python3 -I benchmarks/peers.py pool --output "$RUNNER_TEMP/pooled.md" "$RUNNER_TEMP"/samples/*/peers-results.json
+          # The results of a single runner are not in a directory of their own.
+          mapfile -t results < <(find "$RUNNER_TEMP/samples" -name peers-results.json | sort)
+          python3 -I benchmarks/peers.py pool --output "$RUNNER_TEMP/pooled.md" "${results[@]}"
           cat "$RUNNER_TEMP/pooled.md" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
