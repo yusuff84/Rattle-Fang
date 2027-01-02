@@ -1,16 +1,16 @@
 # Fang
 
-[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1) · [Roadmap](PLAN.md)
+[Documentation website](https://hvckfy.github.io/Rattle-Fang/) · [Source release v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0) · [Roadmap](PLAN.md)
 
 Fang is an experimental HTTP framework for [Rattle](https://github.com/anthropics/rattle) with explicit resource limits. It serves HTTP/1 requests and includes routing, middleware and application helpers. The API is unstable. Fang and Rattle are unsuitable for production use.
 
-For `v0.2.1`, download the source archive and SHA-256 manifest from the release page. This checkout also describes the [v0.3.0 candidate](docs/VERSIONING.md#v030-http2-transport). See the [changelog](CHANGELOG.md) for changes and [release status](docs/STATUS.md#release-and-installation) for publication and independent reproduction.
+These docs follow `master`. For `v0.2.0`, download the source archive and SHA-256 manifest from the release page. Check [release status](docs/STATUS.md#release-and-installation) for independent reproduction, [compatibility](docs/VERSIONING.md) for version guarantees and the [changelog](CHANGELOG.md) for unreleased changes.
 
 ## Quick start
 
 Choose one [installation channel](docs/GETTING_STARTED.md#installation):
 
-- **Source archive `v0.2.1`**, the latest release: extract the archive and use Bazel's `local_path_override`.
+- **Source archive `v0.2.0`**, the latest release: extract the archive and use Bazel's `local_path_override`.
 - **Community registry `0.1.0`**, an older version: use `bazel_dep(name = "fang", version = "0.1.0")` with the unofficial registry.
 - **Checkout of `master`**, unreleased development: use `local_path_override`, as in the [hosted consumer module](tests/consumer/MODULE.bazel). Fang CI verifies this arrangement, not a registry-resolved build.
 
@@ -89,9 +89,8 @@ The hosted Linux build checks Rattle contracts and proofs. The [evidence matrix]
 
 ### Optional transports
 
-- Separate [optional HTTPS module](packages/fang-https-openssl/README.md): one HTTP/1 exchange by default, opt-in 2–100 sequential exchanges per TLS connection, credential reload and cooperative stop. [Reader routes, fixed-length or chunked streams and SSE](packages/fang-https-openssl/README.md#streaming-over-https) run synchronously. An [opt-in readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) parks TLS I/O, binary streams, event subscriptions and admitted completions. Native Fang remains TLS-free. This HTTP/1 listener supports neither WSS nor HTTP/2 negotiation. HTTP/3 serving remains unsupported.
+- Separate [optional HTTPS module](packages/fang-https-openssl/README.md): one HTTP/1 exchange by default, opt-in 2–100 sequential exchanges per TLS connection, credential reload and cooperative stop. [Reader routes, fixed-length or chunked streams and SSE](packages/fang-https-openssl/README.md#streaming-over-https) run synchronously. An [opt-in readiness owner](packages/fang-https-openssl/README.md#readiness-and-completion) parks TLS I/O, binary streams, event subscriptions and admitted completions. Native Fang remains TLS-free. WSS, encrypted HTTP/2 and HTTP/3 serving remain unsupported.
 - Separate experimental cleartext HTTP/2 prior-knowledge listener with bounded buffered requests and responses. The [hosted pilot](https://github.com/hvckfy/Rattle-Fang/actions/runs/51193351938) at `9a072a68` passed ten raw-wire cases and an independent curl HTTP/2 exchange. The [buffered trailer and cooperative callback-context check](https://github.com/hvckfy/Rattle-Fang/actions/runs/51206618238) at `5af9ea50` passed twelve raw-wire cases and actual curl HTTP/2 trailer exchange from a proof-enabled separate consumer. The listener does not negotiate HTTP/1 Upgrade or TLS, or switch ordinary HTTP/1 serving. The [targeted historical/modern conformance gate](https://github.com/hvckfy/Rattle-Fang/actions/runs/51306860418) passed all 12 modern controls; the unmodified historical suites retained eight errors each and zero skips. The [matched pre-listener HTTP/1 comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51312588019) passed all 192 samples with zero request errors; no broad repeatable ordinary-path regression was established across this aggregate comparison. #200 is complete for the tested cleartext subset, not full RFC conformance or encrypted HTTP/2. The trailer stage passed a [matched post-listener HTTP/1 regression comparison](https://github.com/hvckfy/Rattle-Fang/actions/runs/51206618319). See the [transport evaluation](docs/HTTP2_EVALUATION.md).
-- A separate [experimental H2-only TLS listener](packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) requires ALPN `h2`. Its release checks are pending.
 
 ## Optional packages and developer tools
 

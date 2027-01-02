@@ -2,7 +2,7 @@
 
 Start with [a health endpoint](GETTING_STARTED.md) or go straight to the [API reference](DESIGN.md#api-reference-unstable). For measured throughput and P99 latency, start with the [four-server results](benchmarks.md#latest-verified-results).
 
-This checkout describes the [v0.3.0 candidate](VERSIONING.md#v030-http2-transport). The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows development. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.1](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.1). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
+The [documentation site](https://hvckfy.github.io/Rattle-Fang/) follows `master`. Fang is experimental and the API can change. For a tagged checkout, use the docs at that tag. The latest release is the source-only [v0.2.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.2.0). The unofficial community registry lists only 0.1.0. See [installation](GETTING_STARTED.md#installation) for each channel.
 
 ## Index
 
@@ -51,7 +51,6 @@ This checkout describes the [v0.3.0 candidate](VERSIONING.md#v030-http2-transpor
 | Document | Contents |
 | --- | --- |
 | [Optional HTTPS evaluation](HTTPS_EVALUATION.md) | HTTP/1 over TLS, streaming and persistence, transport choices, ownership and remaining security gates. |
-| [Hybrid TLS evaluation](HYBRID_TLS_EVALUATION.md) | Negotiated groups, client compatibility and measured cost for isolated OpenSSL 3.5.10. |
 | [HTTP/2 and gRPC evaluation](HTTP2_EVALUATION.md) | Experimental cleartext HTTP/2 and unary gRPC pilots, stream ownership, resource limits and remaining gates. |
 | [Response compression evaluation](COMPRESSION_EVALUATION.md) | Evaluated codec/proxy choices, HTTP negotiation, security and resource gates; no native implementation. |
 | [OpenAPI description evaluation](OPENAPI_EVALUATION.md) | External route descriptions versus co-located metadata, independent consumer checks and explicit unsupported scope. |
@@ -89,7 +88,6 @@ This checkout describes the [v0.3.0 candidate](VERSIONING.md#v030-http2-transpor
 | [NATS/JetStream](../packages/fang-nats/README.md) and [TLS-first](../packages/fang-nats/tls/README.md) | Bounded messaging, durable pull and acknowledgements; optional authenticated TLS. |
 | [RabbitMQ](../packages/fang-rabbitmq/README.md) and [TLS](../packages/fang-rabbitmq/tls/README.md) | Bounded AMQP 0-9-1, confirms and mandatory returns, manual acknowledgements, explicit recovery; optional authenticated TLS. |
 | [OpenSSL transport](../packages/fang-tls-openssl/README.md) and [HTTPS serving](../packages/fang-https-openssl/README.md) | Optional foreign contracts, HTTP/1 persistence, admitted completions and [binary streams](DESIGN.md#nonblocking-binary-streams) over TLS. |
-| [H2-only TLS](../packages/fang-https-openssl/README.md#explicit-h2-only-tls-listener-experimental-candidate) | Candidate listener, credential policy, ALPN and trust boundary |
 | [Shared OpenSSL backend](../packages/fang-openssl-backend/README.md) | Optional native provider that secure and integrity packages select: private OpenSSL 3.5.10 by default or explicit system compatibility; not a dependency of core. |
 
 ### Manage identity and sessions

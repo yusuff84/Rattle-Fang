@@ -190,9 +190,10 @@ impl Server {
     /// unparsed. The first request's read budget includes its wait for a worker. A
     /// follow-up can wait for one more read timeout, and its read budget starts when
     /// a worker receives it.
-    /// If the server may run on one CPU only, the workers accept connections themselves.
-    /// While they are too busy or no slot is free, a new connection can then wait about
-    /// 20 ms, rarely 30 ms, in the listen queue before the server takes or closes it.
+    /// If the server may run only on one or two CPUs and has at least one worker for each,
+    /// the workers accept connections themselves. While they are too busy or no slot is
+    /// free, a new connection can then wait about 20 ms, rarely 30 ms, in the listen queue
+    /// before the server takes or closes it.
     /// Uses the same one-way stop flag and idle polling interval as `run`.
     /// On stop the listener closes before accepted connections drain, and connections
     /// between requests close. At the cutoff requests that have not started are
@@ -222,7 +223,7 @@ impl Server {
     /// owns the socket. Wait from dispatch is at most read_timeout or the
     /// earlier handler_timeout (sampled, not hard real-time). No normal,
     /// adaptive, serial, HTTP/2 or buffered transport implicitly enables it.
-    /// On one CPU the workers accept connections as in run_concurrent.
+    /// On one or two CPUs the workers accept connections as in run_concurrent.
     /// Returns `InvalidInput` before any worker starts if a completion route
     /// can never fit `response_body_limit` or `CompletionConfig::initialized_bytes`.
     pub fn run_concurrent_with_completion(self, router: &Router, stop: &AtomicBool, limits: ConcurrentConfig,
@@ -323,9 +324,11 @@ fn wait_after_block<P: FnMut() -> io::Result<bool>, S: FnMut(Duration) -> io::Re
     Ok(())
 }
 
-/// Whether the workers accept connections themselves. On the only CPU, an acceptor would have to take turns
-/// with them for each connection.
-fn workers_accept(cpus: Option<usize>) -> bool { cpus == Some(1) }
+/// Whether the workers accept connections themselves. On few CPUs, an acceptor would have to take turns with
+/// them for each connection. If there are fewer workers than CPUs, it has a CPU of its own.
+fn workers_accept(cpus: Option<usize>, workers: usize) -> bool {
+    matches!(cpus, Some(cpus) if cpus <= 2 && workers >= cpus)
+}
 
 /// The number of CPUs that this thread may use. None means that the system does not tell.
 fn count_cpus() -> Option<usize> { thread::available_parallelism().ok().map(|cpus| cpus.get()) }
@@ -335,10 +338,11 @@ fn concurrent_on(cpus: Option<usize>, listener: TcpListener, config: &ServerConf
     let listener = Arc::new(listener);
     // The accept closure owns the descriptor until admit finishes waiting.
     let fd = listener.as_raw_fd();
-    let is_shared = workers_accept(cpus);
+    let is_shared = workers_accept(cpus, limits.workers);
     let shared = if is_shared { Some(listener.clone()) } else { None };
     let poll = || if is_shared { pause() } else { poll_listener(fd) };
-    concurrent_mode(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion, None)
+    concurrent_mode(shared, move || listener.accept(), poll, config, router, stop, limits, max_requests, completion,
+        None)
 }
 
 /// Serve with an acceptor that takes every connection.
@@ -368,11 +372,7 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
     }
     if router.websocket_enabled() { pool.enable_websockets(limits.queue_capacity); }
     pool.enable_deferred(limits.queue_capacity);
-    // Workers beyond the number of CPUs take turns. Without a count nobody does.
-    let spare = match thread::available_parallelism() {
-        Ok(cpus) => limits.workers.saturating_sub(cpus.get()),
-        Err(_) => 0,
-    };
+    let spare = fit_to_cpus(&mut pool, limits.workers);
     thread::scope(|scope| {
         for _ in 0..limits.workers {
             if let Err(error) = thread::Builder::new().spawn_scoped(scope, || pool.work(spare)) {
@@ -387,6 +387,14 @@ fn concurrent_mode<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut()
         pool.close();
         result
     })
+}
+
+/// On few CPUs the workers may call each other on demand, but not with wakeable admission. Returns how many
+/// workers there are beyond the number of CPUs: they take turns. Without this number nobody does any of this.
+pub(super) fn fit_to_cpus(pool: &mut Pool, workers: usize) -> usize {
+    let Ok(cpus) = thread::available_parallelism() else { return 0 };
+    if pool.admission_wait.is_none() { pool.call_on_demand(cpus.get(), workers); }
+    workers.saturating_sub(cpus.get())
 }
 
 fn concurrent_adaptive<F: FnMut() -> io::Result<(TcpStream, SocketAddr)>, P: FnMut() -> io::Result<bool>>(
@@ -707,9 +715,10 @@ fn constant_arrivals_do_not_postpone_deadlines() {
 }
 
 #[test]
-fn the_workers_accept_only_on_a_single_cpu() {
-    for (cpus, is_shared) in [(None, false), (Some(1), true), (Some(2), false), (Some(64), false)] {
-        assert_eq!((cpus, workers_accept(cpus)), (cpus, is_shared));
+fn the_workers_accept_only_on_few_cpus() {
+    for (cpus, workers, is_shared) in [(None, 4, false), (Some(1), 1, true), (Some(2), 1, false), (Some(2), 2, true),
+        (Some(3), 3, false), (Some(4), 64, false)] {
+        assert_eq!((cpus, workers, workers_accept(cpus, workers)), (cpus, workers, is_shared));
     }
 }
 

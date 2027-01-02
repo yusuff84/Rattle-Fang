@@ -34,6 +34,8 @@ pub(super) const BELL: u64 = 0xffff_ffff_ffff_fffe;
 pub(super) const ENDED_TOKEN: u64 = 0x4000_0000;
 /// Marks a lasting registration inside `epoll`. `wait` and `look` take it off again.
 pub(super) const LASTING_TOKEN: u64 = 0x2000_0000;
+/// `look_for_many` takes at most so many reports.
+pub(super) const MANY_REPORTS: usize = 16;
 
 /// Descriptors that report readability to one waiter at a time.
 ///
@@ -128,28 +130,20 @@ impl Readiness {
         Ok(self.next(timeout_ms)?.map(mark))
     }
 
-    /// H2 TLS only: observe read half-close separately from full HUP/ERR.
-    pub(super) fn add_tls_socket(&self, fd: RawFd, token: u64) -> io::Result<()> {
-        self.register(fd, READABLE | PEER_CLOSED | ONE_SHOT, token)
-    }
-
-    pub(super) fn arm_tls_socket(&self, fd: RawFd, token: u64, read: bool, write: bool) -> io::Result<()> {
-        if !read && !write { return Err(io::ErrorKind::InvalidInput.into()); }
-        let interest = (if read { READABLE | PEER_CLOSED } else { 0 }) | (if write { WRITABLE } else { 0 });
-        let event = encode(interest | ONE_SHOT, token);
-        let answer = linux::epoll_ctl_mod(self.events.as_raw_fd() as u32, CONTROL_MODIFY, fd as u32, Some(&event));
-        checked(answer).map(|_| ())
-    }
-
-    /// Unmarked full-width token and actual socket readiness. Full HUP/ERR
-    /// is terminal. RDHUP remains a readable event, permitting pending TLS
-    /// records and an actual authenticated/unclean EOF distinction.
-    pub(super) fn socket_event(&self, ms: u32) -> io::Result<Option<(u64, bool, bool, bool)>> {
-        Ok(self.next(ms)?.map(tls_event))
-    }
-
     /// Take the oldest report if there is one now.
     pub(super) fn look(&self) -> io::Result<Option<u64>> { Ok(self.next(0)?.map(mark)) }
+
+    /// Take the oldest reports that there are now, and return how many. Whoever waits does not see them.
+    pub(super) fn look_for_many(&self, reports: &mut [u64; MANY_REPORTS]) -> io::Result<usize> {
+        let mut events = [0; 12 * MANY_REPORTS];
+        let answer = linux::epoll_wait(self.events.as_raw_fd() as u32, &mut events, MANY_REPORTS as u32, 0);
+        if answer == INTERRUPTED { return Ok(0); }
+        let count = checked(answer)?;
+        let bytes: &[u8] = &events;
+        let (events, _) = bytes.as_chunks::<12>();
+        for (report, &event) in reports.iter_mut().zip(events).take(count) { *report = mark(decode(event)); }
+        Ok(count)
+    }
 
     fn next(&self, timeout_ms: u32) -> io::Result<Option<(u32, u64)>> {
         let mut event = [0; 12];
@@ -365,6 +359,30 @@ fn reusable_wake_remains_readable_across_drain_rearm_race() {
 }
 
 #[test]
+fn the_oldest_reports_can_be_taken_together() {
+    let readiness = Readiness::new().unwrap();
+    let mut reports = [0; MANY_REPORTS];
+    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 0);
+    let count = MANY_REPORTS + 2;
+    let mut sources = Vec::new();
+    for token in 0..count {
+        let source = Wake::new().unwrap();
+        readiness.add_lasting(source.fd(), token as u64).unwrap();
+        sources.push(source);
+    }
+    // The order is that of the events, not that of the registrations.
+    for token in 0..count { sources[count - 1 - token].ring().unwrap(); }
+    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), MANY_REPORTS);
+    for index in 0..MANY_REPORTS { assert_eq!(reports[index], (count - 1 - index) as u64); }
+    // Nobody else gets these.
+    assert_eq!(readiness.wait().unwrap(), Some(1));
+    assert_eq!(readiness.look_for_many(&mut reports).unwrap(), 1);
+    assert_eq!(reports[0], 0);
+    assert_eq!(readiness.look().unwrap(), None);
+    assert!(broken().look_for_many(&mut reports).is_err());
+}
+
+#[test]
 fn a_listener_tells_how_many_connections_wait() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     assert_eq!(count_waiting(&listener), Some(0));
@@ -397,11 +415,6 @@ fn decode(event: [u8; 12]) -> (u32, u64) {
 
 /// The token to report. Linux reports a failure and a full close without being asked,
 /// and a lasting registration does not repeat them, so they count as an end as well.
-fn tls_event((events, token): (u32, u64)) -> (u64, bool, bool, bool) {
-    (token, events & (READABLE | PEER_CLOSED) != 0, events & WRITABLE != 0,
-        events & (FAILED | HUNG_UP) != 0)
-}
-
 fn mark((events, token): (u32, u64)) -> u64 {
     if token == BELL || token & LASTING_TOKEN == 0 { return token; }
     let token = token & !LASTING_TOKEN;
@@ -659,27 +672,4 @@ fn a_reschedule_does_not_consume_the_stop_signal() {
     shutdown.stop().unwrap();
     wait.changed.drain().unwrap();
     assert_eq!(wait.set.wait_for(500).unwrap(), Some(SHUTDOWN));
-}
-
-#[test]
-fn tls_read_half_close_is_readable_but_not_full_terminal_hup() {
-    use std::io::Write;
-    use std::net::{Shutdown, TcpListener};
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-    let (stream, _) = listener.accept().unwrap();
-    let readiness = Readiness::new().unwrap();
-    let token = u64::MAX - 127; // preserve H2's full-width generation bits
-    readiness.add_tls_socket(stream.as_raw_fd(), token).unwrap();
-    client.write_all(b"last bytes").unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
-    assert_eq!(readiness.socket_event(1000).unwrap(), Some((token, true, false, false)));
-    let mut data = [0; 10];
-    assert!(receive(&stream, &mut data).unwrap() > 0);
-    readiness.arm_tls_socket(stream.as_raw_fd(), token, true, false).unwrap();
-    // EOF remains readable. No stale full-close classification or token mark.
-    assert_eq!(readiness.socket_event(1000).unwrap(), Some((token, true, false, false)));
-    assert_eq!(tls_event((PEER_CLOSED, token)), (token, true, false, false));
-    assert_eq!(tls_event((HUNG_UP, token)), (token, false, false, true));
-    assert_eq!(tls_event((FAILED | READABLE | WRITABLE, token)), (token, true, true, true));
 }

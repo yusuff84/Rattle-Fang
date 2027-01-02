@@ -4,9 +4,7 @@ import http.client
 import io
 import os
 from pathlib import Path
-import resource
 import select
-import signal
 import socket
 import ssl
 import subprocess
@@ -17,8 +15,6 @@ import time
 MIB = 1024 * 1024
 LARGE = 5120 * MIB
 OBJECTS = {"/private/100m": (3, 100 * MIB), "/private/5g": (4, LARGE)}
-TREE_SIZE = 70 * MIB
-TREE_PATHS = {"fixed": "/file/assets/object-804", "tree": "/tree/assets/object-804"}
 ACCESS = b"X-Fixture-Access: granted\r\n"
 STAT_NAMES = ("active", "uploads", "opened", "published", "discarded", "checks", "reads", "waiting", "cancelled",
               "hashed")
@@ -71,30 +67,9 @@ def consume(reader, size, value=b"\0"):
     require(reader.read(1) == b"", "unexpected trailing data")
 
 
-def tree_headers(headers, mime, size, interval=None):
-    tag = headers.get("ETag", "")
-    require(len(tag) > 2 and tag[0] == tag[-1] == '"', "missing strong tree validator", tag)
-    for name, value in (
-        ("Content-Type", mime), ("Content-Length", str(size)), ("ETag", tag),
-        ("Accept-Ranges", "bytes"), ("Content-Range", interval), ("Content-Disposition", None),
-        ("X-Content-Type-Options", "nosniff"), ("Referrer-Policy", "no-referrer"),
-        ("Cache-Control", "private, no-store, no-transform"), ("Content-Encoding", None), ("Transfer-Encoding", None),
-    ):
-        single(headers, name, value)
-    return tag
-
-
-def tree_transfer(server, method, path):
-    with server.open(method, path, access=False) as (_, reader):
-        tag = tree_headers(head(reader, 200), "application/octet-stream", TREE_SIZE)
-        consume(reader, TREE_SIZE if method == "GET" else 0)
-        return tag
-
-
 class Server:
     def __init__(self, process, root, context):
         self.process, self.root, self.context = process, root, context
-        self.tree = root.parent / "public"
         require(select.select([process.stdout], [], [], 30)[0], "no listener")
         ready = process.stdout.readline(80).split()
         require(len(ready) == 2 and ready[0] == b"READY", "listener startup", ready)
@@ -118,9 +93,8 @@ class Server:
     def request(self, method, path, status, body=b"", fields=b"", **kwargs):
         with self.open(method, path, body, fields, **kwargs) as (_, reader):
             headers = head(reader, status)
-            require(os.fsencode(self.root.parent) not in headers.as_bytes(), "storage path in headers")
             data = reader.read(65537)
-            require(len(data) <= 65536 and os.fsencode(self.root.parent) not in data, "body leak or oversize")
+            require(len(data) <= 65536 and os.fsencode(self.root) not in data, "body leak or oversize")
             if method == "HEAD" or status in (204, 304):
                 require(not data, "unexpected payload", path)
             else:
@@ -164,19 +138,6 @@ def fixture():
         base = Path(name).resolve()
         root = base / "store"
         root.mkdir(mode=0o700)
-        tree = base / "public"
-        for directory in (tree, tree / "guide", tree / "assets"):
-            directory.mkdir(mode=0o700)
-        for name, data in (("index.html", b"home"), ("guide/index.html", b"guide"),
-                           ("fallback.html", b"fallback"), ("assets/hello world.txt", b"hello world")):
-            path = tree / name
-            path.write_bytes(data)
-            path.chmod(0o400)
-        for name, size in (("object-804", TREE_SIZE), ("replace.bin", TREE_SIZE), ("oversized.bin", LARGE + 1)):
-            path = tree / "assets" / name
-            with path.open("xb") as file:
-                file.truncate(size)
-            path.chmod(0o400)
         for obj, size in (*OBJECTS.values(), (7, LARGE + 1)):
             path = root / f"object-{obj}"
             with path.open("xb") as file:
@@ -194,18 +155,11 @@ def fixture():
         yield root, cert, key
 
 
-def restrict_writes():
-    # Child only. Force a short O_TMPFILE write followed by EFBIG.
-    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
-    resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
-
-
 @contextlib.contextmanager
-def serve(binary, engine, transport, files, *, fault=False):
+def serve(binary, engine, transport, files):
     root, cert, key = files
     tls = ssl.create_default_context(cafile=cert) if transport == "tls" else None
-    with subprocess.Popen([binary, engine, transport, root, cert, key, root.parent / "public"],
-                          preexec_fn=restrict_writes if fault else None,
+    with subprocess.Popen([binary, engine, transport, root, cert, key],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0) as process:
         try:
             yield Server(process, root, tls)

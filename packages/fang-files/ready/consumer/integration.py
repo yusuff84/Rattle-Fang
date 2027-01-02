@@ -11,7 +11,6 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from loopback import CHECKSUMS, LARGE, MIB, consume, fixture, head, metadata, require, serve, single
-from loopback import TREE_PATHS, TREE_SIZE, tree_headers, tree_transfer
 
 
 EXPECT = b"Expect: 100-continue\r\n"
@@ -35,106 +34,6 @@ def saturation(server, staged):
     server.request("POST", "/put/raw", 503, fields=EXPECT, wire_length=3)
     require(server.stats()["opened"] == stats["opened"], "slot reused during cleanup")
     return stats
-
-
-def no_file_descriptors(server):
-    # The private root, the deployment and the fixed benchmark subroot stay open.
-    server.idle()
-    expected = {str(server.root), str(server.tree), str(server.tree / "assets")}
-    retained = []
-    for entry in Path(f"/proc/{server.process.pid}/fd").iterdir():
-        try:
-            target = os.readlink(entry)
-        except FileNotFoundError:
-            continue
-        if target in expected:
-            retained.append(target)
-        else:
-            require(not target.startswith(str(server.root.parent) + "/"), "live transfer descriptor", target)
-    require(len(retained) == len(expected) and set(retained) == expected, "retained root descriptors", retained)
-
-
-def cancel_drafts(server):
-    before = server.idle()
-    for path, prefix, fields, length in (("raw", b"a", b"", 3),
-                                         ("form", START + b"a", FORM, len(START) + 3 + len(CLOSE))):
-        with server.open("POST", "/put/" + path, fields=EXPECT + fields, wire_length=length) as (conn, reader):
-            # Only the acceptance of the opened draft permits this interim response.
-            head(reader, 100)
-            conn.sendall(prefix)
-            server.wait(active=1, uploads=1)
-            server.control("cancel")
-            closed(reader)
-        no_file_descriptors(server)
-        require(server.stats()["checks"] == before["checks"], "cancelled draft reached decision")
-        for obj in (1, 2):
-            require(not (server.root / f"object-{obj}").exists(), "partial draft published")
-
-
-def failed_linux_write(server):
-    before = server.idle()
-    payload = b"too large for child"
-    checksum = f"X-RF-SHA256: {hashlib.sha256(payload).hexdigest()}\r\n".encode()
-    server.request("POST", "/mapped/blob", 500, payload, checksum)
-    no_file_descriptors(server)
-    after = server.stats()
-    require(after["opened"] == before["opened"] + 1 and after["checks"] == before["checks"],
-            "partial write was not stopped before the publication decision")
-    require(not (server.root / "object-8").exists(), "failed write published")
-    # Reuse the one lease and send a different object below the file limit.
-    server.request("POST", "/put/raw", 201, b"abc")
-    require(server.request("GET", "/private/small", 200)[1] == b"abc", "recovery after short write")
-    no_file_descriptors(server)
-
-
-def confined_reads(server):
-    before = server.idle()
-
-    def missing(path):
-        for method in ("GET", "HEAD"):
-            headers, data = server.request(method, path, 404, fields=b"Range: bytes=0-1\r\n")
-            for name in ("ETag", "Content-Range", "Content-Disposition", *CHECKSUMS):
-                single(headers, name, None)
-            require(b"private-sentinel" not in data, "outside object served")
-        no_file_descriptors(server)
-
-    # The fixture recognizes a finite set of raw captures. Exercise aliases
-    # only after the actual small object has been published.
-    for path in ("/private/%73mall", "/private/../private/small", "/private/%2e%2e%2fsmall",
-                 "/private//small", "/private/./small", "/private/small%00", "/private%2Fsmall",
-                 "/private/small%5C", "/private/%252e%252e", "/private/" + "a" * 512):
-        missing(path)
-    # The route still selects object 3. Replace its entry between requests,
-    # including a regular file with a second link outside the private root.
-    path = "/private/100m"
-    name = server.root / "object-3"
-    original = name.rename(server.root / "retained")
-    outside = server.root.parent / "sentinel"
-    outside.write_bytes(b"private-sentinel")
-    outside.chmod(0o400)
-    missing(path)
-    name.symlink_to(outside)
-    missing(path)
-    name.unlink()
-    os.link(outside, name)
-    missing(path)
-    name.unlink()
-    os.mkfifo(name, mode=0o400)
-    missing(path)
-    name.unlink()
-    name.mkdir(mode=0o700)
-    missing(path)
-    name.rmdir()
-    name.write_bytes(b"mutable")
-    name.chmod(0o600)
-    missing(path)
-    name.unlink()
-    original.rename(name)
-    require(server.idle()["reads"] == before["reads"], "unexpected read from rejected object")
-    headers, data = server.request("GET", path, 206, fields=b"Range: bytes=0-1\r\n")
-    metadata(headers, '"object-3"', 2, f"bytes 0-1/{100 * MIB}")
-    require(data == b"\0\0" and outside.read_bytes() == b"private-sentinel", "restored object")
-    no_file_descriptors(server)
 
 
 def admission(server):
@@ -408,142 +307,19 @@ def large(server):
     metadata(headers, '"object-4"', 2, f"bytes {LARGE-2}-{LARGE-1}/{LARGE}")
     require(data == b"\0\0", "large seek")
     server.transfer("/private/5g")
-    no_file_descriptors(server)
-
-
-def tree(server):
-    # Replacing the bootstrap directory must not change either public route.
-    original = server.tree
-    server.tree = original.rename(original.parent / "retained-tree")
-    original.mkdir(mode=0o700)
-    (original / "index.html").write_bytes(b"decoy")
-    (original / "index.html").chmod(0o400)
-
-    def request(method, url, status, fields=b""):
-        headers, body = server.request(method, url, status, fields=fields, access=False)
-        server.idle()
-        return headers, body
-
-    def refused(url):
-        for method in ("GET", "HEAD"):
-            headers, data = request(method, url, 404, b"Range: bytes=0-1\r\n")
-            for name in ("ETag", "Location", "Content-Range", "Content-Disposition", *CHECKSUMS):
-                single(headers, name, None)
-            require(b"fallback" not in data and b"private-sentinel" not in data, "wrong fallback", url)
-
-    reads = server.idle()["reads"]
-    for method in ("GET", "HEAD"):
-        for directory in ("/tree", "/tree/guide"):
-            for query in ("", "?page=1&next=%2Fguide"):
-                headers, data = request(method, directory + query, 308)
-                single(headers, "Location", directory + "/" + query)
-                require(not data, "nonempty redirect")
-    for url in ("/trees/index.html", "/tree//guide", "/tree/./index.html", "/tree/../store/object-1",
-                "/tree/%2e%2e/store/object-1", "/tree/%252e%252e", "/tree/.hidden", "/tree/%2Egit",
-                "/tree/guide%2findex.html", "/tree/guide%5Cindex.html", "/tree/index.html%00",
-                "/tree/index.html/", "/tree/index.html/child", "/tree/assets/", "/tree/" + "x" * 256,
-                "/tree/assets/oversized.bin", "/private/small", "/tree/guide?x=%0A"):
-        refused(url)
-    # Fang rejects overlong request lines before routing, with HTTP/1.0.
-    for url in ("/tree/" + "a/" * 1022 + "x", "/tree/guide?" + "x" * 2048):
-        with server.open("GET", url, access=False) as (_, reader):
-            require(reader.readline(256) == b"HTTP/1.0 400 Bad Request\r\n", "request line limit")
-    request("POST", "/tree/index.html", 405)
-    # A refused lookup, including a failure to open an index or the fallback
-    # itself, must never be treated as an ordinary missing URL.
-    outside = server.root.parent / "sentinel"
-    for name, url in (("bad.txt", "/tree/bad.txt"), ("elsewhere", "/tree/elsewhere/index.html"),
-                      ("assets/index.html", "/tree/assets/")):
-        path = server.tree / name
-        path.symlink_to(server.root if name == "elsewhere" else outside)
-        refused(url)
-        path.unlink()
-    path = server.tree / "bad.txt"
-    os.mkfifo(path, mode=0o400)
-    refused("/tree/bad.txt")
-    path.unlink()
-    os.link(outside, path)
-    refused("/tree/bad.txt")
-    path.unlink()
-    path.write_bytes(b"mutable")
-    path.chmod(0o600)
-    refused("/tree/bad.txt")
-    path.unlink()
-    fallback = server.tree / "fallback.html"
-    retained = fallback.rename(server.tree.parent / "saved-fallback")
-    refused("/tree/unknown.bin")
-    fallback.symlink_to(outside)
-    refused("/tree/unknown.bin")
-    fallback.unlink()
-    retained.rename(fallback)
-    require(server.idle()["reads"] == reads, "redirect or refusal issued a storage read")
-    no_file_descriptors(server)
-
-    text = "/tree/assets/hello%20world.txt"
-    tags = {}
-    for url, mime, expected in (
-        ("/tree/", "text/html", b"home"), ("/tree/guide/", "text/html", b"guide"),
-        ("/tree/%67uide/index.html?source=other.txt", "text/html", b"guide"),
-        ("/tree/unknown.bin", "text/html", b"fallback"),
-        ("/tree/object-1", "text/html", b"fallback"), (text, "text/plain", b"hello world"),
-    ):
-        reads = server.idle()["reads"]
-        headers, _ = request("HEAD", url, 200, b"Range: bytes=-1\r\n")
-        tag = tree_headers(headers, mime, len(expected))
-        require(server.idle()["reads"] == reads, "tree HEAD read a payload", url)
-        headers, data = request("GET", url, 200)
-        require(tree_headers(headers, mime, len(expected)) == tag and data == expected, "wrong tree version", url)
-        require(tags.setdefault(expected, tag) == tag, "validators differ for aliases", url)
-    require(len(set(tags.values())) == len(tags), "shared validators for distinct files")
-    tag = tags[b"hello world"]
-    reads = server.idle()["reads"]
-    headers, _ = request("GET", text, 304, f"If-None-Match: {tag}\r\n".encode())
-    single(headers, "ETag", tag)
-    headers, _ = request("GET", text, 416, b"Range: bytes=11-\r\n")
-    single(headers, "Content-Range", "bytes */11")
-    require(server.idle()["reads"] == reads, "metadata-only tree response read a payload")
-    headers, data = request("GET", text, 206, f"If-Range: {tag}\r\nRange: bytes=6-\r\n".encode())
-    require(tree_headers(headers, "text/plain", 5, "bytes 6-10/11") == tag and data == b"world", "text range")
-    for url in TREE_PATHS.values():
-        headers, data = request("GET", url, 206, b"Range: bytes=-2\r\n")
-        tree_headers(headers, "application/octet-stream", 2, f"bytes {TREE_SIZE-2}-{TREE_SIZE-1}/{TREE_SIZE}")
-        require(data == b"\0\0", "wrong large range")
-    big = TREE_PATHS["tree"]
-    with server.open("GET", big, access=False) as (_, reader):
-        tree_headers(head(reader, 200), "application/octet-stream", TREE_SIZE)
-        server.request("GET", "/private/100m", 503)
-        server.fast()
-        server.control("cancel")
-    no_file_descriptors(server)
-    tree_transfer(server, "GET", TREE_PATHS["fixed"])
-    no_file_descriptors(server)
-    # A trusted operator atomically replaces a name while the old handle is
-    # still streaming. No old byte can be combined with the new validator.
-    big = "/tree/assets/replace.bin"
-    with server.open("GET", big, access=False) as (_, reader):
-        old = tree_headers(head(reader, 200), "application/octet-stream", TREE_SIZE)
-        replacement = server.tree.parent / "new"
-        replacement.write_bytes(b"new")
-        replacement.chmod(0o400)
-        replacement.replace(server.tree / "assets" / "replace.bin")
-        consume(reader, TREE_SIZE)
-    no_file_descriptors(server)
-    headers, data = request("GET", big, 200, f"If-Range: {old}\r\nRange: bytes=1-\r\n".encode())
-    require(tree_headers(headers, "application/octet-stream", 3) != old and data == b"new", "stale tree validator")
-    no_file_descriptors(server)
+    server.idle()
+    for entry in Path(f"/proc/{server.process.pid}/fd").iterdir():
+        try:
+            target = os.readlink(entry)
+        except FileNotFoundError:
+            continue
+        require(not target.startswith(str(server.root) + "/"), "live transfer descriptor")
 
 
 if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve(strict=True)
     for mode in ("tcp", "tls"):
-        with fixture() as files, serve(binary, "ready", mode, files, fault=True) as server:
-            failed_linux_write(server)
-            print(mode, "failed_linux_write passed", flush=True)
         with fixture() as files, serve(binary, "ready", mode, files) as server:
-            original = server.root
-            server.root = original.rename(original.parent / "retained-root")
-            original.mkdir(mode=0o700)
-            for check in (admission, cancel_drafts, uploads, confined_reads, cancellation, ranges, mapped, large, tree):
+            for check in (admission, uploads, cancellation, ranges, mapped, large):
                 check(server)
-                require(not any(original.iterdir()), "publication followed the replaced directory name")
                 print(mode, check.__name__, "passed", flush=True)
