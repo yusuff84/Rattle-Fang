@@ -60,8 +60,10 @@ class Cases(unittest.TestCase):
             for case in [*peers.cases(peer, 1, PLACES, 1, 50000.0), *peers.calibrations(peer, 1, PLACES)]:
                 cell, diagnostic = case[1], case[3]
                 self.assertEqual(diagnostic["requested_backlog"], 4096)
-                self.assertEqual(diagnostic["warmup_requests"], peers.WARMUP_REQUESTS[peer][cell[2]])
+                self.assertEqual(diagnostic["warmup_requests"] * diagnostic["warmup_rounds"], peers.WARMUP_REQUESTS[peer][cell[2]])
                 self.assertEqual(diagnostic["warmup_requests"] % cell[3], 0)
+                # The load generator rejects more requests for each client.
+                self.assertLessEqual(max(diagnostic["warmup_requests"], diagnostic["requests"]) // cell[3], 4096)
                 self.assertEqual(diagnostic["requests"] % cell[3], 0)
                 self.assertEqual(diagnostic.get("rate"), {0: None, 50: 25000, 80: 40000}[cell[-1]])
                 self.assertEqual(run.server_command("server", diagnostic), ["server"])
@@ -85,7 +87,7 @@ class Harness(unittest.TestCase):
     def test_warmup_and_memory_are_options_of_a_sample(self):
         found, counts = self.sample(peers.options("kestrel", PLACES, peers.CLOSED_CELLS[0]))
         self.assertEqual(found["status"], "passed", found["reason"])
-        self.assertEqual(counts, [1, 524288 // 16, peers.REQUESTS // 16])
+        self.assertEqual(counts, [1, *[4096] * 8, peers.REQUESTS // 16])
         self.assertEqual(found["memory_after"]["status"]["value"]["Threads"], 3)
         found, counts = self.sample(dict(variant="other", requests=4096, stagger_ms=0, trace=False))
         self.assertEqual(counts, [1, 64, 256])
