@@ -1,6 +1,4 @@
 using System.Net;
-using Microsoft.AspNetCore.Hosting.Server;
-using Microsoft.AspNetCore.Hosting.Server.Features;
 
 if (args.Length != 0)
 {
@@ -28,10 +26,16 @@ app.MapGet("/plaintext", () => "Hello, World!");
 app.MapGet("/json", () => json);
 
 await app.StartAsync();
-var addresses = app.Services.GetRequiredService<IServer>().Features.GetRequiredFeature<IServerAddressesFeature>();
-Console.WriteLine($"READY {new Uri(addresses.Addresses.Single()).Port}");
-// The supervisor closes stdin after all clients disconnect.
-await using var input = Console.OpenStandardInput();
-await input.ReadAsync(new byte[1]);
+Console.WriteLine($"READY {new Uri(app.Urls.Single()).Port}");
+// The supervisor closes stdin after all clients disconnect. An asynchronous read of stdin would block a thread of the
+// pool that serves the requests, so the wait has its own thread.
+var stopped = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+new Thread(() =>
+{
+    using var input = Console.OpenStandardInput();
+    input.ReadByte();
+    stopped.SetResult();
+}) { IsBackground = true }.Start();
+await stopped.Task;
 await app.StopAsync();
 return 0;
