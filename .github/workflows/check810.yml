@@ -1,0 +1,87 @@
+name: Migration validation measurement
+on:
+  push:
+    branches: ['check/810-sqlx-confirm']
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  BASE: 55afacbb
+  GROUPED: c05aaac180d029a40c1c7ed23cf66532cbc83312
+  POSTGRES_IMAGE: postgres:17.6-bookworm@sha256:f3bd19c606e442c3d7bdfa8002e03fe260a1023351e0ea4598032022b68dd6e3
+jobs:
+  sqlx:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: packages/fang-sqlx-postgres
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: CS21B043/setup-rattle@904e1c6fca6a3562a1964d2b281451dd12ba0316
+        with:
+          commit: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          sources: 'true'
+          swap-gb: '16'
+          cache-proofs: 'false'
+      - name: Build the candidate, its tests and the probes
+        run: |
+          set -euo pipefail
+          cp ../../.github/side/810/sqlx.rt tests/probe.rt
+          sed -n '/name = "preflight_fixture"/,/^)/p' BUILD.bazel | sed 's/preflight_fixture/probe/; s/backend\.rt/probe.rt/g; 1i rattle_binary(' >> BUILD.bazel
+          flags=(--override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false)
+          mkdir "$RUNNER_TEMP/bin"
+          bazel build "${flags[@]}" //:preflight_fixture //:apply_fixture //:probe
+          install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/source"
+          install -m 755 bazel-bin/preflight_fixture bazel-bin/apply_fixture "$RUNNER_TEMP/bin/"
+          bazel test "${flags[@]}" --test_output=all //:preflight_test
+          for variant in grouped base; do
+            if test "$variant" = base; then revision=$BASE; else revision=$GROUPED; fi
+            git checkout -q "$revision" -- src
+            bazel build "${flags[@]}" //:probe
+            install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/$variant"
+          done
+          sha256sum "$RUNNER_TEMP"/bin/*
+      - name: Start PostgreSQL with host process identifiers
+        run: |
+          docker run --detach --pid=host --name pg --publish 127.0.0.1:15432:5432 --publish 127.0.0.1:15435:5432 \
+            -e POSTGRES_USER=fang -e POSTGRES_DB=fang -e POSTGRES_HOST_AUTH_METHOD=trust "$POSTGRES_IMAGE"
+          timeout 90 bash -c 'until docker exec pg pg_isready -h 127.0.0.1 -U fang -d fang; do sleep 1; done'
+          docker exec pg createdb -U fang probe
+          docker exec pg createuser -U fang --superuser fang_sqlx
+          docker exec pg createdb -U fang -O fang_sqlx fang_sqlx
+          docker exec pg createdb -U fang -O fang_sqlx fang_sqlx_apply
+      - name: Check the candidate against PostgreSQL
+        run: |
+          timeout 120 "$RUNNER_TEMP/bin/preflight_fixture" --disposable-ci
+          timeout 240 "$RUNNER_TEMP/bin/apply_fixture" --disposable-ci
+      - name: Compare
+        run: |
+          lscpu | grep 'Model name'
+          cd "$RUNNER_TEMP"
+          compare="$GITHUB_WORKSPACE/.github/side/810/compare.py"
+          python3 -I "$compare" single single.json bin/base bin/grouped | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I "$compare" source source.json bin/grouped bin/source | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Count source scans of the last variant
+        run: |
+          git checkout -q HEAD -- src
+          python3 -I ../../.github/side/810/count_scans.py
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:probe
+          install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/counted"
+          for shape in "1 1" "8 1" "64 1" "1 64" "8 8" "64 8" "64 64"; do
+            for pending in 0 1; do "$RUNNER_TEMP/bin/counted" probe $shape 4096 $pending 0; done
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/bin/counted" probe 64 1 4096 64 0 | tee -a "$GITHUB_STEP_SUMMARY"
+          "$RUNNER_TEMP/bin/counted" probe 64 64 65536 0 0 | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: sqlx
+          path: ${{ runner.temp }}/*.json
+          retention-days: 90
