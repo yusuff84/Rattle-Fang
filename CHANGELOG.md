@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Optional packages and tools
+
+- `fang_sqlx_postgres` 0.1.0 asks PostgreSQL for the digest of a migration file and of all its spans in one request instead of one request for each. Every digest is still compared with the reviewed value. A backend error, deadline or cancellation can no longer be observed between the spans of one file. See [the adapter README](packages/fang-sqlx-postgres/README.md#source-check-and-ledger-checks) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
+
 ## 0.3.0
 
 Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
