@@ -5,17 +5,23 @@
 //! scan. It says nothing about digests or about the ledger.
 use fang_sqlx_profile::{self, Applied, Error, Migration};
 
-/// Only `check` constructs this type. The shared borrow keeps the checked
-/// descriptors, spans and source bytes unchanged while the value exists.
-pub(super) struct CheckedManifest<'a> { migrations: &'a [Migration<'a>] }
+/// Only `check` constructs this type. It owns the checked descriptors, which
+/// nothing changes later, and their shared borrows keep the spans and source
+/// bytes unchanged while the value exists.
+pub(super) struct CheckedManifest<'a> { migrations: Vec<Migration<'a>> }
 
 impl<'a> CheckedManifest<'a> {
-    pub(super) fn check(migrations: &'a [Migration<'a>]) -> Result<Self, Error> {
+    pub(super) fn check(migrations: &[Migration<'a>]) -> Result<Self, Error> {
         fang_sqlx_profile::check_manifest(migrations)?;
-        Ok(Self { migrations })
+        let mut checked = Vec::with_capacity(migrations.len());
+        for entry in migrations {
+            checked.push(Migration { version: entry.version, description: entry.description,
+                source: entry.source, digest: entry.digest, spans: entry.spans });
+        }
+        Ok(Self { migrations: checked })
     }
 
-    pub(super) fn migrations(&self) -> &'a [Migration<'a>] { self.migrations }
+    pub(super) fn migrations(&self) -> &[Migration<'a>] { &self.migrations }
 
     /// The row checks of `fang_sqlx_profile::check_prefix` in the same order,
     /// without its source scan. The tests compare both functions.
