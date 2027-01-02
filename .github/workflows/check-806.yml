@@ -1,0 +1,51 @@
+name: Checks of the peer comparison branch
+on:
+  push:
+    branches: ['measure/806-peers']
+    paths: ['.github/workflows/check-806.yml']
+permissions:
+  contents: read
+env:
+  TIP: 7cd733343ca493b94d8a1bc68bd5b9e03b9f8e18
+jobs:
+  docs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '7cd733343ca493b94d8a1bc68bd5b9e03b9f8e18', persist-credentials: false}
+      - run: |
+          status=0
+          for check in test-check-docs test-check-doc-references test-classify-ci-changes test-ci-impact test-ci-timing test-package-source test-check-changelog check-docs check-doc-references check-changelog; do
+            echo "== $check"; python3 -I "scripts/$check.py" || status=1
+          done
+          exit $status
+  site:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '7cd733343ca493b94d8a1bc68bd5b9e03b9f8e18', persist-credentials: false}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: {node-version: 24.24.0}
+      - run: npm ci --no-audit --no-fund && npm test && npm run build
+        working-directory: site
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with: {ref: '7cd733343ca493b94d8a1bc68bd5b9e03b9f8e18', persist-credentials: false, fetch-depth: 0}
+      - run: |
+          status=0
+          step() { echo "== $*"; "$@" || status=1; }
+          step python3 -I benchmarks/test_peers.py
+          step python3 -I -m unittest discover -s benchmarks -p 'test_[cr][ou]*.py'
+          step python3 -I benchmarks/open_phase/test_compare.py
+          step python3 -I benchmarks/test_apart.py
+          step bash scripts/test-rss-diagnostic.sh
+          for name in strict_admission strict_build_inputs h2_paced h2_pair startup startup_phases new_tcp_controlled; do step python3 -I "benchmarks/test_$name.py"; done
+          step bash benchmarks/client/build.sh "$RUNNER_TEMP/client"
+          step python3 -I -m unittest discover -s benchmarks/json-codec -p 'test_*.py'
+          step python3 -I benchmarks/json-codec/check_client.py "$RUNNER_TEMP/client"
+          exit $status
