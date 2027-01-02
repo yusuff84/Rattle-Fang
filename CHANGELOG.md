@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Changed
+
+- `StreamWriter` sends each chunk and each event of up to 15 lines [with one system call](docs/DESIGN.md#streaming-and-server-sent-events) on a native TCP connection. The bytes, limits, deadlines and errors stay the same. A client that delays its acknowledgements no longer receives the end of a unit about 40 ms after its start. See [#185](https://github.com/hvckfy/Rattle-Fang/issues/185).
+
 ## 0.3.0
 
 Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.
