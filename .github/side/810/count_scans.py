@@ -14,6 +14,10 @@ for old, new in (
     assert text.count(old) == 1, old
     text = text.replace(old, new)
 profile.write_text(text)
+build = Path("../fang-sqlx-profile/BUILD.bazel")
+text = build.read_text()
+assert text.count('    name = "fang_sqlx_profile",\n') == 1
+build.write_text(text.replace('    name = "fang_sqlx_profile",\n', '    name = "fang_sqlx_profile",\n    const_eval = True,\n'))
 probe = Path("tests/probe.rt")
 text = probe.read_text()
 for old, new in (

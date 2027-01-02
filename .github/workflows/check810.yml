@@ -43,9 +43,6 @@ jobs:
           git checkout -q "$BASE" -- src
           bazel build "${flags[@]}" //:probe
           install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/base"
-          python3 -I ../../.github/side/810/count_scans.py
-          bazel build "${flags[@]}" //:probe
-          install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/counted"
           sha256sum "$RUNNER_TEMP"/bin/*
       - name: Start PostgreSQL with host process identifiers
         run: |
@@ -60,17 +57,21 @@ jobs:
         run: |
           timeout 120 "$RUNNER_TEMP/bin/preflight_fixture" --disposable-ci
           timeout 240 "$RUNNER_TEMP/bin/apply_fixture" --disposable-ci
+      - name: Compare
+        run: |
+          lscpu | grep 'Model name'
+          python3 -I ../../.github/side/810/compare.py sqlx "$RUNNER_TEMP/sqlx.json" "$RUNNER_TEMP/bin/base" "$RUNNER_TEMP/bin/candidate" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Count source scans of the base
         run: |
+          git checkout -q "$BASE" -- src
+          python3 -I ../../.github/side/810/count_scans.py
+          bazel build --override_module="rattle=$RATTLE_WORKSPACE" --sandbox_default_allow_network=false //:probe
+          install -m 755 bazel-bin/probe "$RUNNER_TEMP/bin/counted"
           for shape in "1 1" "8 1" "64 1" "1 64" "8 8" "64 8" "64 64"; do
             for pending in 0 1; do "$RUNNER_TEMP/bin/counted" probe $shape 4096 $pending 0; done
           done | tee -a "$GITHUB_STEP_SUMMARY"
           "$RUNNER_TEMP/bin/counted" probe 64 1 4096 64 0 | tee -a "$GITHUB_STEP_SUMMARY"
           "$RUNNER_TEMP/bin/counted" probe 64 64 65536 0 0 | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Compare
-        run: |
-          lscpu | grep 'Model name'
-          python3 -I ../../.github/side/810/compare.py sqlx "$RUNNER_TEMP/sqlx.json" "$RUNNER_TEMP/bin/base" "$RUNNER_TEMP/bin/candidate" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
