@@ -110,7 +110,7 @@ ANCHORS = {
     "packages/fang-grpc/server/BUILD.bazel": ("100644", "2fe6ee6db4b10b2eb35beb63c7789b5bb9f2dfeb"),
     "packages/fang-grpc/server/MODULE.bazel": ("100644", "2a06f69ee70720a15959b549cc8032c334f07b43"),
     "packages/fang-grpc/server/tests/official_client.py": ("100644", "8910fdde246a95a921cab44100946ec74eac0b49"),
-    "packages/fang-grpc/server/tests/wire.py": ("100644", "5c4d30d9a4d4afc6222fbc48d17ddcb56c29cc3f"),
+    "packages/fang-grpc/server/tests/wire.py": ("100644", "c5de52deb7a0ef050805d9b71b783a28b42fe330"),
     "packages/fang-protobuf/.bazelversion": ("100644", "3b74042132a683b3543766b643b14c4e8ad6d698"),
     "packages/fang-protobuf/BUILD.bazel": ("100644", "744bb9144742ed87817bfe4d4b9591bee88128c9"),
     "packages/fang-protobuf/MODULE.bazel": ("100644", "7a4d4d8c6b9f521bd9432325052edd2bd68cab4a"),

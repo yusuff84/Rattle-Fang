@@ -4,6 +4,10 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ## Unreleased
 
+### Optional packages and tools
+
+- `fang_grpc_server` now returns `DEADLINE_EXCEEDED` for an expired call that also has invalid metadata. Before, such a call got `INVALID_ARGUMENT`. The deadline also takes precedence when it passes before the server refuses the compression, the message framing or an oversized result. See [the order of statuses](packages/fang-grpc/server/README.md) and [#581](https://github.com/hvckfy/Rattle-Fang/issues/581).
+
 ## 0.3.0
 
 Release [v0.3.0](https://github.com/hvckfy/Rattle-Fang/releases/tag/v0.3.0), built and checked with Rattle `3237c1496bb7566637d2bacf51c67d8c984d4e56` and Bazel `9.3.1`.

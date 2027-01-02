@@ -52,6 +52,8 @@ jobs:
       - name: Reuse checked standard library proofs
         if: github.event_name == 'pull_request'
         run: echo "build --disk_cache=$HOME/.cache/rattle-proofs" >> ~/.bazelrc
+      - name: Check that the wire client refuses a bad drain
+        run: python3 -I tests/http2_wire_test.py
       - name: Build proof-enabled HTTP/2 listener from a separate consumer module
         run: |
           test "$(bazel --version)" = "bazel $(cat .bazelversion)"
