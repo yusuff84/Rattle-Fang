@@ -11,9 +11,8 @@ use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use std::time::{Duration, Instant};
 
 const PORT: u16 = 15432;
-const WAIT: Duration = Duration::from_secs(20);
+fn wait() -> Duration { Duration::from_secs(20) }
 const LEDGER: &str = "CREATE TABLE public._sqlx_migrations(version bigint PRIMARY KEY, description text NOT NULL, installed_on timestamptz NOT NULL DEFAULT now(), success boolean NOT NULL, checksum bytea NOT NULL, execution_time bigint NOT NULL)";
-const TABLES: [DdlCommand; 64] = [DdlCommand::CreateTable; 64];
 
 struct Call { kind: usize, sent: usize, start: Instant, end: Instant }
 
@@ -84,7 +83,7 @@ fn main() {
     let mut numbers = Vec::new();
     for arg in &args[2..] { numbers.push(arg.parse::<usize>().unwrap()); }
     let (files, spans, size, pending, repeats) = (numbers[0], numbers[1], numbers[2], numbers[3], numbers[4]);
-    let mut admin = Connection::connect_loopback_trust(PORT, "fang", database, WAIT).unwrap();
+    let mut admin = Connection::connect_loopback_trust(PORT, "fang", database, wait()).unwrap();
 
     let mut sources: Vec<&'static [u8]> = Vec::new();
     let mut digests = Vec::new();
@@ -101,7 +100,7 @@ fn main() {
         sources.push(text.leak().as_bytes());
         ranges.push(parts);
     }
-    let commands: &'static [DdlCommand] = &TABLES;
+    let commands: &'static [DdlCommand] = vec![DdlCommand::CreateTable; 64].leak();
     let mut migrations = Vec::new();
     for n in 0..files {
         migrations.push(ReviewedMigration { version: n as i64 + 1, description: "probe file", source: sources[n],
@@ -122,13 +121,13 @@ fn main() {
                     &[Parameter::I64(entry.version), Parameter::Text(entry.description), Parameter::Bytes(entry.digest.as_bytes())]).unwrap();
             }
         }
-        let stream = TcpStream::connect_timeout(&address, WAIT).unwrap();
+        let stream = TcpStream::connect_timeout(&address, wait()).unwrap();
         stream.set_nodelay(true).unwrap();
         // Keeps the backend alive after apply drops its session, for its CPU time.
         let alive = stream.try_clone().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let mut db = Session::authenticate(Probe { stream, calls: calls.clone(), reading: false }, "fang", database,
-            &mut Trust, WAIT, WAIT).unwrap();
+            &mut Trust, wait(), wait()).unwrap();
         let rows = db.query("SELECT pg_catalog.pg_backend_pid()", &[]).unwrap().rows;
         let pid = match rows[0].as_slice() { [Field::I32(pid)] => pid.to_string(), _ => panic!("pid") };
         calls.lock().unwrap().clear();
