@@ -289,6 +289,37 @@ Each runner takes samples of five servers in a shuffled order: Fang, Gin, Axum, 
 - **Separate CPUs:** two CPUs each for server and client, for plaintext.
 - **Equal rate:** 50% and 80% of the throughput of the slowest server, with 64 keep-alive clients on separate CPUs.
 
+### Fiber results
+
+[Run 53240765386](https://github.com/yusuff84/Rattle-Fang/actions/runs/53240765386) compares Fiber 3.8.0 with Fang, Gin 1.12.0 and Axum 0.8.9 on six hosted runners with four CPUs. Each value is the median over the runners of five repetitions with 65,536 requests, or 131,072 at a fixed rate. None of the 3,000 samples failed. The two copies of Fiber differ by at most 0.4% on average for every metric. The [limits](https://github.com/hvckfy/Rattle-Fang/issues/806#issuecomment-8297613556) were fixed before the run.
+
+Values for plaintext. `4 shared` is the placement with shared CPUs, `2+2` the one with two CPUs each:
+
+| CPUs | Mode | Clients | Load | Fang req/s | Gin req/s | Axum req/s | Fiber req/s | Fang P99 ms | Gin P99 ms | Axum P99 ms | Fiber P99 ms |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 shared | Keep-alive | 16 | Maximum | 251,990 | 150,151 | 190,801 | 206,332 | 0.175 | 1.177 | 0.355 | 0.606 |
+| 4 shared | Keep-alive | 64 | Maximum | 286,367 | 154,974 | 215,568 | 216,741 | 0.535 | 3.444 | 1.258 | 1.984 |
+| 4 shared | Keep-alive | 256 | Maximum | 283,165 | 156,140 | 230,379 | 230,558 | 2.314 | 9.593 | 3.490 | 4.969 |
+| 4 shared | New TCP | 16 | Maximum | 72,270 | 50,377 | 59,276 | 59,249 | 0.519 | 1.048 | 0.586 | 0.724 |
+| 4 shared | New TCP | 64 | Maximum | 80,980 | 54,112 | 66,879 | 65,833 | 1.477 | 3.190 | 2.025 | 2.404 |
+| 4 shared | New TCP | 256 | Maximum | 83,613 | 54,657 | 68,571 | 68,023 | 5.221 | 10.083 | 7.517 | 7.348 |
+| 2+2 | Keep-alive | 16 | Maximum | 264,485 | 131,633 | 223,232 | 204,347 | 0.169 | 0.385 | 0.149 | 0.211 |
+| 2+2 | Keep-alive | 64 | Maximum | 265,377 | 132,636 | 234,859 | 225,520 | 0.427 | 1.549 | 0.486 | 0.757 |
+| 2+2 | Keep-alive | 256 | Maximum | 263,069 | 125,673 | 230,543 | 209,873 | 2.074 | 5.364 | 2.253 | 2.666 |
+| 2+2 | New TCP | 16 | Maximum | 62,611 | 56,466 | 66,591 | 63,204 | 0.564 | 0.622 | 0.386 | 0.469 |
+| 2+2 | New TCP | 64 | Maximum | 65,001 | 58,372 | 67,915 | 66,637 | 1.483 | 2.174 | 1.442 | 1.822 |
+| 2+2 | New TCP | 256 | Maximum | 65,990 | 57,803 | 68,386 | 67,589 | 4.565 | 7.345 | 4.723 | 5.946 |
+| 2+2 | Keep-alive | 64 | 50% | 71,063 | 71,062 | 71,063 | 71,062 | 0.075 | 0.531 | 0.080 | 0.082 |
+| 2+2 | Keep-alive | 64 | 80% | 113,699 | 113,652 | 113,699 | 113,698 | 0.076 | 1.511 | 0.070 | 0.098 |
+
+- **Against Fang:** Fiber serves 16% to 25% fewer requests per second in 15 of 18 cells at maximum load, JSON included. With new connections on `2+2` the throughput shows no difference. P99 of Fiber is higher in 18 of 20 cells and 19% lower in one, 16 clients with new connections on `2+2`.
+- **Median against tail:** with keep-alive on shared CPUs, P50 of Fiber is 29% to 45% lower than that of Fang, while its P95 and P99 are more than twice as high.
+- **Against Gin:** 14% to 81% more requests per second in 17 of 18 cells and a lower P99 in 19 of 20.
+- **Against Axum:** no clear difference in throughput in 13 of 18 cells. P99 of Fiber is 15% to 80% higher in 17 of 20.
+- **Peak RSS:** the medians of the cells range from 3.9 to 4.1 MiB for Fang, 4.0 to 10.0 for Axum, 9.4 to 16.3 for Fiber and 15.4 to 21.3 for Gin.
+
+The [full comparison](https://github.com/hvckfy/Rattle-Fang/issues/806#issuecomment-8301737590) lists every change, CPU time per request and the samples in which the client was the limit. These results hold for fixed bodies over loopback on hosted runners. They are no general ranking.
+
 ## Historical Fang and Gin baseline
 
 These two hosted runs at [`6cfd196`](https://github.com/hvckfy/Rattle-Fang/commit/6cfd1966e0ea8b962b177dda29c8ef8bee654af5) preserve the original two-server comparison. See the [four-server measurements](#latest-verified-results) for the newer workload. Separate experiments cover [Axum](#axum), [Keratine](#keratine-comparison) and [equal request rates](#equal-request-rates).
