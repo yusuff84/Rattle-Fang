@@ -21,8 +21,10 @@ builder.WebHost.ConfigureKestrel(options =>
 });
 
 await using var app = builder.Build();
+// A handler that returns a string gets a chunked response. These results send the fixed bytes with a Content-Length.
+var plaintext = TypedResults.Text("Hello, World!"u8, "text/plain; charset=utf-8");
 var json = TypedResults.Text("""{"message":"Hello, World!"}"""u8, "application/json");
-app.MapGet("/plaintext", () => "Hello, World!");
+app.MapGet("/plaintext", () => plaintext);
 app.MapGet("/json", () => json);
 
 await app.StartAsync();
