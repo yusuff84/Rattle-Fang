@@ -22,7 +22,7 @@ jobs:
       fail-fast: false
       max-parallel: 4
       matrix:
-        runner: [1, 2]
+        runner: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -65,7 +65,7 @@ jobs:
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/table.py \
             --base "$RUNNER_TEMP/built/bin-base" --same "$RUNNER_TEMP/built/same" --table "$RUNNER_TEMP/built/bin-table" \
             --presize "$RUNNER_TEMP/clients/presize" --client "$RUNNER_TEMP/clients/client" \
-            --repetitions 4 --traces 1 --output "$RUNNER_TEMP/capacity"
+            --repetitions 16 --traces 2 --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -76,4 +76,24 @@ jobs:
           path: |
             ${{ runner.temp }}/capacity
             !${{ runner.temp }}/capacity/bin
+          retention-days: 90
+  pool:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: capacity-*
+          path: ${{ runner.temp }}/pool
+      - run: python3 -I benchmarks/websocket/capacity/pool_table.py "$RUNNER_TEMP"/pool | tee "$RUNNER_TEMP/pooled.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: pooled
+          path: ${{ runner.temp }}/pooled.md
           retention-days: 90
