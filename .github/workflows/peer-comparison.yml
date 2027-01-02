@@ -1,29 +1,9 @@
 name: Fang peer comparison
 
+# Measuring branch only: a fork cannot dispatch a workflow that its default branch does not have.
 on:
-  pull_request:
-    paths:
-      - 'benchmarks/fiber/**'
-      - 'benchmarks/kestrel/**'
-      - 'benchmarks/fixture_contract.py'
-      - 'benchmarks/peers.py'
-      - 'benchmarks/test_peers.py'
-      - '.github/workflows/peer-comparison.yml'
-  workflow_dispatch:
-    inputs:
-      peer:
-        description: Server to compare with Fang, Gin and Axum
-        type: choice
-        options: [fiber, kestrel]
-        default: fiber
-      runners:
-        description: Runners as a JSON list; a result needs at least six
-        type: string
-        default: '[1, 2, 3, 4, 5, 6]'
-      repetitions:
-        description: Repetitions on each runner
-        type: string
-        default: '5'
+  push:
+    branches: ['measure/806-peers']
 
 permissions:
   contents: read
@@ -185,7 +165,7 @@ jobs:
   measure:
     name: Measure on runner ${{ matrix.runner }}
     needs: build
-    if: github.event_name == 'workflow_dispatch'
+    if: contains(github.event.head_commit.message, '[measure]')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -193,7 +173,8 @@ jobs:
       # Leave runners for other work.
       max-parallel: 3
       matrix:
-        runner: ${{ fromJSON(inputs.runners || '[1]') }}
+        runner: [1]
+        peer: [fiber, kestrel]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -208,7 +189,7 @@ jobs:
       - name: Run the servers in shuffled order
         env:
           DOTNET_ROOT: ${{ runner.temp }}/dotnet
-          PEER: ${{ inputs.peer || 'fiber' }}
+          PEER: ${{ matrix.peer }}
           RUNNER: ${{ matrix.runner }}
           REPETITIONS: ${{ inputs.repetitions || '1' }}
         run: |
@@ -219,6 +200,11 @@ jobs:
           sudo ip -n peers link set lo up
           sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
             nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
+            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/peers.py warmup --bin-dir "$RUNNER_TEMP/peers/bin" \
+            --output "$RUNNER_TEMP/samples/fresh" "$PEER" gin fang axum
+          cat "$RUNNER_TEMP/samples/fresh/warmup.md" >> "$GITHUB_STEP_SUMMARY"
+          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+            nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/peers.py run --peer "$PEER" --runner "$RUNNER" \
             --repetitions "$REPETITIONS" --bin-dir "$RUNNER_TEMP/peers/bin" --output "$RUNNER_TEMP/samples"
       - name: Show the summary
@@ -227,30 +213,6 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()
         with:
-          name: peer-samples-${{ matrix.runner }}-${{ github.run_attempt }}
+          name: peer-samples-${{ matrix.peer }}-${{ matrix.runner }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/samples
-          retention-days: 90
-
-  pool:
-    name: Combine the runners
-    needs: measure
-    if: ${{ !cancelled() && needs.measure.result != 'skipped' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          pattern: peer-samples-*
-          path: ${{ runner.temp }}/samples
-      - name: Apply the limits to all runners
-        run: |
-          python3 -I benchmarks/peers.py pool --output "$RUNNER_TEMP/pooled.md" "$RUNNER_TEMP"/samples/*/peers-results.json
-          cat "$RUNNER_TEMP/pooled.md" >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: peer-comparison-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/pooled.md
           retention-days: 90
