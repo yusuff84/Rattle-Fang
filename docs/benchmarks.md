@@ -4,6 +4,7 @@ The [benchmark workflow](../.github/workflows/benchmarks.yml) measures complete 
 
 - **Four servers on hosted Linux** — [1 and 16 clients](#routine-matrix), [64 to 1,024 clients](#extended-scaling-matrix) and [resource use](#server-resources).
 - **Changes to Fang** — [ten paired trials on persistent connections](#controlled-core-comparison) and [optional package comparisons](../benchmarks/optional/README.md#find-a-comparison).
+- **More servers** — [Fiber](#fiber-results) and [Kestrel](#kestrel-results), with [their fixtures](#fixtures-of-fiber-and-kestrel).
 - **Other experiments** — [CPU placement with Axum](#comparison-with-axum-on-a-separate-machine), [fixed request rates](#fixed-rate-results), [worker capacity](#explicit-worker-capacity-evidence), [waiting handlers](#blocking-and-asynchronous-waiting-comparison) and [sync operations](#sync-operations).
 - **Reproduction** — [workload](#workload), [metrics](#metrics-and-artifacts) and [hosted runs](#reproduce-on-hosted-linux).
 
@@ -319,6 +320,35 @@ Values for plaintext. `4 shared` is the placement with shared CPUs, `2+2` the on
 - **Peak RSS:** the medians of the cells range from 3.9 to 4.1 MiB for Fang, 4.0 to 10.0 for Axum, 9.4 to 16.3 for Fiber and 15.4 to 21.3 for Gin.
 
 The [full comparison](https://github.com/hvckfy/Rattle-Fang/issues/806#issuecomment-8301737590) lists every change, CPU time per request and the samples in which the client was the limit. These results hold for fixed bodies over loopback on hosted runners. They are no general ranking.
+
+### Kestrel results
+
+[Run 53266351158](https://github.com/yusuff84/Rattle-Fang/actions/runs/53266351158) compares Kestrel on .NET 10.0.16 in the same way, with three repetitions on each of six hosted runners and the longer warm-up. None of the 1,800 samples failed. The two copies of Kestrel differ by at most 1.7% on average for every metric, but single cells vary more than with Fiber. The runners differ from those of the Fiber run, so the two tables do not compare Fiber with Kestrel.
+
+| CPUs | Mode | Clients | Load | Fang req/s | Gin req/s | Axum req/s | Kestrel req/s | Fang P99 ms | Gin P99 ms | Axum P99 ms | Kestrel P99 ms |
+| --- | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 shared | Keep-alive | 16 | Maximum | 182,477 | 108,186 | 135,936 | 120,485 | 0.220 | 1.520 | 0.507 | 0.607 |
+| 4 shared | Keep-alive | 64 | Maximum | 199,232 | 112,822 | 160,207 | 134,848 | 0.774 | 3.955 | 1.652 | 1.947 |
+| 4 shared | Keep-alive | 256 | Maximum | 199,970 | 111,773 | 176,150 | 143,084 | 3.708 | 12.716 | 4.230 | 5.899 |
+| 4 shared | New TCP | 16 | Maximum | 48,564 | 34,551 | 42,025 | 31,072 | 0.692 | 1.479 | 0.873 | 1.299 |
+| 4 shared | New TCP | 64 | Maximum | 53,007 | 38,683 | 47,744 | 36,374 | 2.152 | 4.263 | 2.936 | 3.870 |
+| 4 shared | New TCP | 256 | Maximum | 54,953 | 37,839 | 48,461 | 38,146 | 7.649 | 12.972 | 11.440 | 11.244 |
+| 2+2 | Keep-alive | 16 | Maximum | 193,880 | 90,369 | 147,779 | 116,002 | 0.216 | 0.549 | 0.219 | 0.318 |
+| 2+2 | Keep-alive | 64 | Maximum | 198,551 | 93,225 | 162,651 | 116,493 | 0.518 | 2.184 | 0.699 | 1.397 |
+| 2+2 | Keep-alive | 256 | Maximum | 199,374 | 87,563 | 165,009 | 116,643 | 2.742 | 7.407 | 2.843 | 5.950 |
+| 2+2 | New TCP | 16 | Maximum | 40,915 | 41,372 | 43,561 | 37,311 | 0.658 | 0.825 | 0.530 | 1.291 |
+| 2+2 | New TCP | 64 | Maximum | 43,289 | 42,470 | 44,518 | 38,894 | 2.125 | 2.710 | 1.994 | 3.642 |
+| 2+2 | New TCP | 256 | Maximum | 41,825 | 41,936 | 42,569 | 38,735 | 6.471 | 9.763 | 6.684 | 11.863 |
+| 2+2 | Keep-alive | 64 | 50% | 49,852 | 49,852 | 49,852 | 49,852 | 0.086 | 0.684 | 0.096 | 0.344 |
+| 2+2 | Keep-alive | 64 | 80% | 79,764 | 79,761 | 79,763 | 79,763 | 0.104 | 1.489 | 0.099 | 1.105 |
+
+- **Against Fang:** 15% to 40% fewer requests per second in 15 of 18 cells at maximum load, JSON included, and a P99 47% to 188% higher in 17 of 20. The other cells are too noisy for a conclusion.
+- **Against Gin:** with keep-alive, 13% to 26% more requests per second in 6 of 9 cells, and the other three are too noisy. With new connections, 8% to 13% fewer in 5 of 9 and no clear difference in four.
+- **Against Axum:** 13% to 27% fewer requests per second in 15 of 18 cells and a P99 16% to 129% higher in 14 of 20.
+- **Fixed rate:** P99 of Kestrel is too noisy at both rates. Its two copies differ by up to ±95 points there, so the values in the table show no more than the spread. The cause was not examined.
+- **Peak RSS:** the medians of the cells range from 82.8 to 117.6 MiB for Kestrel with server garbage collection, 3.9 to 4.2 for Fang, 4.0 to 11.0 for Axum and 15.5 to 21.8 for Gin.
+
+The [full comparison](https://github.com/hvckfy/Rattle-Fang/issues/806#issuecomment-8303826360) lists every change and marks the noisy cells. It describes a server that has compiled its code, not a fresh one.
 
 ## Historical Fang and Gin baseline
 
