@@ -51,7 +51,7 @@ jobs:
             nsenter --net=/run/netns/mixed --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/mixed.py \
             --fang "$RUNNER_TEMP/bin/fang" --same "$RUNNER_TEMP/bin/same" --axum "$RUNNER_TEMP/bin/axum" --gin "$RUNNER_TEMP/bin/gin" \
-            --native "$RUNNER_TEMP/bin/native" --repetitions 3 --output "$RUNNER_TEMP/capacity"
+            --native "$RUNNER_TEMP/bin/native" --repetitions 2 --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"

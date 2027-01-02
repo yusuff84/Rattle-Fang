@@ -12,8 +12,10 @@
 // /BATCHxCONNECTIONS adds GET /health on THREADS more threads: each connection
 // carries BATCH requests, one at a time, and is then replaced. The latency of its
 // first request includes the connect. Here +NS is client work for each answer.
+// @RATE offers the requests at a constant rate to any free connection, and their
+// latency counts from the due time.
 //
-// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE[@ACTIVE]|+NS][/BATCHxCONNECTIONS[+NS]]...
+// Usage: client PORT PID SESSIONS THREADS WARM_MS MEASURE_MS KIND[:RATE[@ACTIVE]|+NS][/BATCHxCONNECTIONS[@RATE|+NS]]...
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -59,10 +61,11 @@ struct phase {
     int payload;
     int64_t rate, extra;
     int active, batch, connections;
-    int64_t web_extra;
+    int64_t web_rate, web_extra;
 };
 
 struct web {
+    bool busy;
     int fd, left, have;
     int64_t start;
     char reply[1024];
@@ -71,8 +74,9 @@ struct web {
 struct web_loop {
     pthread_t thread;
     int index, poll, outstanding;
-    struct histogram latency;
-    uint64_t completed, run;
+    int64_t cursor;    // Paced: next global request number of this loop.
+    struct histogram latency, late;
+    uint64_t completed, waited, missed, run;
 };
 
 struct loop {
@@ -279,11 +283,13 @@ static int dial(int port) {
     return fd;
 }
 
-static void ask(struct web_loop *loop, struct web *web) {
+static void ask(struct web_loop *loop, struct web *web, int64_t due) {
     static const char request[] = "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n",
         last[] = "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-    web->start = now();
+    web->start = phase.web_rate ? due : now();
     web->have = 0;
+    web->busy = true;
+    loop->outstanding++;
     if (web->fd < 0) {
         web->fd = dial(server_port);
         web->left = phase.batch;
@@ -294,6 +300,8 @@ static void ask(struct web_loop *loop, struct web *web) {
     size_t size = web->left == 1 ? sizeof last - 1 : sizeof request - 1;
     if (send(web->fd, text, size, MSG_NOSIGNAL) != (ssize_t)size) fatal("send request");
 }
+
+static int64_t web_due(int64_t number) { return begin + (int64_t)((__int128)number * SECOND / phase.web_rate); }
 
 static void answer(struct web_loop *loop, struct web *web) {
     ssize_t got = recv(web->fd, web->reply + web->have, sizeof web->reply - 1 - (size_t)web->have, MSG_DONTWAIT);
@@ -311,17 +319,38 @@ static void answer(struct web_loop *loop, struct web *web) {
     if (strncmp(web->reply, "HTTP/1.1 200 ", 13) || !strcasestr(web->reply, "\r\ncontent-length: 2\r\n") || strcmp(body + 4, "ok")) {
         broken("incorrect HTTP answer");
     }
-    if (end >= from && end < until) {
-        loop->completed++;
-        record(&loop->latency, end - web->start);
-    }
+    web->busy = false;
+    loop->outstanding--;
+    if (end >= from && end < until) loop->completed++;
+    int64_t at = phase.web_rate ? web->start : end;
+    if (at >= from && at < until) record(&loop->latency, end - web->start);
     while (phase.web_extra && now() - end < phase.web_extra) {}
     if (--web->left == 0) {
         close(web->fd);
         web->fd = -1;
     }
-    if (end < until) ask(loop, web);
-    else loop->outstanding--;
+    if (end >= until) return;
+    if (!phase.web_rate) {
+        ask(loop, web, 0);
+        return;
+    }
+    // A request that became due while every connection was busy.
+    int64_t due = web_due(loop->cursor);
+    if (due > end || due >= until) return;
+    loop->cursor += threads;
+    loop->waited += due >= from;
+    ask(loop, web, due);
+}
+
+static void pace_web(struct web_loop *loop, struct web *webs, int own) {
+    for (int i = 0; i < own; ++i) {
+        int64_t due = web_due(loop->cursor), time = now();
+        if (time >= until || due > time) return;
+        if (webs[i].busy) continue;
+        loop->cursor += threads;
+        if (due >= from) record(&loop->late, time - due);
+        ask(loop, &webs[i], due);
+    }
 }
 
 static void serve_web(struct web_loop *loop) {
@@ -333,29 +362,40 @@ static void serve_web(struct web_loop *loop) {
     sleep_until(begin);
     for (int i = 0; i < own; ++i) {
         webs[i].fd = -1;
-        loop->outstanding++;
-        ask(loop, &webs[i]);
+        if (!phase.web_rate) ask(loop, &webs[i], 0);
     }
+    loop->cursor = loop->index;
     uint64_t before = 0;
     bool counted = false;
-    while (loop->outstanding) {
-        int64_t time = now();
+    for (;;) {
+        if (phase.web_rate) pace_web(loop, webs, own);
+        int64_t time = now(), wait = SECOND / 10;
+        if (!loop->outstanding && (!phase.web_rate || time >= until)) break;
         if (!counted && time >= from) {
             before = (uint64_t)clock_ns(CLOCK_THREAD_CPUTIME_ID);
             counted = true;
         }
         if (time >= until + TIMEOUT) broken("HTTP answers are missing after the phase");
-        int ready = epoll_wait(loop->poll, events, EVENTS, 100);
-        if (ready < 0 && errno != EINTR) fatal("epoll_wait");
+        if (phase.web_rate && time < until) {
+            wait = web_due(loop->cursor) - time;
+            if (wait > until - time) wait = until - time;
+            // Overdue with every connection busy: only an answer can help.
+            if (wait <= 0) wait = loop->outstanding == own ? SECOND / 10 : 0;
+        }
+        struct timespec limit = {.tv_sec = wait / SECOND, .tv_nsec = wait % SECOND};
+        int ready = epoll_pwait2(loop->poll, events, EVENTS, &limit, NULL);
+        if (ready < 0 && errno != EINTR) fatal("epoll_pwait2");
         for (int i = 0; i < ready; ++i) answer(loop, events[i].data.ptr);
     }
     loop->run = (uint64_t)clock_ns(CLOCK_THREAD_CPUTIME_ID) - before;
+    for (; phase.web_rate && web_due(loop->cursor) < until; loop->cursor += threads) loop->missed += web_due(loop->cursor) >= from;
     for (int i = 0; i < own; ++i) if (webs[i].fd >= 0) close(webs[i].fd);
     free(webs);
 }
 
 static void *web_work(void *argument) {
     struct web_loop *loop = argument;
+    if (prctl(PR_SET_TIMERSLACK, 1UL)) fatal("timer slack");
     for (;;) {
         pthread_barrier_wait(&barrier);
         if (finished) return NULL;
@@ -486,12 +526,13 @@ static void print_histogram(const char *name, const struct histogram *h) {
 
 static void prepare(const char *word) {
     char name[16];
-    long long rate = 0, extra = 0, web_extra = 0;
+    long long rate = 0, extra = 0, web_extra = 0, web_rate = 0;
     int active = count, batch = 0, connections = 0;
     const char *web = strchr(word, '/');
     if (sscanf(word, "%15[a-z]:%lld@%d", name, &rate, &active) == 1) sscanf(word, "%15[a-z]+%lld", name, &extra);
-    if (web && sscanf(web, "/%dx%d+%lld", &batch, &connections, &web_extra) < 2) broken("invalid HTTP load");
-    if (rate < 0 || extra < 0 || web_extra < 0) broken("invalid phase");
+    if (web && sscanf(web, "/%dx%d@%lld", &batch, &connections, &web_rate) < 2) broken("invalid HTTP load");
+    if (web && !web_rate) sscanf(web, "/%dx%d+%lld", &batch, &connections, &web_extra);
+    if (rate < 0 || extra < 0 || web_extra < 0 || web_rate < 0) broken("invalid phase");
     if (web && (batch < 1 || batch > 100 || connections < threads || connections % threads)) broken("invalid HTTP load");
     if (!strcmp(name, "text")) phase = (struct phase){.name = "text", .opcode = 1, .answer = 1, .payload = 64};
     else if (!strcmp(name, "binary")) phase = (struct phase){.name = "binary", .opcode = 2, .answer = 2, .payload = 64};
@@ -503,6 +544,7 @@ static void prepare(const char *word) {
     phase.batch = batch;
     phase.connections = connections;
     phase.web_extra = web_extra;
+    phase.web_rate = web_rate;
     phase.rate = rate;
     phase.extra = extra;
 }
@@ -544,7 +586,8 @@ int main(int words, char **word) {
             memset(&loop->late, 0, sizeof loop->late);
             loop->completed = loop->waited = loop->missed = loop->waits = 0;
             memset(&web_loops[t].latency, 0, sizeof web_loops[t].latency);
-            web_loops[t].completed = web_loops[t].run = 0;
+            memset(&web_loops[t].late, 0, sizeof web_loops[t].late);
+            web_loops[t].completed = web_loops[t].waited = web_loops[t].missed = web_loops[t].run = 0;
         }
         struct cpu_time cpus[2][CPUS];
         begin = now() + 5000000;
@@ -572,12 +615,16 @@ int main(int words, char **word) {
             missed += loops[t].missed;
             waits += loops[t].waits;
         }
-        static struct histogram web;
+        static struct histogram web, web_late;
         memset(&web, 0, sizeof web);
-        uint64_t answers = 0, web_run = 0;
+        memset(&web_late, 0, sizeof web_late);
+        uint64_t answers = 0, web_run = 0, web_waited = 0, web_missed = 0;
         for (int t = 0; t < threads; ++t) {
             merge(&web, &web_loops[t].latency);
+            merge(&web_late, &web_loops[t].late);
             answers += web_loops[t].completed;
+            web_waited += web_loops[t].waited;
+            web_missed += web_loops[t].missed;
             web_run += web_loops[t].run;
         }
         printf("{\"kind\":\"%s\",\"offered\":%" PRId64 ",\"extra_ns\":%" PRId64 ",\"measure_ns\":%" PRId64 ",\"completed\":%" PRIu64
@@ -596,9 +643,12 @@ int main(int words, char **word) {
         printf(",");
         print_histogram("late", &late);
         if (phase.batch) {
-            printf(",\"http\":{\"batch\":%d,\"connections\":%d,\"extra_ns\":%" PRId64 ",\"completed\":%" PRIu64 ",\"run_ns\":%" PRIu64 ",",
-                phase.batch, phase.connections, phase.web_extra, answers, web_run);
+            printf(",\"http\":{\"batch\":%d,\"connections\":%d,\"extra_ns\":%" PRId64 ",\"completed\":%" PRIu64 ",\"run_ns\":%" PRIu64
+                ",\"offered\":%" PRId64 ",\"waited\":%" PRIu64 ",\"missed\":%" PRIu64 ",",
+                phase.batch, phase.connections, phase.web_extra, answers, web_run, phase.web_rate, web_waited, web_missed);
             print_histogram("latency", &web);
+            printf(",");
+            print_histogram("late", &web_late);
             printf("}");
         }
         printf(",\"active\":%d", phase.active);

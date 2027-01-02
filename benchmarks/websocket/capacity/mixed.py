@@ -17,7 +17,7 @@ HTTP = {"close": f"/1x{CONNECTIONS}", "keep": f"/100x{CONNECTIONS}"}
 FEW = 64                # Active sessions among the largest number of open ones.
 
 
-def phases(sessions, rate, extra):
+def phases(sessions, rate, extra, offered):
     """Return the name and the client phase of every load at this number of sessions."""
     if not sessions:
         loads = {("none", http): "idle" + word for http, word in HTTP.items()}
@@ -26,6 +26,9 @@ def phases(sessions, rate, extra):
         loads |= {("active", http): f"text:{rate}{word}" for http, word in {**HTTP, "off": ""}.items()}
         if sessions > FEW * 4:
             loads |= {("few", http): f"text:{rate}@{FEW}{word}" for http, word in {**HTTP, "off": ""}.items()}
+    # A constant HTTP rate that leaves the client idle time, so the server decides the latency.
+    for kind in ("none",) if not sessions else ("idle", "active"):
+        loads |= {(kind, http + "@"): loads[kind, http] + f"@{offered[http]}" for http in HTTP}
     # More client work for each answer lowers the HTTP rate only if the client limits it.
     if sessions in (0, FEW * 4):
         kind = "none" if not sessions else "active"
@@ -46,6 +49,9 @@ def reduce(phase, server_cpus, client_cpus):
         row["http_rate"] = http["completed"] / seconds
         row["http_us"] = phase["server"]["run_ns"] / 1e3 / http["completed"]
         row["http_client_us"] = http["run_ns"] / 1e3 / http["completed"]
+        if http["offered"]:
+            row["http_missed"] = http["missed"] / (http["latency"]["count"] + http["missed"])
+            row["http_late_p99"] = http["late"]["p99_ns"] / 1e3
         row |= {f"http_{name}": http["latency"][f"{name}_ns"] / 1e3 for name in ("p50", "p95", "p99", "p999")}
     if phase["offered"]:
         due = phase["latency"]["count"] + phase["missed"]
@@ -65,15 +71,17 @@ def main():
     parser.add_argument("--measure", type=int, default=1000)
     parser.add_argument("--rate", type=int, default=40000)
     parser.add_argument("--extra", type=int, nargs=2, default=[2000, 1000], help="added client ns for each answer: close, keep")
+    parser.add_argument("--offered", type=int, nargs=2, default=[10000, 40000], help="constant HTTP rates: close, keep")
     options = parser.parse_args()
     binaries = {name: getattr(options, name).resolve() for name in (*ARMS, "native")}
     extra = dict(zip(HTTP, options.extra))
+    offered = dict(zip(HTTP, options.offered))
     policy = run.placement(sorted(os.sched_getaffinity(0)))
     options.output.mkdir(parents=True)
     metadata = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "cpu_model": next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name")),
-        "kernel": os.uname().release, "placement": policy, "repetitions": options.repetitions, "rate": options.rate, "extra": extra,
+        "kernel": os.uname().release, "placement": policy, "repetitions": options.repetitions, "rate": options.rate, "extra": extra, "offered": offered,
         "warm_ms": options.warm, "measure_ms": options.measure,
         "binaries_sha256": {name: hashlib.sha256(path.read_bytes()).hexdigest() for name, path in binaries.items()},
     }
@@ -85,7 +93,7 @@ def main():
                 for sessions in counts:
                     turn = (repetition + counts.index(sessions)) % len(ARMS)
                     order = ARMS[turn:] + ARMS[:turn]
-                    loads = list(phases(sessions, options.rate, extra).items())
+                    loads = list(phases(sessions, options.rate, extra, offered).items())
                     # Every server gets the loads in the same order within a repetition, and another one in the next.
                     first = repetition * 3 % len(loads)
                     loads = loads[first:] + loads[:first]
@@ -111,7 +119,7 @@ def main():
 
 
 COLUMNS = (("HTTP/s", "http_rate", ".0f"), ("HTTP P50 µs", "http_p50", ".0f"), ("P95", "http_p95", ".0f"), ("P99", "http_p99", ".0f"),
-           ("messages/s", "message_rate", ".0f"), ("message P50 µs", "message_p50", ".0f"), ("P95", "message_p95", ".0f"), ("P99", "message_p99", ".0f"),
+           ("HTTP missed", "http_missed", ".2%"), ("HTTP late P99", "http_late_p99", ".0f"), ("messages/s", "message_rate", ".0f"), ("message P50 µs", "message_p50", ".0f"), ("P95", "message_p95", ".0f"), ("P99", "message_p99", ".0f"),
            ("missed", "missed", ".2%"), ("late P99 µs", "late_p99", ".0f"), ("server CPU", "server_cpu", ".0%"), ("client CPU", "client_cpu", ".0%"),
            ("server queue", "server_wait", ".2f"), ("server µs/request", "http_us", ".1f"), ("HTTP client µs/request", "http_client_us", ".1f"),
            ("server switches/s", "server_switches", ".0f"), ("RSS MiB", "rss_mib", ".1f"))
