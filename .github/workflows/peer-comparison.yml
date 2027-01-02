@@ -171,7 +171,7 @@ jobs:
       max-parallel: 3
       matrix:
         runner: [1]
-        peer: [fiber, kestrel]
+        peer: [settling]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -195,15 +195,20 @@ jobs:
           # A separate network namespace keeps the connection tracking of the runner out of the measurement.
           sudo ip netns add peers
           sudo ip -n peers link set lo up
-          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
-            nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/peers.py warmup --bin-dir "$RUNNER_TEMP/peers/bin" \
-            --output "$RUNNER_TEMP/samples/fresh" "$PEER" gin fang axum
-          cat "$RUNNER_TEMP/samples/fresh/warmup.md" >> "$GITHUB_STEP_SUMMARY"
-          sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
-            nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
-            env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/peers.py run --peer "$PEER" --runner "$RUNNER" \
-            --repetitions "$REPETITIONS" --bin-dir "$RUNNER_TEMP/peers/bin" --output "$RUNNER_TEMP/samples"
+          fresh() {
+            local name=$1; shift
+            sudo --preserve-env bash -c 'ulimit -n 8192; exec "$@"' - \
+              nsenter --net=/run/netns/peers --setuid "$(id -u)" --setgid "$(id -g)" \
+              env "PATH=$PATH" "HOME=$HOME" $SETTINGS python3 -I benchmarks/peers.py warmup --bin-dir "$RUNNER_TEMP/peers/bin" \
+              --output "$RUNNER_TEMP/samples/$name" "$@"
+            { echo "# $name"; cat "$RUNNER_TEMP/samples/$name/warmup.md"; } | tee -a "$RUNNER_TEMP/samples/summary.md"
+          }
+          SETTINGS= fresh default kestrel kestrel-copy
+          SETTINGS=DOTNET_TieredCompilation=0 fresh no-tiers kestrel
+          SETTINGS=DOTNET_TieredPGO=0 fresh no-pgo kestrel
+          SETTINGS=DOTNET_GCDynamicAdaptationMode=0 fresh no-adaptation kestrel
+          SETTINGS=DOTNET_gcServer=0 fresh workstation-gc kestrel
+          SETTINGS= fresh others fiber gin fang axum
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/samples/summary.md" >> "$GITHUB_STEP_SUMMARY"
