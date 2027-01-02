@@ -1,0 +1,8 @@
+{
+  "base_manifest_sha256": "848659ff5b9c28db39ea55ef0793e61303856914960706dcefc4e4430fcdf039",
+  "candidate_manifest_sha256": "6f705b8d94fca17f4939993795fe5430b7ad0186cd139a3b0ea2aa0d40567d15",
+  "classification": "potentially_breaking",
+  "issue": 574,
+  "reason": "The private RequestReads wrapper implements BufferedHttpTransport to keep the error of a failed transport read. It adds no public name and changes no existing declaration.",
+  "schema_version": 1
+}
