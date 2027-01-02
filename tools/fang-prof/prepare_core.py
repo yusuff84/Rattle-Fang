@@ -940,14 +940,14 @@ GRPC_SERVER = {
     "    let call = match call(request, transport) {\n        Ok(call) => call,\n        Err(status) => return status_reply(request, status),":
         "    let call = match call(request, transport) {\n        Ok(call) => call,\n"
         "        Err(status) => { drop(profile_grpc_span(GrpcPhase::AdmissionError, 0)); return status_reply(request, status); },",
-    "    let payload = match decode_unary(request.body(), encoding) {\n        Ok(payload) => payload,\n        Err(status) => return call.refuse(request, status),\n    };":
+    "    let payload = match decode_unary(request.body(), encoding) {\n        Ok(payload) => payload,\n        Err(status) => return status_reply(request, status),\n    };":
         "    let decoded = {\n"
         "        let _profile = profile_grpc_span(GrpcPhase::EnvelopeDecode, request.body().len());\n"
         "        decode_unary(request.body(), encoding)\n"
         "    };\n"
         "    let payload = match decoded {\n"
         "        Ok(payload) => { drop(profile_grpc_span(GrpcPhase::PayloadBorrow, payload.len())); payload },\n"
-        "        Err(status) => { drop(profile_grpc_span(GrpcPhase::DecodeError, 0)); return call.refuse(request, status); },\n"
+        "        Err(status) => { drop(profile_grpc_span(GrpcPhase::DecodeError, 0)); return status_reply(request, status); },\n"
         "    };",
     "    let result = (entry.handler)(&call, payload);":
         "    let result = {\n"
@@ -965,8 +965,8 @@ GRPC_SERVER = {
         "            match encoded {\n"
         "            Ok(body) => {\n"
         "                drop(profile_grpc_span(GrpcPhase::EnvelopeCopy, payload.len()));\n",
-    "            Err(status) => call.refuse(request, status),\n        },":
-        "            Err(status) => { drop(profile_grpc_span(GrpcPhase::EncodeError, 0)); call.refuse(request, status) },\n            }\n        },",
+    "            Err(status) => status_reply(request, status),\n        },":
+        "            Err(status) => { drop(profile_grpc_span(GrpcPhase::EncodeError, 0)); status_reply(request, status) },\n            }\n        },",
 }
 
 GRPC_FIXTURE = {
