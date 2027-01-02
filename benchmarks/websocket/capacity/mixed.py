@@ -77,6 +77,9 @@ def main():
     extra = dict(zip(HTTP, options.extra))
     offered = dict(zip(HTTP, options.offered))
     policy = run.placement(sorted(os.sched_getaffinity(0)))
+    # One CPU for the server leaves the client idle time even at the highest HTTP rate.
+    server_cpus, client_cpus = policy["split_2_2"]
+    policy = {**policy, "split_1_2": (server_cpus[:1], client_cpus)}
     options.output.mkdir(parents=True)
     metadata = {
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
@@ -90,11 +93,13 @@ def main():
     with (options.output / "native.jsonl").open("w") as raw:
         for repetition in range(options.repetitions):
             for budget, (server_cpus, client_cpus) in policy.items():
-                for sessions in counts:
+                for sessions in counts if budget != "split_1_2" else (0, FEW * 4):
                     turn = (repetition + counts.index(sessions)) % len(ARMS)
                     order = ARMS[turn:] + ARMS[:turn]
                     loads = list(phases(sessions, options.rate, extra, offered).items())
                     # Every server gets the loads in the same order within a repetition, and another one in the next.
+                    if budget == "split_1_2":
+                        loads = [load for load in loads if load[0][0] != "idle" or not load[0][1].endswith("@")]
                     first = repetition * 3 % len(loads)
                     loads = loads[first:] + loads[:first]
                     for arm in order[::-1] if repetition % 2 else order:

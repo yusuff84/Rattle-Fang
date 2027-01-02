@@ -12,12 +12,12 @@ permissions:
 jobs:
   measure:
     runs-on: ubuntu-24.04
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       max-parallel: 4
       matrix:
-        runner: [1, 2]
+        runner: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
         with:
@@ -51,7 +51,7 @@ jobs:
             nsenter --net=/run/netns/mixed --setuid "$(id -u)" --setgid "$(id -g)" \
             env "PATH=$PATH" "HOME=$HOME" python3 -I benchmarks/websocket/capacity/mixed.py \
             --fang "$RUNNER_TEMP/bin/fang" --same "$RUNNER_TEMP/bin/same" --axum "$RUNNER_TEMP/bin/axum" --gin "$RUNNER_TEMP/bin/gin" \
-            --native "$RUNNER_TEMP/bin/native" --repetitions 2 --output "$RUNNER_TEMP/capacity"
+            --native "$RUNNER_TEMP/bin/native" --repetitions 6 --output "$RUNNER_TEMP/capacity"
       - name: Show the summary
         if: always()
         run: cat "$RUNNER_TEMP/capacity/summary.md" >> "$GITHUB_STEP_SUMMARY"
@@ -60,4 +60,25 @@ jobs:
         with:
           name: capacity-${{ matrix.runner }}
           path: ${{ runner.temp }}/capacity
+          retention-days: 90
+
+  pool:
+    needs: measure
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: capacity-*
+          path: ${{ runner.temp }}/pool
+      - run: python3 -I benchmarks/websocket/capacity/pool_mixed.py "$RUNNER_TEMP"/pool | tee "$RUNNER_TEMP/pooled.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: pooled
+          path: ${{ runner.temp }}/pooled.md
           retention-days: 90
