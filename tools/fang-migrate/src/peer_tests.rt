@@ -84,6 +84,8 @@ struct Server {
     reply: Vec<u8>,
     delivered: usize,
     statements: Vec<String>,
+    /// The ordinals of each digest request.
+    hashed: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Server {
@@ -97,6 +99,7 @@ impl Server {
             reply: b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I".to_vec(),
             delivered: 0,
             statements: Vec::new(),
+            hashed: Mutex::new(Vec::new()),
         }
     }
 
@@ -134,7 +137,11 @@ impl Server {
         if sql.starts_with("SELECT pg_catalog.pg_try_advisory") { return flag(self.lock, IN_TRANSACTION); }
         if sql.starts_with("SELECT pg_catalog.to_regclass") { return flag(self.history.is_some(), IN_TRANSACTION); }
         if sql.starts_with("SELECT pg_catalog.sha256") {
-            return selected(&[17], &[vec![digest(hashed_version(request))]], "SELECT 1", IN_TRANSACTION);
+            let versions = hashed_versions(request);
+            self.hashed.lock().unwrap().push(versions.clone());
+            let mut values = Vec::new();
+            for version in versions { values.push(digest(version)); }
+            return hashed(values);
         }
         assert!(sql.starts_with("SELECT version, digest"));
         let mut rows = Vec::new();
@@ -148,21 +155,35 @@ impl Server {
         self.statements.iter().filter(|sql| sql.starts_with(prefix)).count()
     }
 
-    fn hashes(&self) -> usize { self.count("SELECT pg_catalog.sha256") }
+    /// At most one request hashed exactly the first `count` entries in order.
+    fn check_hashed(&self, count: usize) {
+        let mut expected = Vec::new();
+        for n in 1..=count { expected.push(n as u8); }
+        let requests = self.hashed.lock().unwrap();
+        if count == 0 { assert!(requests.is_empty()); } else { assert_eq!(*requests, vec![expected]); }
+    }
 }
 
 /// A stand-in digest: any injective function of the ordinal.
 fn digest(version: u8) -> Vec<u8> { vec![version; 32] }
 
-/// The ordinal that follows the header in the bound digest parameter.
-fn hashed_version(request: &[u8]) -> u8 {
+/// The ordinals that follow each header in the bound digest parameters.
+fn hashed_versions(request: &[u8]) -> Vec<u8> {
     let prefix = b"fang-migrate-v1\n";
-    let mut start = 0;
-    while !request[start..].starts_with(prefix) { start += 1; }
-    let mut at = start + prefix.len();
-    let mut version = 0;
-    while request[at] != b' ' { version = version * 10 + (request[at] - b'0'); at += 1; }
-    version
+    let mut versions = Vec::new();
+    for start in 0..request.len() {
+        if !request[start..].starts_with(prefix) { continue; }
+        let mut at = start + prefix.len();
+        let mut version = 0;
+        while request[at] != b' ' { version = version * 10 + (request[at] - b'0'); at += 1; }
+        versions.push(version);
+    }
+    versions
+}
+
+/// The reply to a digest request with one column for each value.
+fn hashed(values: Vec<Vec<u8>>) -> Vec<u8> {
+    selected(&vec![17; values.len()], &[values], "SELECT 1", IN_TRANSACTION)
 }
 
 fn applied(count: u8) -> Vec<(i32, Vec<u8>)> {
@@ -258,25 +279,60 @@ fn plan_hashes_only_the_recorded_prefix() {
             let mut pending = Vec::new();
             for n in recorded + 1..=total { pending.push(n as i32); }
             assert_eq!(plan(&mut db, &manifest), Ok(pending));
-            assert_eq!(server.lock().unwrap().hashes(), recorded);
+            server.lock().unwrap().check_hashed(recorded);
         }
         let (mut db, server) = connect(Server::new(None));
         assert_eq!(plan(&mut db, &manifest).unwrap().len(), total);
-        assert_eq!(server.lock().unwrap().hashes(), 0);
-        // A wrong digest at any recorded position is still found there.
+        server.lock().unwrap().check_hashed(0);
+        // A wrong digest at any recorded position is found.
         for position in 0..total {
             let mut history = applied(total as u8);
             history[position].1 = digest(100);
             let (mut db, server) = connect(Server::new(Some(history)));
             assert_eq!(plan(&mut db, &manifest), Err(Error::Drift));
-            assert_eq!(server.lock().unwrap().hashes(), position + 1);
+            server.lock().unwrap().check_hashed(total);
         }
         // An apply hashes every entry, recorded or not.
         for recorded in [0, 1, total] {
             let (mut db, server) = connect(Server::new(Some(applied(recorded as u8))));
             assert_eq!(apply(&mut db, &manifest).unwrap().len(), total - recorded);
-            assert_eq!(server.lock().unwrap().hashes(), total);
+            server.lock().unwrap().check_hashed(total);
         }
+    }
+}
+
+#[test]
+fn a_malformed_digest_reply_rolls_back() {
+    let (one, two, three) = (digest(1), digest(2), digest(3));
+    for values in [
+        vec![one.clone(), two.clone()],
+        vec![one.clone(), two.clone(), three.clone(), digest(4)],
+        vec![one.clone(), two.clone(), vec![3; 31]],
+        vec![one.clone(), vec![2; 33], three.clone()],
+        vec![Vec::new(), two.clone(), three.clone()],
+    ] {
+        check_digest_reply(hashed(values), Error::Backend);
+    }
+    let row = vec![one.clone(), two.clone(), three.clone()];
+    check_digest_reply(selected(&[17, 17, 17], &[], "SELECT 0", IN_TRANSACTION), Error::Backend);
+    check_digest_reply(selected(&[17, 17, 17], &[row.clone(), row.clone()], "SELECT 2", IN_TRANSACTION), Error::Backend);
+    check_digest_reply(selected(&[17, 17, 25], &[row], "SELECT 1", IN_TRANSACTION), Error::Backend);
+    // Values in another order do not match the recorded prefix.
+    check_digest_reply(hashed(vec![two, one, three]), Error::Drift);
+}
+
+fn check_digest_reply(reply: Vec<u8>, expected: Error) {
+    for write in [false, true] {
+        let mut script = Server::new(Some(applied(3)));
+        script.faulty = Some(("SELECT pg_catalog.sha256", reply.clone()));
+        let (mut db, server) = connect(script);
+        let manifest = Manifest::parse(MANIFEST).unwrap();
+        let result = if write { apply(&mut db, &manifest) } else { plan(&mut db, &manifest) };
+        assert_eq!(result, Err(expected));
+        assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
+        let server = server.lock().unwrap();
+        assert_eq!(server.count("ROLLBACK"), 1);
+        for statement in ["CREATE", "ALTER", "INSERT", "COMMIT"] { assert_eq!(server.count(statement), 0); }
     }
 }
 
@@ -320,7 +376,7 @@ fn apply_records_each_pending_migration_once() {
         assert_eq!(apply(&mut db, &manifest), Ok(ids));
         assert_eq!(db.transaction_status(), Some(TransactionStatus::Idle));
         let server = server.lock().unwrap();
-        assert_eq!(server.hashes(), 3);
+        server.check_hashed(3);
         // Every digest is known before the first write.
         let mut writing = false;
         for sql in &server.statements {

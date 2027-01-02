@@ -6,7 +6,7 @@ This file lists the user-visible changes of each version of the `fang` module, n
 
 ### Optional packages and tools
 
-- `fang_migrate` 0.1.0: `plan` asks PostgreSQL only for the digests of the recorded entries, not for those of the pending ones. An error while hashing a pending entry can therefore appear first in `apply`, which still hashes the whole manifest before its first write. See [the tool README](tools/fang-migrate/README.md#run-on-a-disposable-test-database) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
+- `fang_migrate` 0.1.0: `plan` and `apply` ask PostgreSQL for all digests that they need in one request instead of one request for each entry. `plan` no longer hashes pending entries. An error while hashing a pending entry can therefore appear first in `apply`, which still hashes the whole manifest before its first write. See [the tool README](tools/fang-migrate/README.md#run-on-a-disposable-test-database) and [#810](https://github.com/hvckfy/Rattle-Fang/issues/810).
 
 ## 0.3.0
 

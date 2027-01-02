@@ -39,14 +39,36 @@ fn flag(result: &QueryResult) -> Result<bool,Error> {
     }
 }
 
-fn digest<T:Transport>(db:&mut Session<T>, migration:&Migration<'_>) -> Result<Vec<u8>,Error> {
-    // Includes grammar version, line number and exact canonical line bytes.
-    let bytes=format!("{}\n{}\n", HEADER, migration.source);
-    let response=query(db,"SELECT pg_catalog.sha256($1::bytea)",&[Parameter::Bytes(bytes.as_bytes())])?;
-    match response.rows.as_slice() {
-        [row] => match row.as_slice() { [Field::Bytes(v)] if v.len()==32 => Ok(v.clone()), _=>Err(Error::Backend) },
-        _=>Err(Error::Backend),
+/// One column for each parameter. Only these numbers vary in the text.
+fn digest_sql(count:usize) -> String {
+    let mut sql=String::from("SELECT ");
+    for n in 1..=count {
+        if n>1 { sql.push_str(", "); }
+        sql.push_str(&format!("pg_catalog.sha256(${}::bytea)",n));
     }
+    sql
+}
+
+/// The digests of all given entries, in their order, from one request. A
+/// manifest has at most 64 entries and 64 KiB, which the driver's limits of 128
+/// parameters and a 1 MiB frame admit.
+fn digests<T:Transport>(db:&mut Session<T>, entries:&[Migration<'_>]) -> Result<Vec<Vec<u8>>,Error> {
+    if entries.is_empty() { return Ok(Vec::new()); }
+    // Includes grammar version, line number and exact canonical line bytes.
+    let mut sources=Vec::new();
+    for m in entries { sources.push(format!("{}\n{}\n", HEADER, m.source)); }
+    let mut params=Vec::new();
+    for source in &sources { params.push(Parameter::Bytes(source.as_bytes())); }
+    let response=query(db,&digest_sql(entries.len()),&params)?;
+    let row=match response.rows.as_slice() {
+        [row] if row.len()==entries.len() => row,
+        _=>return Err(Error::Backend),
+    };
+    let mut digests=Vec::new();
+    for field in row {
+        match field { Field::Bytes(v) if v.len()==32 => digests.push(v.clone()), _=>return Err(Error::Backend) }
+    }
+    Ok(digests)
 }
 
 fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) -> Result<Vec<i32>,Error> {
@@ -62,16 +84,12 @@ fn process<T:Transport>(db:&mut Session<T>, manifest:&Manifest<'_>, write:bool) 
     // A plan compares only recorded entries. An apply also needs the digest of
     // each pending entry, before the first write.
     let needed=if write { manifest.entries.len() } else { history.len() };
-    let mut digests=Vec::new();
-    for (index,m) in manifest.entries.iter().enumerate().take(needed) {
-        let hash=digest(db,m)?;
-        if let Some(record)=history.get(index) {
-            match record.as_slice() {
-                [Field::I32(n),Field::Bytes(stored)] if *n==m.version && stored.len()==32 && stored==&hash => {},
-                _=>return Err(Error::Drift),
-            }
+    let digests=digests(db,&manifest.entries[..needed])?;
+    for ((record,m),hash) in history.iter().zip(manifest.entries.iter()).zip(digests.iter()) {
+        match record.as_slice() {
+            [Field::I32(n),Field::Bytes(stored)] if *n==m.version && stored.len()==32 && stored==hash => {},
+            _=>return Err(Error::Drift),
         }
-        digests.push(hash);
     }
     if write && !exists { command(db,CREATE,b"CREATE TABLE",TransactionStatus::InTransaction)?; }
     let mut pending=Vec::new();
